@@ -817,12 +817,13 @@ struct ExtractionRunningView: View {
 
                 VStack(spacing: 8) {
                     if machine.runStatus == .freeVariable {
+                        benchSideSummaryCard
                         freehandLiveDeck(compact: true)
                         actionButtonsRow
                     } else if machine.runStatus == .profile || machine.runStatus == .manual {
                         benchSideSummaryCard
-                        actionButtonsRow
                         freehandTakeoverCard(compact: true)
+                        actionButtonsRow
                     } else {
                         extractionModePickerBar(compact: true)
                         if freehandModePref {
@@ -886,78 +887,59 @@ struct ExtractionRunningView: View {
     }
 
     private func portraitBench(elapsed: Double) -> some View {
-        let handFocusMode = machine.runStatus == .freeVariable || (freehandModePref && machine.runStatus != .profile && machine.runStatus != .manual)
+        // 固定骨架：待机、曲线萃取中、手滑接管后共用同一布局与同一高度，接管时框不放大、不移位。
+        let showIdleFreeConfig = machine.runStatus == .idle && freehandModePref
+        let modeLocked = machine.runStatus != .idle
         return ScrollView {
-            VStack(alignment: .leading, spacing: handFocusMode ? 8 : 12) {
-                if handFocusMode {
-                    handCompactTelemetryStrip(elapsed: elapsed)
-                    HStack { Spacer(); chartControlButtons.fixedSize(horizontal: true, vertical: false) }
-                    curveTitleBlock
-                    liveCurveChart(height: 150)
-                    if machine.runStatus == .freeVariable {
-                        freehandLiveDeck(compact: true)
-                        actionButtonsRow
-                    } else {
-                        extractionModePickerBar(compact: true)
-                        freehandIdleConfigCard(compact: true)
-                        actionButtonsRow
-                        HStack(spacing: 8) {
-                            Button { showBeanSheet = true } label: {
-                                Text("选豆").font(.caption.weight(.medium)).foregroundColor(Theme.studioInk(scheme))
-                                    .frame(maxWidth: .infinity).frame(height: 34)
-                                    .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 9))
-                                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(Theme.studioBorder(scheme)))
-                            }
-                            Button { showManualSheet = true } label: {
-                                Text("手动定压 / 自由变压").font(.caption.weight(.medium)).foregroundColor(Theme.studioInk(scheme))
-                                    .frame(maxWidth: .infinity).frame(height: 34)
-                                    .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 9))
-                                    .overlay(RoundedRectangle(cornerRadius: 9).stroke(Theme.studioBorder(scheme)))
-                            }
-                        }
-                        if let blocker = freeHandStartBlocker {
-                            Text(blocker).font(.caption2).foregroundColor(Theme.studioMuted(scheme))
-                        }
-                    }
+            VStack(alignment: .leading, spacing: 12) {
+                telemetryBar
+                HStack { Spacer(); chartControlButtons.fixedSize(horizontal: true, vertical: false) }
+                curveTitleBlock
+                liveCurveChart(height: 250)
+                readoutsRow
+                extractionModePickerBar(compact: true)
+                    .disabled(modeLocked)
+                    .opacity(modeLocked ? 0.65 : 1.0)
+                if showIdleFreeConfig {
+                    freehandIdleConfigCard(compact: false)
                 } else {
-                    telemetryBar
-                    HStack { Spacer(); chartControlButtons }
-                    curveTitleBlock
-                    liveCurveChart(height: (machine.runStatus == .profile || machine.runStatus == .manual) ? 200 : 250)
-                    readoutsRow
-                    if machine.runStatus == .profile || machine.runStatus == .manual {
-                        freehandTakeoverCard(compact: true)
+                    // 无论曲线运行未接管、接管中还是已接管，统一渲染同一张大号固定卡片
+                    freehandUnifiedCard(compact: false)
+                }
+                actionButtonsRow
+                HStack(spacing: 8) {
+                    Button { showBeanSheet = true } label: {
+                        Text("选豆").font(.caption.weight(.medium)).foregroundColor(Theme.studioInk(scheme))
+                            .frame(maxWidth: .infinity).frame(height: 36)
+                            .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 9))
+                            .overlay(RoundedRectangle(cornerRadius: 9).stroke(Theme.studioBorder(scheme)))
                     }
-                    actionButtonsRow
-                    HStack(spacing: 8) {
-                        Button { showBeanSheet = true } label: {
-                            Text("选豆").font(.caption.weight(.medium)).foregroundColor(Theme.studioInk(scheme))
-                                .frame(maxWidth: .infinity).frame(height: 36)
-                                .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 9))
-                                .overlay(RoundedRectangle(cornerRadius: 9).stroke(Theme.studioBorder(scheme)))
-                        }
-                        Button { showManualSheet = true } label: {
-                            Text("手动定压 / 自由变压").font(.caption.weight(.medium)).foregroundColor(Theme.studioInk(scheme))
-                                .frame(maxWidth: .infinity).frame(height: 36)
-                                .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 9))
-                                .overlay(RoundedRectangle(cornerRadius: 9).stroke(Theme.studioBorder(scheme)))
-                        }
+                    .disabled(isLiveRunning || machine.isBrewingLikeState)
+                    Button { showManualSheet = true } label: {
+                        Text("手动定压 / 自由变压").font(.caption.weight(.medium)).foregroundColor(Theme.studioInk(scheme))
+                            .frame(maxWidth: .infinity).frame(height: 36)
+                            .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 9))
+                            .overlay(RoundedRectangle(cornerRadius: 9).stroke(Theme.studioBorder(scheme)))
                     }
-                    if !canStartNow && !isLiveRunning {
-                        HStack(alignment: .top, spacing: 6) {
-                            Image(systemName: "exclamationmark.triangle.fill").font(.caption2).foregroundColor(Theme.studioMuted(scheme))
-                            Text(startBlockerReason).font(.caption2).foregroundColor(Theme.studioMuted(scheme))
-                        }
+                }
+                if showIdleFreeConfig {
+                    if let blocker = freeHandStartBlocker {
+                        Text(blocker).font(.caption2).foregroundColor(Theme.studioMuted(scheme))
                     }
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("预设槽位快捷切换").font(.caption.weight(.semibold)).foregroundColor(Theme.studioMuted(scheme))
-                        ForEach(1...4, id: \.self) { s in presetQuickCard(slot: s, compact: false) }
+                } else if !canStartNow && !isLiveRunning && machine.runStatus != .freeVariable {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill").font(.caption2).foregroundColor(Theme.studioMuted(scheme))
+                        Text(startBlockerReason).font(.caption2).foregroundColor(Theme.studioMuted(scheme))
                     }
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("预设槽位快捷切换").font(.caption.weight(.semibold)).foregroundColor(Theme.studioMuted(scheme))
+                    ForEach(1...4, id: \.self) { s in presetQuickCard(slot: s, compact: false) }
                 }
                 if let shot = completedShot { reviewSection(shot) }
                 Color.clear.frame(height: 24)
             }
-            .padding(handFocusMode ? 10 : 14)
+            .padding(14)
         }
     }
 
@@ -1199,134 +1181,7 @@ struct ExtractionRunningView: View {
     }
 
     private func freehandLiveDeck(compact: Bool) -> some View {
-        let mode = machine.freeSessionMode
-        let unit = mode == .pressure ? "bar" : "ml/s"
-        let upper = mode == .pressure ? FreehandLiveLogic.maxPressureLimit(userMaxPressureBar: model.settings.maxAutoPressure) : FreehandLiveLogic.maxFlowLimit()
-        let targetVal = fhDragValue ?? (mode == .pressure ? machine.freeTargetPressure : machine.freeTargetFlow)
-        let measuredVal = mode == .pressure ? machine.telemetry.pressureBar : machine.telemetry.flowMlS
-        let isTrans = machine.isFreeModeTransitioning || fhActionBusy
-
-        return VStack(alignment: .leading, spacing: compact ? 5 : 9) {
-            HStack(spacing: 6) {
-                Circle().fill(isTrans ? Color.orange : Theme.readyGreen).frame(width: 8, height: 8)
-                Text(isTrans ? "切换模式中…" : "手滑中 · \(mode == .pressure ? "压力" : "流量")优先")
-                    .font(.system(size: compact ? 11 : 13, weight: .bold)).foregroundColor(Theme.studioInk(scheme)).lineLimit(1)
-                Spacer(minLength: 4)
-                Button { switchFreeDimension(to: mode == .pressure ? .flow : .pressure) } label: {
-                    Text(mode == .pressure ? "切为变流" : "切为变压")
-                        .font(.system(size: compact ? 10.5 : 12, weight: .semibold))
-                        .foregroundColor(Theme.studioInk(scheme))
-                        .padding(.horizontal, compact ? 7 : 10).padding(.vertical, compact ? 4 : 5)
-                        .background(Theme.actionIdleBg(scheme)).clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(isTrans)
-                .accessibilityIdentifier("freehandSwitchModeBtn")
-            }
-
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(String(format: "%.1f", targetVal))
-                    .font(.system(size: compact ? 24 : 32, weight: .bold, design: .rounded).monospacedDigit())
-                    .foregroundColor(Theme.studioInk(scheme))
-                Text(unit).font(.system(size: compact ? 12 : 14, weight: .semibold)).foregroundColor(Theme.studioMuted(scheme))
-                Spacer(minLength: 4)
-                VStack(alignment: .trailing, spacing: 1) {
-                    Text("实测 \(String(format: "%.1f", measuredVal)) \(unit)")
-                        .font(.system(size: compact ? 10.5 : 12, weight: .semibold).monospacedDigit()).foregroundColor(Theme.pressureBlue)
-                    if !compact {
-                        Text(mode == .pressure ? "流速 \(String(format: "%.1f", machine.telemetry.flowMlS)) ml/s" : "压力 \(String(format: "%.1f", machine.telemetry.pressureBar)) bar")
-                            .font(.system(size: 10).monospacedDigit()).foregroundColor(Theme.studioMuted(scheme))
-                    }
-                }
-            }
-
-            freehandScrubberView(mode: mode, value: targetVal, upper: upper, measured: measuredVal, height: compact ? 44 : 56, enabled: !isTrans, accent: CurveMetric.pressure.color(scheme), onDrag: { v, editing in
-                machine.setFreeTargetLive(mode: mode, target: v, userMaxPressureBar: model.settings.maxAutoPressure, immediate: !editing)
-                fhDragValue = editing ? v : nil
-            })
-
-            HStack(spacing: 6) {
-                fhSmallActionBtn(title: "−0.5") {
-                    let nv = FreehandLiveLogic.clampTarget(mode: mode, value: targetVal - 0.5, maxPressureBar: model.settings.maxAutoPressure)
-                    machine.setFreeTargetLive(mode: mode, target: nv, userMaxPressureBar: model.settings.maxAutoPressure, immediate: true)
-                }
-                fhSmallActionBtn(title: "+0.5") {
-                    let nv = FreehandLiveLogic.clampTarget(mode: mode, value: targetVal + 0.5, maxPressureBar: model.settings.maxAutoPressure)
-                    machine.setFreeTargetLive(mode: mode, target: nv, userMaxPressureBar: model.settings.maxAutoPressure, immediate: true)
-                }
-                fhSmallActionBtn(title: mode == .pressure ? "泄压暂停 0bar" : "停流保持 0ml/s", accentText: Theme.stopRed) {
-                    machine.setFreeTargetLive(mode: mode, target: 0, userMaxPressureBar: model.settings.maxAutoPressure, immediate: true)
-                    model.showToast("已归零并保持自由手滑模式，随时滑动滑杆即可恢复出水")
-                }
-            }
-
-            // Quick presets
-            HStack(spacing: 6) {
-                if mode == .pressure {
-                    ForEach([3.0, 6.0, 9.0], id: \.self) { p in
-                        fhPresetPill(label: String(format: compact ? "%.0fb" : "%.0f bar", p), target: p, upper: upper)
-                    }
-                } else {
-                    ForEach([2.0, 4.0, 6.0], id: \.self) { f in
-                        fhPresetPill(label: String(format: compact ? "%.0fml" : "%.0f ml/s", f), target: f, upper: upper)
-                    }
-                }
-            }
-
-            // Auto-stop by yield (synced with global AppModel tracker)
-            HStack(spacing: 8) {
-                Button {
-                    if model.freeAutoStopEnabled {
-                        model.freeAutoStopEnabled = false
-                    } else {
-                        if !hasFreshScaleSignal {
-                            model.showToast("未检测到新鲜电子秤读数，请先连接电子秤再开启自动停萃")
-                            return
-                        }
-                        model.freeAutoStopEnabled = true
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: model.freeAutoStopEnabled ? "checkmark.circle.fill" : "circle").font(.caption)
-                        Text("到液重自动停").font(.system(size: compact ? 10 : 11.5, weight: .medium))
-                    }
-                    .foregroundColor(model.freeAutoStopEnabled ? Theme.readyGreen : Theme.studioMuted(scheme))
-                }
-                .buttonStyle(.plain)
-                Spacer(minLength: 2)
-                if model.freeAutoStopEnabled {
-                    Button { model.freeAutoStopWeightG = max(15.0, model.freeAutoStopWeightG - 5) } label: {
-                        Text("−").font(.caption.bold()).foregroundColor(Theme.studioInk(scheme)).frame(width: 20, height: 20).background(Theme.actionIdleBg(scheme)).clipShape(Circle())
-                    }.buttonStyle(.plain)
-                    Text("\(Int(model.freeAutoStopWeightG))g").font(.system(size: compact ? 10.5 : 11.5, weight: .bold).monospacedDigit()).foregroundColor(Theme.studioInk(scheme))
-                    Button { model.freeAutoStopWeightG = min(100.0, model.freeAutoStopWeightG + 5) } label: {
-                        Text("+").font(.caption.bold()).foregroundColor(Theme.studioInk(scheme)).frame(width: 20, height: 20).background(Theme.actionIdleBg(scheme)).clipShape(Circle())
-                    }.buttonStyle(.plain)
-                } else if !compact {
-                    Text("净液重 \(String(format: "%.1f", samples.last?.weight ?? 0))g").font(.caption2.monospacedDigit()).foregroundColor(Theme.studioMuted(scheme))
-                }
-                if scale.isConnected {
-                    Button {
-                        Task { _ = await model.tareCurrentScale() }
-                    } label: {
-                        Text("去皮")
-                            .font(.system(size: compact ? 9.5 : 10, weight: .semibold))
-                            .foregroundColor(Theme.studioInk(scheme))
-                            .padding(.horizontal, 7).frame(height: 20)
-                            .background(Theme.actionIdleBg(scheme)).clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("电子秤去皮")
-                }
-            }
-            if let note = fhInfoText, !compact {
-                Text(note).font(.caption2).foregroundColor(Theme.studioMuted(scheme)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .padding(compact ? 10 : 12)
-        .background(Theme.studioCard(scheme))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.pressureBlue.opacity(0.45), lineWidth: 1.2))
+        freehandUnifiedCard(compact: compact)
     }
 
     private func fhSmallActionBtn(title: String, accentText: Color? = nil, action: @escaping () -> Void) -> some View {
@@ -1405,53 +1260,224 @@ struct ExtractionRunningView: View {
     }
 
     private func freehandTakeoverCard(compact: Bool) -> some View {
-        let mode = fhSwitchMode
-        let liveMeasured = mode == .pressure ? max(1.0, machine.telemetry.pressureBar) : max(0.8, machine.telemetry.flowMlS)
+        freehandUnifiedCard(compact: compact)
+    }
+
+    /// 固定尺寸的统一手滑/接管大卡：接管前（曲线萃取中）、接管中、接管后行数与高度完全一致，绝不跳动。
+    private func freehandUnifiedCard(compact: Bool) -> some View {
+        let isHandActive = machine.runStatus == .freeVariable
+        let isCurveRunning = machine.runStatus == .profile || machine.runStatus == .manual
+        let canControl = isHandActive || isCurveRunning
+        let mode: StagePriority = isHandActive ? machine.freeSessionMode : fhSwitchMode
+        let unit = mode == .pressure ? "bar" : "ml/s"
         let upper = mode == .pressure ? FreehandLiveLogic.maxPressureLimit(userMaxPressureBar: model.settings.maxAutoPressure) : FreehandLiveLogic.maxFlowLimit()
-        let shown = fhDragValue ?? min(upper, liveMeasured)
+        let measuredVal = mode == .pressure ? machine.telemetry.pressureBar : machine.telemetry.flowMlS
+        let secondaryVal = mode == .pressure ? machine.telemetry.flowMlS : machine.telemetry.pressureBar
+        let secondaryUnit = mode == .pressure ? "ml/s" : "bar"
+        let targetVal = fhDragValue ?? (isHandActive ? (mode == .pressure ? machine.freeTargetPressure : machine.freeTargetFlow) : max(0, min(upper, measuredVal)))
+        let isTrans = machine.isFreeModeTransitioning || fhActionBusy || takeoverInFlight
 
-        return VStack(alignment: .leading, spacing: compact ? 5 : 8) {
-            HStack(spacing: 5) {
-                Image(systemName: "hand.raised.fill").font(.caption).foregroundColor(Theme.pressureBlue)
-                Text("想自己上手？随时手滑接管").font(.system(size: compact ? 11 : 12.5, weight: .bold)).foregroundColor(Theme.studioInk(scheme)).lineLimit(1)
-                Spacer(minLength: 2)
-                if takeoverInFlight {
-                    Text("接管中…").font(.caption2).foregroundColor(Theme.pressureBlue)
-                }
-            }
-            if !compact {
-                Text("当前由机身按曲线自动控泵。点按钮或拖动滑轨即可平滑切换为自由手滑，曲线和液重连续记录。")
-                    .font(.caption2).foregroundColor(Theme.studioMuted(scheme)).fixedSize(horizontal: false, vertical: true)
-            }
-            Picker("接管方式", selection: $fhSwitchMode) {
-                Text("变压接管").tag(StagePriority.pressure)
-                Text("变流接管").tag(StagePriority.flow)
-            }
-            .pickerStyle(.segmented)
+        let statusTitle: String = {
+            if takeoverInFlight { return "手滑接管中…" }
+            if machine.isFreeModeTransitioning || fhActionBusy { return "切换模式中…" }
+            if isHandActive { return "手滑中 · \(mode == .pressure ? "压力" : "流量")优先" }
+            if isCurveRunning { return "曲线自动中 · 滑动即接管" }
+            return "自由手滑台 · 开萃后可接管"
+        }()
 
-            freehandScrubberView(mode: mode, value: shown, upper: upper, measured: mode == .pressure ? machine.telemetry.pressureBar : machine.telemetry.flowMlS, height: compact ? 32 : 42, enabled: !takeoverInFlight, accent: Theme.pressureBlue, onDrag: { v, editing in
-                handleTakeoverDrag(value: v, editing: editing)
-            })
+        let infoLine: String = fhInfoText ?? (isHandActive
+            ? "按住滑轨拖动实时变压/变流，松手保持当前设定目标。"
+            : (isCurveRunning ? "点预设或拖动滑轨即可接管，曲线与液重连续记录。" : "开始萃取后此处直接接管变压/变流，卡片尺寸固定不变。"))
 
+        return VStack(alignment: .leading, spacing: compact ? 6 : 9) {
+            // 1. 标题与维度切换（位置固定）
             HStack(spacing: 6) {
+                Circle()
+                    .fill(isTrans ? Color.orange : (isHandActive ? Theme.readyGreen : Theme.pressureBlue))
+                    .frame(width: 8, height: 8)
+                Text(statusTitle)
+                    .font(.system(size: compact ? 11 : 13, weight: .bold))
+                    .foregroundColor(Theme.studioInk(scheme))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
                 Button {
-                    let initV = mode == .pressure ? max(1.0, machine.telemetry.pressureBar) : max(0.8, machine.telemetry.flowMlS)
-                    performTakeover(mode: mode, target: initV)
+                    if isHandActive {
+                        switchFreeDimension(to: mode == .pressure ? .flow : .pressure)
+                    } else {
+                        fhSwitchMode = mode == .pressure ? .flow : .pressure
+                    }
                 } label: {
-                    Text(takeoverInFlight ? "接管中…" : "按当前\(mode == .pressure ? "压力" : "流量")接管")
-                        .font(.system(size: compact ? 10.5 : 11.5, weight: .semibold))
+                    Text(mode == .pressure ? "切为变流" : "切为变压")
+                        .font(.system(size: compact ? 10.5 : 12, weight: .semibold))
                         .foregroundColor(Theme.studioInk(scheme))
-                        .frame(maxWidth: .infinity).frame(height: 30)
-                        .background(Theme.actionIdleBg(scheme)).clipShape(RoundedRectangle(cornerRadius: 8))
+                        .padding(.horizontal, compact ? 7 : 10)
+                        .frame(minHeight: compact ? 22 : 25)
+                        .background(Theme.actionIdleBg(scheme))
+                        .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(takeoverInFlight)
+                .disabled(isTrans)
+                .accessibilityIdentifier("freehandSwitchModeBtn")
             }
+
+            // 2. 目标大字 + 实测双读数（副读数始终显示，不随 compact/状态增减行）
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(String(format: "%.1f", targetVal))
+                    .font(.system(size: compact ? 26 : 32, weight: .bold, design: .rounded).monospacedDigit())
+                    .foregroundColor(Theme.studioInk(scheme))
+                    .frame(minWidth: compact ? 50 : 62, alignment: .leading)
+                Text(unit)
+                    .font(.system(size: compact ? 12 : 14, weight: .semibold))
+                    .foregroundColor(Theme.studioMuted(scheme))
+                Spacer(minLength: 4)
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text("实测 \(String(format: "%.1f", measuredVal)) \(unit)")
+                        .font(.system(size: compact ? 10.5 : 12, weight: .semibold).monospacedDigit())
+                        .foregroundColor(Theme.pressureBlue)
+                    Text("\(mode == .pressure ? "流速" : "压力") \(String(format: "%.1f", secondaryVal)) \(secondaryUnit)")
+                        .font(.system(size: compact ? 9.5 : 10).monospacedDigit())
+                        .foregroundColor(Theme.studioMuted(scheme))
+                }
+            }
+
+            // 3. 固定高度大滑轨
+            freehandScrubberView(
+                mode: mode, value: targetVal, upper: upper, measured: measuredVal,
+                height: compact ? 44 : 56, enabled: canControl && !isTrans,
+                accent: Theme.pressureBlue,
+                onDrag: { v, editing in handleTakeoverDrag(value: v, editing: editing) }
+            )
+
+            // 4. 微调与归零行（始终存在）
+            HStack(spacing: 6) {
+                fhSmallActionBtn(title: "−0.5") {
+                    applyFreeTargetOrTakeover(mode: mode, target: targetVal - 0.5)
+                }
+                fhSmallActionBtn(title: "+0.5") {
+                    applyFreeTargetOrTakeover(mode: mode, target: targetVal + 0.5)
+                }
+                fhSmallActionBtn(title: mode == .pressure ? "泄压暂停 0bar" : "停流保持 0ml/s", accentText: Theme.stopRed) {
+                    applyFreeTargetOrTakeover(mode: mode, target: 0)
+                    if isHandActive {
+                        model.showToast("已归零并保持自由手滑模式，随时滑动滑轨即可恢复出水")
+                    }
+                }
+            }
+            .disabled(!canControl || isTrans)
+            .opacity(canControl ? 1.0 : 0.45)
+
+            // 5. 快捷预设行（始终存在，点击可直接接管到该预设）
+            HStack(spacing: 6) {
+                if mode == .pressure {
+                    ForEach([3.0, 6.0, 9.0], id: \.self) { pVal in
+                        fixedPresetBtn(label: String(format: "%.0f bar", pVal)) {
+                            applyFreeTargetOrTakeover(mode: mode, target: pVal)
+                        }
+                    }
+                } else {
+                    ForEach([2.0, 4.0, 6.0], id: \.self) { fVal in
+                        fixedPresetBtn(label: String(format: "%.0f ml/s", fVal)) {
+                            applyFreeTargetOrTakeover(mode: mode, target: fVal)
+                        }
+                    }
+                }
+            }
+            .disabled(!canControl || isTrans)
+            .opacity(canControl ? 1.0 : 0.45)
+
+            // 6. 自动停萃与去皮行（控件占位恒定，不随开关伸缩）
+            HStack(spacing: 8) {
+                Button {
+                    if model.freeAutoStopEnabled {
+                        model.freeAutoStopEnabled = false
+                    } else {
+                        if !hasFreshScaleSignal {
+                            model.showToast("未检测到新鲜电子秤读数，请先连接电子秤再开启自动停萃")
+                            return
+                        }
+                        model.freeAutoStopEnabled = true
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: model.freeAutoStopEnabled ? "checkmark.circle.fill" : "circle")
+                            .font(.caption)
+                        Text("到液重自动停")
+                            .font(.system(size: compact ? 10 : 11.5, weight: .medium))
+                    }
+                    .foregroundColor(model.freeAutoStopEnabled ? Theme.readyGreen : Theme.studioMuted(scheme))
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 2)
+
+                HStack(spacing: 4) {
+                    Button { model.freeAutoStopWeightG = max(15.0, model.freeAutoStopWeightG - 5) } label: {
+                        Text("−").font(.caption.bold()).foregroundColor(Theme.studioInk(scheme))
+                            .frame(width: 20, height: 20).background(Theme.actionIdleBg(scheme)).clipShape(Circle())
+                    }.buttonStyle(.plain)
+                    Text("\(Int(model.freeAutoStopWeightG))g")
+                        .font(.system(size: compact ? 10.5 : 11.5, weight: .semibold).monospacedDigit())
+                        .foregroundColor(model.freeAutoStopEnabled ? Theme.studioInk(scheme) : Theme.studioMuted(scheme))
+                        .frame(minWidth: 26)
+                    Button { model.freeAutoStopWeightG = min(100.0, model.freeAutoStopWeightG + 5) } label: {
+                        Text("+").font(.caption.bold()).foregroundColor(Theme.studioInk(scheme))
+                            .frame(width: 20, height: 20).background(Theme.actionIdleBg(scheme)).clipShape(Circle())
+                    }.buttonStyle(.plain)
+                }
+
+                Button {
+                    if scale.isConnected {
+                        Task { _ = await model.tareCurrentScale() }
+                    } else {
+                        model.showToast("请先连接电子秤再执行去皮")
+                    }
+                } label: {
+                    Text("去皮")
+                        .font(.system(size: compact ? 9.5 : 10, weight: .semibold))
+                        .foregroundColor(scale.isConnected ? Theme.studioInk(scheme) : Theme.studioMuted(scheme))
+                        .padding(.horizontal, 7).frame(height: 20)
+                        .background(Theme.actionIdleBg(scheme)).clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("电子秤去皮")
+            }
+            .frame(minHeight: 22)
+
+            // 7. 固定高度说明框（无论提示出现/消失，高度恒定，绝不撑大卡片）
+            Text(infoLine)
+                .font(.system(size: compact ? 10 : 11))
+                .foregroundColor(fhInfoText == nil ? Theme.studioMuted(scheme) : Theme.pressureBlue)
+                .lineLimit(2)
+                .minimumScaleFactor(0.85)
+                .frame(maxWidth: .infinity, minHeight: compact ? 24 : 28, maxHeight: compact ? 24 : 28, alignment: .topLeading)
         }
-        .padding(compact ? 8 : 11)
+        .padding(compact ? 10 : 12)
         .background(Theme.studioCard(scheme))
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.studioBorder(scheme), lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.pressureBlue.opacity(isHandActive ? 0.45 : 0.3), lineWidth: 1.2))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("freehandUnifiedCard")
+    }
+
+    private func fixedPresetBtn(label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .foregroundColor(Theme.studioInk(scheme))
+                .frame(maxWidth: .infinity).frame(height: 28)
+                .background(Theme.actionIdleBg(scheme))
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func applyFreeTargetOrTakeover(mode: StagePriority, target: Double) {
+        let clamped = FreehandLiveLogic.clampTarget(mode: mode, value: target, maxPressureBar: model.settings.maxAutoPressure)
+        if machine.runStatus == .freeVariable {
+            machine.setFreeTargetLive(mode: mode, target: clamped, userMaxPressureBar: model.settings.maxAutoPressure, immediate: true)
+        } else {
+            performTakeover(mode: mode, target: clamped)
+        }
     }
 
     private func handleTakeoverDrag(value: Double, editing: Bool) {
