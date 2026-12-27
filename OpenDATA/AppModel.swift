@@ -92,6 +92,11 @@ final class AppModel: ObservableObject {
     private var trackerStopInFlight = false
     private var trackerLastAutoStopAt = Date.distantPast
     private var trackerScaleLossTicks = 0
+    private var trackerLastSampleDate: Date? = nil
+    private var trackerWasInBrewMode = false
+    private var trackerNonBrewTicks = 0
+    private var scaleZeroPresetAt: Date = .distantPast
+    @Published private(set) var brewDisplayScaleOffsetG: Double = 0
 
     init() {
         let loadedSettings = LocalStore.load(AppSettings.self, file: "settings.json", default: AppSettings())
@@ -421,6 +426,27 @@ final class AppModel: ObservableObject {
         return ok
     }
 
+    /// 萃取工作台「秤读数 g」显示的克重：本杯净液重（已扣本杯自动归零点）。
+    /// 刚停萃时保留本杯成绩不抹零，下一次开始萃取时自动归零。
+    func currentBrewDisplayWeight() -> (hasFresh: Bool, weight: Double) {
+        let snap = currentScaleSnapshot()
+        guard snap.hasFresh else { return (false, 0) }
+        return (true, max(0, snap.weight - brewDisplayScaleOffsetG))
+    }
+
+    /// 开萃前自动去皮归零：蓝牙直连秤优先硬件去皮（失败也软件兜底）；机身桥接秤记录当前读数作软件零点。
+    func prepareScaleZeroBeforeBrew() async {
+        if Date().timeIntervalSince(scaleZeroPresetAt) < 1.5 { return }
+        let rawNow = currentCupScaleWeight()
+        if scale.isConnected {
+            _ = await scale.tare()
+            brewDisplayScaleOffsetG = scale.weightG
+        } else {
+            brewDisplayScaleOffsetG = rawNow
+        }
+        scaleZeroPresetAt = Date()
+    }
+
     private func currentCupScaleWeight() -> Double {
         currentScaleSnapshot().weight
     }
@@ -478,13 +504,32 @@ final class AppModel: ObservableObject {
         }
 
         let mStatus = machine.runStatus
-        let active = mStatus == .profile || mStatus == .manual || mStatus == .freeVariable || (machine.telemetry.pressureBar > 0.9 && trackerActive)
-        if active && !trackerActive {
+        let inBrewMode = (mStatus == .profile || mStatus == .manual || mStatus == .freeVariable || machine.isFreeModeTransitioning)
+        let sampleGapTooLong = trackerActive && trackerLastSampleDate != nil && Date().timeIntervalSince(trackerLastSampleDate!) > 2.5
+        let enteringNewBrewSession = inBrewMode && (!trackerActive || !trackerWasInBrewMode || sampleGapTooLong)
+
+        if enteringNewBrewSession {
+            // 停止后快速重开：先把上一段未归档记录存进历史，绝不接在旧基准/旧样本上继续累加
+            if trackerActive && trackerSamples.count >= 3 {
+                persistTrackerShot(finishSuffix: nil)
+            }
             trackerActive = true
             trackerSamples.removeAll()
             trackerStart = Date()
             trackerIdleTicks = 0
-            trackerBaselineWeight = currentCupScaleWeight()
+            let curW = currentCupScaleWeight()
+            if Date().timeIntervalSince(scaleZeroPresetAt) <= 10.0 {
+                // 开萃前已完成自动去皮归零，沿用同一零点，不漏计开泵初段液重
+                trackerBaselineWeight = brewDisplayScaleOffsetG
+            } else {
+                // 机身键/预设等其它入口启动：同样以开萃时刻读数为基准自动归零
+                brewDisplayScaleOffsetG = curW
+                trackerBaselineWeight = curW
+            }
+            scaleZeroPresetAt = .distantPast
+            liveCurveSamples = []
+            trackerLastSampleDate = Date()
+            trackerNonBrewTicks = 0
             trackerProfile = machine.uploadedWorkingProfile ?? selectedProfile
             trackerPeakP = 0
             trackerVolumeOffsetMl = 0
@@ -493,6 +538,25 @@ final class AppModel: ObservableObject {
             trackerLastFreeMode = machine.freeSessionMode
             trackerScaleLossTicks = 0
         }
+        trackerWasInBrewMode = inBrewMode
+
+        if !inBrewMode {
+            // 退出运行态立即归档复位（不再等残压<0.7卡死 trackerActive）；停萃后大屏保留本杯克重与曲线，下次开萃自动归零
+            if trackerActive {
+                trackerNonBrewTicks += 1
+                if trackerNonBrewTicks >= 2 && !machine.isFreeModeTransitioning {
+                    let elapsedStop = Date().timeIntervalSince(trackerStart)
+                    if elapsedStop > 1.0 && trackerSamples.count >= 3 {
+                        persistTrackerShot(finishSuffix: nil)
+                    } else {
+                        trackerActive = false
+                        trackerSamples.removeAll()
+                    }
+                }
+            }
+            return
+        }
+
         guard trackerActive else { return }
 
         let t = machine.telemetry
@@ -509,6 +573,7 @@ final class AppModel: ObservableObject {
         }
         trackerSamples.append(BrewSample(seq: trackerSamples.count, time: elapsed, machineTime: t.elapsedSeconds,
                                          pressure: t.pressureBar, flow: t.flowMlS, weight: w, volume: vc.compensated, temp: t.brewTempC))
+        trackerLastSampleDate = Date()
         liveCurveSamples = trackerSamples
         trackerPeakP = max(trackerPeakP, t.pressureBar)
 
@@ -553,10 +618,6 @@ final class AppModel: ObservableObject {
             }
         }
 
-        if !machine.isFreeModeTransitioning && mStatus == .idle && t.pressureBar < 0.7 { trackerIdleTicks += 1 } else { trackerIdleTicks = 0 }
-        if trackerIdleTicks >= 5 && elapsed > 2 {
-            persistTrackerShot(finishSuffix: nil)
-        }
     }
 
     private func persistTrackerShot(finishSuffix: String?) {

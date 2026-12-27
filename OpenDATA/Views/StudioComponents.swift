@@ -511,7 +511,12 @@ struct StudioLiveTelemetryPanel: View {
             HStack(alignment: .center, spacing: 0) {
                 metricCell("机器计时", timeText)
                 metricCell("压力 bar", String(format: "%.1f", pressureBar)).padding(.leading, 6)
-                metricCell("秤读数 g", weightStr).padding(.leading, 6)
+                metricCell("秤读数 g", weightStr)
+                    .padding(.leading, 6)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("秤读数")
+                    .accessibilityValue(weightStr)
+                    .accessibilityIdentifier("liveScaleWeightValue")
                 metricCell("温度 °C", tempStr).padding(.leading, 6)
             }
             Rectangle()

@@ -336,9 +336,7 @@ struct ExtractionRunningView: View {
     }
 
     private var weightDisplay: String {
-        if scale.isConnected { return String(format: "%.1f", scale.weightG) }
-        if machine.telemetry.weightG > 0 { return String(format: "%.1f", machine.telemetry.weightG) }
-        return "0.0"
+        String(format: "%.1f", model.currentBrewDisplayWeight().weight)
     }
 
     private func activeStageInfo(elapsed: Double) -> (index: Int, progress: Double) {
@@ -1567,6 +1565,7 @@ struct ExtractionRunningView: View {
             do {
                 model.freeAutoStopEnabled = fhAutoStop
                 model.freeAutoStopWeightG = fhTargetWeight
+                await model.prepareScaleZeroBeforeBrew()
                 try await machine.switchOrTakeOverToFreeSession(mode: mode, target: initTarget, userMaxPressureBar: model.settings.maxAutoPressure)
                 model.clearLivePreviewSamples()
                 startedAt = Date()
@@ -1698,6 +1697,7 @@ struct ExtractionRunningView: View {
                     startStageText = "设水温 \(profile.brewTempC)°C"
                     try await machine.setBrewTemperature(profile.brewTempC)
                 }
+                await model.prepareScaleZeroBeforeBrew()
                 startStageText = "下发曲线校验中"
                 try await machine.startProfileBrew(profile)
                 model.touchRecentProfile(profile.id)
