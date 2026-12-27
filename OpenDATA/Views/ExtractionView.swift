@@ -198,6 +198,7 @@ struct ExtractionRunningView: View {
     @State private var fhTargetWeight: Double = 36.0
     @State private var fhSwitchMode: StagePriority = .pressure
     @State private var pendingSwitchTargetMode: StagePriority? = nil
+    @State private var pendingSwitchTarget: Double = 0
     @State private var fhDragValue: Double? = nil
     @State private var fhActionBusy = false
     @State private var takeoverInFlight = false
@@ -224,7 +225,13 @@ struct ExtractionRunningView: View {
         }
     }
 
+    /// 切维度/接管重启泵握手期间机身物理上短暂退回 idle 泄压再重启；UI 会话视同连续运行，绝不当作已结束或待机。
+    private var benchRunStatus: MachineRunStatus {
+        (machine.isFreeModeTransitioning && machine.preFreeTransitionStatus != .idle) ? machine.preFreeTransitionStatus : machine.runStatus
+    }
+
     private var isLiveRunning: Bool {
+        if machine.isFreeModeTransitioning { return true }
         if finished { return false }
         if sawRunning || machine.isBrewingLikeState { return true }
         if let launched = launchedAt { return Date().timeIntervalSince(launched) < 15 }
@@ -262,17 +269,17 @@ struct ExtractionRunningView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 350_000_000)
                 let elapsed = Date().timeIntervalSince(startedAt)
-                if machine.isBrewingLikeState || machine.telemetry.pressureBar > 1.2 {
+                if !machine.isFreeModeTransitioning && (machine.isBrewingLikeState || machine.telemetry.pressureBar > 1.2) {
                     if !sawRunning { startedAt = Date() }
                     sawRunning = true
                     launchedAt = nil
                     if finished { finished = false }
                 }
-                if completedShot == nil, let s = model.shots.first(where: { $0.startedAt.timeIntervalSince(startedAt) > -10 }) {
+                if !machine.isFreeModeTransitioning && completedShot == nil, let s = model.shots.first(where: { $0.startedAt.timeIntervalSince(startedAt) > -10 }) {
                     completedShot = s
                     if reviewText.isEmpty { reviewText = s.aiReview }
                 }
-                if sawRunning && elapsed > 8 && machine.runStatus == .idle && machine.telemetry.pressureBar < 0.6 {
+                if !machine.isFreeModeTransitioning && sawRunning && elapsed > 8 && machine.runStatus == .idle && machine.telemetry.pressureBar < 0.6 {
                     finishCup(elapsed: elapsed)
                 }
             }
@@ -410,7 +417,12 @@ struct ExtractionRunningView: View {
     }
 
     private var statusCaption: String {
-        if machine.runStatus == .freeVariable { return "自由手滑中" }
+        if machine.isFreeModeTransitioning {
+            let pre = machine.preFreeTransitionStatus
+            if pre == .freeVariable || freehandModePref { return "自由手滑中" }
+            if pre == .profile || pre == .manual || isLiveRunning { return "萃取中" }
+        }
+        if benchRunStatus == .freeVariable { return "自由手滑中" }
         if freehandModePref && !isLiveRunning { return "手滑待开始" }
         if isLiveRunning || machine.isBrewingLikeState { return "萃取中" }
         if finished { return "已结束" }
@@ -690,12 +702,12 @@ struct ExtractionRunningView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
                 VStack(spacing: 6) {
-                    if machine.runStatus != .freeVariable && machine.runStatus != .profile && machine.runStatus != .manual {
+                    if !machine.isFreeModeTransitioning && benchRunStatus != .freeVariable && benchRunStatus != .profile && benchRunStatus != .manual {
                         extractionModePickerBar(compact: true)
                     }
-                    if machine.runStatus == .freeVariable {
+                    if benchRunStatus == .freeVariable || machine.isFreeModeTransitioning {
                         freehandLiveDeck(compact: true)
-                    } else if machine.runStatus == .profile || machine.runStatus == .manual {
+                    } else if benchRunStatus == .profile || benchRunStatus == .manual {
                         freehandTakeoverCard(compact: true)
                     } else if freehandModePref {
                         freehandIdleConfigCard(compact: true)
@@ -815,11 +827,11 @@ struct ExtractionRunningView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
                 VStack(spacing: 8) {
-                    if machine.runStatus == .freeVariable {
+                    if machine.runStatus == .freeVariable || machine.isFreeModeTransitioning {
                         benchSideSummaryCard
                         freehandLiveDeck(compact: true)
                         actionButtonsRow
-                    } else if machine.runStatus == .profile || machine.runStatus == .manual {
+                    } else if benchRunStatus == .profile || benchRunStatus == .manual {
                         benchSideSummaryCard
                         freehandTakeoverCard(compact: true)
                         actionButtonsRow
@@ -853,7 +865,7 @@ struct ExtractionRunningView: View {
                     }
                     Spacer(minLength: 0)
                 }
-                .frame(width: machine.runStatus == .freeVariable ? 268 : 232)
+                .frame(width: (machine.runStatus == .freeVariable || machine.isFreeModeTransitioning) ? 268 : 232)
             }
             .frame(maxHeight: .infinity)
 
@@ -887,8 +899,8 @@ struct ExtractionRunningView: View {
 
     private func portraitBench(elapsed: Double) -> some View {
         // 固定骨架：待机、曲线萃取中、手滑接管后共用同一布局与同一高度，接管时框不放大、不移位。
-        let showIdleFreeConfig = machine.runStatus == .idle && freehandModePref
-        let modeLocked = machine.runStatus != .idle
+        let showIdleFreeConfig = benchRunStatus == .idle && freehandModePref && !machine.isFreeModeTransitioning
+        let modeLocked = benchRunStatus != .idle || machine.isFreeModeTransitioning
         return ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 telemetryBar
@@ -901,6 +913,7 @@ struct ExtractionRunningView: View {
                     .opacity(modeLocked ? 0.65 : 1.0)
                 if showIdleFreeConfig {
                     freehandIdleConfigCard(compact: false)
+                        .accessibilityIdentifier("freehandIdleConfigCardView")
                 } else {
                     // 无论曲线运行未接管、接管中还是已接管，统一渲染同一张大号固定卡片
                     freehandUnifiedCard(compact: false)
@@ -925,7 +938,7 @@ struct ExtractionRunningView: View {
                     if let blocker = freeHandStartBlocker {
                         Text(blocker).font(.caption2).foregroundColor(Theme.studioMuted(scheme))
                     }
-                } else if !canStartNow && !isLiveRunning && machine.runStatus != .freeVariable {
+                } else if !canStartNow && !isLiveRunning && !machine.isFreeModeTransitioning {
                     HStack(alignment: .top, spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill").font(.caption2).foregroundColor(Theme.studioMuted(scheme))
                         Text(startBlockerReason).font(.caption2).foregroundColor(Theme.studioMuted(scheme))
@@ -1047,15 +1060,17 @@ struct ExtractionRunningView: View {
     }
 
     private var isFreeHandChartContext: Bool {
-        if machine.runStatus == .freeVariable { return true }
+        if machine.runStatus == .freeVariable || machine.isFreeModeTransitioning { return true }
         return freehandModePref && (isLiveRunning || (!isLiveRunning && machine.runStatus != .profile && machine.runStatus != .manual))
     }
 
     private var chartDisplayProfile: BrewProfile {
         if isFreeHandChartContext {
-            let mode = machine.runStatus == .freeVariable ? machine.freeSessionMode : fhInitialMode
+            let mode: StagePriority = pendingSwitchTargetMode ?? ((benchRunStatus == .freeVariable || machine.isFreeModeTransitioning) ? machine.freeSessionMode : fhInitialMode)
             let target: Double
-            if machine.runStatus == .freeVariable {
+            if pendingSwitchTargetMode != nil {
+                target = pendingSwitchTarget
+            } else if benchRunStatus == .freeVariable || machine.isFreeModeTransitioning {
                 target = mode == .pressure ? machine.freeTargetPressure : machine.freeTargetFlow
             } else {
                 target = mode == .pressure ? fhInitialPressure : fhInitialFlow
@@ -1542,8 +1557,9 @@ struct ExtractionRunningView: View {
         let target: Double = newMode == .pressure
             ? FreehandLiveLogic.clampTarget(mode: .pressure, value: machine.telemetry.pressureBar > 0.6 ? machine.telemetry.pressureBar : (machine.freeTargetPressure > 0 ? machine.freeTargetPressure : 6.0), maxPressureBar: model.settings.maxAutoPressure)
             : FreehandLiveLogic.clampTarget(mode: .flow, value: machine.telemetry.flowMlS > 0.3 ? machine.telemetry.flowMlS : (machine.freeTargetFlow > 0 ? machine.freeTargetFlow : 3.5))
+        pendingSwitchTarget = target
         Task { @MainActor in
-            defer { fhActionBusy = false; pendingSwitchTargetMode = nil }
+            defer { fhActionBusy = false; pendingSwitchTargetMode = nil; pendingSwitchTarget = 0 }
             do {
                 try await machine.switchOrTakeOverToFreeSession(mode: newMode, target: target, userMaxPressureBar: model.settings.maxAutoPressure)
                 fhInfoText = "已切换为\(newMode == .pressure ? "压力优先（滑 bar 变压）" : "流量优先（滑 ml/s 变流）")"
@@ -1720,6 +1736,7 @@ struct ExtractionRunningView: View {
     }
 
     private func finishCup(elapsed: Double) {
+        guard !machine.isFreeModeTransitioning else { return }
         guard !finished else { return }
         lastFinishedDuration = max(1, elapsed)
         finished = true

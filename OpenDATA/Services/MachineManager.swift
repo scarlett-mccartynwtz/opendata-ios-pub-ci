@@ -46,6 +46,8 @@ final class MachineManager: ObservableObject {
     @Published var freeTargetPressure: Double = 6.0
     @Published var freeTargetFlow: Double = 4.0
     @Published var isFreeModeTransitioning: Bool = false
+    /// 切入自由模式/切维度过渡前的机身运行状态快照（与 isFreeModeTransitioning 同事务读写，供 UI 保持会话连续不闪）
+    private(set) var preFreeTransitionStatus: MachineRunStatus = .idle
     @Published var lastFreeTargetSentAt: Date? = nil
 
     private var freeTransitionToken = UUID()
@@ -292,6 +294,7 @@ final class MachineManager: ObservableObject {
         userInitiatedDisconnect = true
         freeTransitionToken = UUID()
         isFreeModeTransitioning = false
+        preFreeTransitionStatus = .idle
         pendingLiveFreeTarget = nil
         liveFreeTimerTask?.cancel()
         reconnectTask?.cancel()
@@ -936,11 +939,14 @@ final class MachineManager: ObservableObject {
 
         let token = UUID()
         freeTransitionToken = token
+        // 先记录过渡前运行状态快照，再打开过渡标志：SwiftUI 同一帧内读到的两者必定一致
+        preFreeTransitionStatus = runStatus
         isFreeModeTransitioning = true
         pendingLiveFreeTarget = nil
         defer {
             if freeTransitionToken == token {
                 isFreeModeTransitioning = false
+                preFreeTransitionStatus = .idle
             }
         }
 
@@ -950,7 +956,7 @@ final class MachineManager: ObservableObject {
                 mockBrewStart = nil
                 mockPressure = 0
                 mockFlow = 0
-                try? await Task.sleep(nanoseconds: 80_000_000)
+                try? await Task.sleep(nanoseconds: 650_000_000)
             }
             guard freeTransitionToken == token else { throw ModbusProtocolError.cancelled("手滑接管已取消") }
             freeSessionMode = mode
@@ -1038,7 +1044,6 @@ final class MachineManager: ObservableObject {
             }
             confirmed = ((try? await refreshStatusNow()) ?? .idle) == .freeVariable
         }
-        isFreeModeTransitioning = false
         if !confirmed {
             log("自由模式启动后状态未确认到 freeVariable（当前 \(runStatus.rawValue)）")
         }
@@ -1062,6 +1067,7 @@ final class MachineManager: ObservableObject {
     func stopBrewing() async throws {
         freeTransitionToken = UUID()
         isFreeModeTransitioning = false
+        preFreeTransitionStatus = .idle
         pendingLiveFreeTarget = nil
         liveFreeTimerTask?.cancel()
         liveFreeTimerTask = nil
