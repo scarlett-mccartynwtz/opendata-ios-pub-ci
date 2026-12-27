@@ -600,7 +600,7 @@ struct ExtractionRunningView: View {
                 .buttonStyle(.plain)
                 .disabled(isStarting)
                 .accessibilityIdentifier("workbenchFreehandStartBtn")
-            } else if canStartNow {
+            } else if canStartNow || isStarting {
                 Button { startBrew() } label: {
                     HStack(spacing: 6) {
                         if isStarting { ProgressView().tint(Theme.studioOnPrimary(scheme)).scaleEffect(0.8) }
@@ -801,9 +801,9 @@ struct ExtractionRunningView: View {
             } else {
                 Button { if canStartNow { startBrew() } else { model.showToast(startBlockerReason) } } label: {
                     Text(isStarting ? "下发中" : (finished ? "再来一杯" : "开始萃取")).font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(canStartNow ? Theme.studioOnPrimary(scheme) : Theme.studioMuted(scheme))
+                        .foregroundColor((canStartNow || isStarting) ? Theme.studioOnPrimary(scheme) : Theme.studioMuted(scheme))
                         .frame(maxWidth: .infinity, minHeight: 34)
-                        .background(canStartNow ? Theme.studioPrimary(scheme) : Theme.actionIdleBg(scheme))
+                        .background((canStartNow || isStarting) ? Theme.studioPrimary(scheme) : Theme.actionIdleBg(scheme))
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
                 .buttonStyle(.plain)
