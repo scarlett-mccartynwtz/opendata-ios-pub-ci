@@ -1,0 +1,858 @@
+import AudioToolbox
+import Foundation
+import SwiftUI
+import OpenDATACore
+
+struct ProposedProfile: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var profile: BrewProfile
+    var reason: String
+    var grindAdvice: String
+    var source: String
+    var createdAt: Date = Date()
+}
+
+@MainActor
+final class AppModel: ObservableObject {
+    @Published var maintenanceLogs: [MaintenanceLogEntry] {
+        didSet { LocalStore.save(maintenanceLogs, file: "maintenance_logs.json") }
+    }
+    @Published var isMaintenancePresented = false
+    @Published var isManualControlPresented = false
+    @Published var isQuickConnectPresented = false
+    @Published var settings: AppSettings {
+        didSet {
+            LocalStore.save(settings, file: "settings.json")
+            applySettingsToChildren()
+        }
+    }
+    @Published var userProfiles: [BrewProfile] {
+        didSet { LocalStore.save(userProfiles, file: "user_profiles.json") }
+    }
+    @Published var shots: [ShotRecord] {
+        didSet { LocalStore.save(shots, file: "shots.json") }
+    }
+    @Published var proposals: [ProposedProfile] {
+        didSet { LocalStore.save(proposals, file: "proposals.json") }
+    }
+    @Published var selectedProfileID: UUID {
+        didSet { UserDefaults.standard.set(selectedProfileID.uuidString, forKey: "selectedProfileID") }
+    }
+
+    @Published var toastText: String?
+    @Published var isActionBusy = false
+    @Published var liveCurveSamples: [BrewSample] = []
+
+    // OpenHOYI-aligned state: bean inventory, unified proposal inbox, extraction overlay, native editors
+    @Published var beanBatches: [BeanBatch] = []
+    @Published var beanLedger: [BeanLedgerEntry] = []
+    @Published var inboxProposals: [InboxProposal] = []
+    @Published var isAIChatPresented = false
+    @Published var isExtractionVisible = false
+    @Published var extractionSessionID: UUID = UUID()
+    @Published var brewPrepProfile: BrewProfile? = nil
+    @Published var editorLaunch: EditorLaunch? = nil
+    @Published var beanFormDraft: BeanBatch? = nil
+    @Published var reviewDraftLaunch: ReviewDraftLaunch? = nil
+    @Published var inboxSheetPresented = false
+    @Published var eventLog: [String] = []
+
+    let machine = MachineManager()
+    let scale = DirectScaleManager()
+    let grinder = DirectGrinderManager()
+    let ai = AIAssistant()
+    let mcp = LocalMCPServer()
+    let closedLoop: ClosedLoopController
+
+    private var toastGeneration = 0
+    private var trackerTask: Task<Void, Never>?
+
+    // 非闭环路径（首页手动/直接萃取）自动曲线追踪
+    private var trackerActive = false
+    private var trackerSamples: [BrewSample] = []
+    private var trackerStart = Date()
+    private var trackerIdleTicks = 0
+    private var trackerBaselineWeight = 0.0
+    private var trackerProfile: BrewProfile?
+    private var trackerPeakP = 0.0
+    private var trackerVolumeOffsetMl = 0.0
+    private var trackerLastRawVolumeMl = 0.0
+    private var trackerHadFreeHand = false
+    private var trackerLastFreeMode: StagePriority = .pressure
+    @Published var freeAutoStopEnabled = false
+    @Published var freeAutoStopWeightG: Double = 36.0
+    // AutoFlush（萃取后自动冲水降温）与常亮状态
+    @Published var autoFlushCountdownRemaining: Int? = nil
+    private var autoFlushDeadline: Date? = nil
+    private var autoFlushWasBrewing = false
+    private var autoFlushBrewStartAt: Date? = nil
+    private var autoFlushSuppressUntilIdle = false
+    private var isPerformingAutoFlush = false
+    private var autoFlushTask: Task<Void, Never>? = nil
+    private var trackerStopInFlight = false
+    private var trackerLastAutoStopAt = Date.distantPast
+    private var trackerScaleLossTicks = 0
+
+    init() {
+        let loadedSettings = LocalStore.load(AppSettings.self, file: "settings.json", default: AppSettings())
+        self.settings = loadedSettings
+        self.userProfiles = LocalStore.load([BrewProfile].self, file: "user_profiles.json", default: [])
+        self.maintenanceLogs = LocalStore.load([MaintenanceLogEntry].self, file: "maintenance_logs.json", default: [])
+        self.shots = LocalStore.load([ShotRecord].self, file: "shots.json", default: [])
+        self.proposals = LocalStore.load([ProposedProfile].self, file: "proposals.json", default: [])
+        if let savedID = UserDefaults.standard.string(forKey: "selectedProfileID").flatMap(UUID.init) {
+            self.selectedProfileID = savedID
+        } else {
+            self.selectedProfileID = BrewProfile.presets[0].id
+        }
+        self.closedLoop = ClosedLoopController()
+        self.beanBatches = LocalStore.load([BeanBatch].self, file: "beans.json", default: [])
+        self.beanLedger = LocalStore.load([BeanLedgerEntry].self, file: "bean_ledger.json", default: [])
+        self.inboxProposals = LocalStore.load([InboxProposal].self, file: "inbox_proposals.json", default: [])
+
+        ai.app = self
+        closedLoop.app = self
+        closedLoop.bean = loadedSettings.beanInput
+        closedLoop.autonomy = AutonomyLevel(rawValue: loadedSettings.defaultAutonomyRaw) ?? .l2SemiAuto
+
+        wireCallbacks()
+        applySettingsToChildren()
+        startGlobalShotTracker()
+    }
+
+    private func wireCallbacks() {
+        machine.onLastPeripheral = { [weak self] id in
+            guard let self else { return }
+            self.settings.lastPeripheralID = id?.uuidString ?? ""
+        }
+        machine.onPreferenceChange = { [weak self] in
+            guard let self else { return }
+            self.settings.isMockMode = self.machine.isMockMode
+        }
+
+        grinder.onToast = { [weak self] text in
+            self?.showToast(text)
+        }
+
+        scale.machineWeightProvider = { [weak machine] in
+            guard let machine else { return (0, 0) }
+            return (machine.telemetry.weightG, machine.telemetry.flowMlS)
+        }
+
+        mcp.toolsProvider = { [weak self] in
+            self?.mcpToolDescriptors() ?? []
+        }
+        mcp.callTool = { [weak self] name, argsDict in
+            guard let self else { return "{\"error\":\"App 不可用\"}" }
+            let client = (argsDict["_clientName"] as? String) ?? "Open MCP"
+            var clean = argsDict
+            clean.removeValue(forKey: "_clientName")
+            return await self.executeMCPTool(name: name, args: clean, clientName: client).text
+        }
+    }
+
+    private func applySettingsToChildren() {
+        machine.weightSource = settings.weightSource
+        machine.formatOverride = settings.profileFormatOverride
+        machine.autoReconnect = settings.autoReconnect
+        machine.waterSupplyMode = settings.waterSupplyMode
+        closedLoop.bean = settings.beanInput
+    }
+
+    // MARK: - 清洁保养记录与曲线排序（官方 E-Bar 维护记录 / 自定义曲线顺序）
+
+    @discardableResult
+    func recordMaintenanceLog(kind: String, timeS: Double, standbyS: Double, count: Int, note: String = "") -> MaintenanceLogEntry {
+        let entry = MaintenanceLogEntry(kind: kind, timeS: timeS, standbyS: standbyS, count: count, note: note)
+        maintenanceLogs.insert(entry, at: 0)
+        if maintenanceLogs.count > 120 {
+            maintenanceLogs = Array(maintenanceLogs.prefix(120))
+        }
+        let updated = MaintenanceReminderLogic.applyCleaning(kind: kind, lastDaily: settings.lastDailyCleanAt,
+                                                              lastDeep: settings.lastDeepCleanAt, now: entry.startedAt)
+        settings.lastDailyCleanAt = updated.daily
+        settings.lastDeepCleanAt = updated.deep
+        return entry
+    }
+
+    func skipMaintenanceReminder(deep: Bool) {
+        let now = Date()
+        if deep {
+            settings.lastDeepCleanAt = now
+            settings.lastDailyCleanAt = now
+        } else {
+            settings.lastDailyCleanAt = now
+        }
+        settings = settings
+        showToast(deep ? "已跳过本次深度清洁提醒并顺延周期" : "已跳过本次日常清洁提醒并顺延周期")
+    }
+
+    func deleteMaintenanceLogs(at offsets: IndexSet) {
+        maintenanceLogs.remove(atOffsets: offsets)
+    }
+
+    func clearMaintenanceLogs() {
+        maintenanceLogs.removeAll()
+        showToast("已清空本地维护记录")
+    }
+
+    func moveUserProfiles(from source: IndexSet, to destination: Int) {
+        userProfiles.move(fromOffsets: source, toOffset: destination)
+    }
+
+    func setWaterSupplyMode(_ mode: String) {
+        settings.waterSupplyMode = mode
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.machine.setWaterSupplyMode(mode)
+                self.showToast(mode == "supply" ? "已切换上水模式，缺水报警已关闭" : "已切换水箱模式，缺水报警已开启")
+            } catch {
+                self.machine.log("设置供水模式失败：\(error.localizedDescription)")
+                self.showToast("缺水报警开关写入失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func bootstrapOnAppear() {
+        if settings.isMockMode {
+            machine.setMockMode(true)
+        } else if settings.autoReconnect && !settings.lastPeripheralID.isEmpty {
+            machine.reconnectLast(savedIDString: settings.lastPeripheralID)
+        }
+        if UserDefaults.standard.bool(forKey: "mcpEnabled") { mcp.start(port: settings.mcpPort) }
+    }
+
+    var allProfiles: [BrewProfile] {
+        let customIDs = Set(userProfiles.map { $0.id })
+        return BrewProfile.presets.filter { !customIDs.contains($0.id) } + userProfiles
+    }
+
+    var selectedProfile: BrewProfile {
+        allProfiles.first(where: { $0.id == selectedProfileID }) ?? BrewProfile.presets[0]
+    }
+
+
+    func openExtraction(profile: BrewProfile) {
+        selectedProfileID = profile.id
+        touchRecentProfile(profile.id)
+        brewPrepProfile = nil
+        extractionSessionID = UUID()
+        isExtractionVisible = true
+    }
+
+    func showToast(_ text: String) {
+        toastGeneration += 1
+        let gen = toastGeneration
+        toastText = text
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard let self, self.toastGeneration == gen else { return }
+            self.toastText = nil
+        }
+    }
+
+    func runAsyncAction(_ label: String, successText: String? = nil, action: @escaping () async throws -> Void) {
+        guard !isActionBusy else { return }
+        isActionBusy = true
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await action()
+                self.isActionBusy = false
+                if let successText { self.showToast(successText) }
+            } catch {
+                self.isActionBusy = false
+                self.machine.log("\(label)失败：\(error.localizedDescription)")
+                self.showToast("\(label)失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    // MARK: - 曲线库
+
+    func toggleFavorite(_ id: UUID) {
+        let key = id.uuidString
+        if settings.favorites.contains(key) { settings.favorites.removeAll { $0 == key } }
+        else { settings.favorites.append(key) }
+    }
+
+    func isFavorite(_ id: UUID) -> Bool { settings.favorites.contains(id.uuidString) }
+
+    func saveUserProfile(_ profile: BrewProfile, select: Bool = true) {
+        var p = profile
+        p.updatedAt = Date()
+        if let idx = userProfiles.firstIndex(where: { $0.id == p.id }) {
+            userProfiles[idx] = p
+        } else {
+            if BrewProfile.presets.contains(where: { $0.id == p.id }) { p.id = UUID() }
+            userProfiles.append(p)
+        }
+        if select { selectedProfileID = p.id }
+        recordEvent("curve.saved", p.name)
+        showToast("已保存曲线「\(p.name)」")
+    }
+
+    func deleteUserProfile(id: UUID) {
+        userProfiles.removeAll { $0.id == id }
+        if selectedProfileID == id { selectedProfileID = allProfiles.first?.id ?? BrewProfile.presets[0].id }
+    }
+
+    func importProfileData(_ data: Data) {
+        do {
+            var p = try ProfileShareCodec.decode(data)
+            if allProfiles.contains(where: { $0.id == p.id }) { p.id = UUID() }
+            let issues = ProfileCompiler.validationErrors(p)
+            guard issues.isEmpty else { showToast("导入曲线参数有误：\(issues.first ?? "")"); return }
+            p.isAI = false
+            saveUserProfile(p, select: true)
+        } catch {
+            showToast("无法识别 JSON 曲线：\(error.localizedDescription)")
+        }
+    }
+
+    private var profileShareURLCache: [UUID: (url: URL, updatedAt: Date)] = [:]
+
+    /// 带内存缓存的曲线分享临时文件 URL（避免在 SwiftUI body 求值时每次重绘都重写磁盘）
+    func cachedProfileShareURL(_ profile: BrewProfile) -> URL? {
+        if let hit = profileShareURLCache[profile.id], hit.updatedAt == profile.updatedAt,
+           FileManager.default.fileExists(atPath: hit.url.path) {
+            return hit.url
+        }
+        guard let url = profileFileURL(profile) else { return nil }
+        profileShareURLCache[profile.id] = (url, profile.updatedAt)
+        return url
+    }
+
+    func profileFileURL(_ profile: BrewProfile) -> URL? {
+        guard let data = try? ProfileShareCodec.encode(profile) else { return nil }
+        return try? LocalStore.writeTemp(data, filename: "\(profile.name)-\(Int(Date().timeIntervalSince1970)).json")
+    }
+
+    @discardableResult
+    func acceptProposal(_ proposal: ProposedProfile) -> BrewProfile {
+        var p = proposal.profile
+        if allProfiles.contains(where: { $0.id == p.id }) { p.id = UUID() }
+        p.isAI = true
+        saveUserProfile(p, select: true)
+        proposals.removeAll { $0.id == proposal.id }
+        return p
+    }
+
+    func dismissProposal(_ proposal: ProposedProfile) {
+        proposals.removeAll { $0.id == proposal.id }
+    }
+
+    // MARK: - 历史记录
+
+    func addShot(_ shot: ShotRecord) {
+        shots.insert(shot, at: 0)
+        if shots.count > 400 { shots = Array(shots.prefix(400)) }
+        if settings.autoReviewAfterShot && ai.hasAPIKey {
+            Task { [weak self] in
+                guard let self else { return }
+                if let text = try? await self.ai.reviewShot(shot) { self.updateShotReview(id: shot.id, text: text) }
+            }
+        }
+    }
+
+    func updateShotFeedback(id: UUID, tags: [String], note: String) {
+        guard let i = shots.firstIndex(where: { $0.id == id }) else { return }
+        shots[i].tasteTags = tags
+        shots[i].notes = note
+    }
+
+    func updateShotReview(id: UUID, text: String) {
+        guard let i = shots.firstIndex(where: { $0.id == id }) else { return }
+        shots[i].aiReview = text
+    }
+
+    func updateShotMeta(id: UUID, yield: Double? = nil, rating: Int? = nil, tags: [String]? = nil, notes: String? = nil) {
+        guard let i = shots.firstIndex(where: { $0.id == id }) else { return }
+        if let yield { shots[i].measuredYieldG = yield }
+        if let rating { shots[i].rating = rating }
+        if let tags { shots[i].tasteTags = tags }
+        if let notes { shots[i].notes = notes }
+    }
+
+    func deleteShot(id: UUID) { shots.removeAll { $0.id == id } }
+
+    func exportShotsCSVURL() -> URL? {
+        var lines = ["时间,曲线,豆子,粉量g,目标液重g,液重g,粉水比,时长s,峰值压力bar,平均压力bar,峰值流量ml/s,评分,标签,备注"]
+        let fmt = ISO8601DateFormatter()
+        for s in shots.reversed() {
+            let cols = [fmt.string(from: s.startedAt), s.profileName, s.beanName, String(format: "%.1f", s.doseG),
+                        String(format: "%.1f", s.targetYieldG), String(format: "%.1f", s.measuredYieldG), s.ratioText,
+                        String(format: "%.1f", s.durationS), String(format: "%.2f", s.peakPressure),
+                        String(format: "%.2f", s.avgPressure), String(format: "%.2f", s.peakFlow),
+                        String(s.rating), s.tasteTags.joined(separator: "|"), s.notes]
+            let escaped = cols.map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+            lines.append(escaped.joined(separator: ","))
+        }
+        return try? LocalStore.writeTemp(Data(("\u{FEFF}" + lines.joined(separator: "\n")).utf8), filename: "OpenDATA-萃取历史.csv")
+    }
+
+    // MARK: - 非闭环萃取自动追踪
+
+    /// 统一电子秤快照：直连秤优先（查新鲜度 1.5s），否则机身桥接秤（需有秤信号且遥测新鲜），与闭环判定一致。
+    func currentScaleSnapshot() -> (hasFresh: Bool, age: Double, weight: Double, canTare: Bool) {
+        if scale.isConnected {
+            let age = scale.sampleAgeSeconds
+            let fresh = age.isFinite && age >= 0 && age <= 1.5
+            return (fresh, age, scale.weightG, true)
+        }
+        let m = machine
+        let hasScaleSignal = m.connectedScaleName != nil || abs(m.telemetry.weight1415G) > 0.01 || abs(m.telemetry.weight1412G) > 0.01 || m.isMockMode
+        if hasScaleSignal {
+            let age = m.telemetryAgeSeconds
+            let fresh = m.isConnected && age.isFinite && age >= 0 && age <= 1.5
+            return (fresh, age, m.telemetry.weightG, false)
+        }
+        return (false, 999, 0, false)
+    }
+
+    func tareCurrentScale() async -> Bool {
+        guard scale.isConnected else {
+            showToast("秤去皮需要连接蓝牙电子秤（机身桥接秤请在机身秤面操作）")
+            return false
+        }
+        let ok = await scale.tare()
+        showToast(ok ? "电子秤已去皮归零" : "秤去皮指令未成功，请重试")
+        return ok
+    }
+
+    private func currentCupScaleWeight() -> Double {
+        currentScaleSnapshot().weight
+    }
+
+    private func startGlobalShotTracker() {
+        trackerTask?.cancel()
+        trackerTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                self?.tickGlobalShotTracker()
+            }
+        }
+    }
+
+    private func tickGlobalShotTracker() {
+        let st = machine.runStatus
+        let brewLike = st == .profile || st == .manual || st == .freeVariable || machine.isFreeModeTransitioning
+        let wantKeepScreenOn = settings.keepScreenOnDuringBrew && (brewLike || trackerActive)
+        if UIApplication.shared.isIdleTimerDisabled != wantKeepScreenOn {
+            UIApplication.shared.isIdleTimerDisabled = wantKeepScreenOn
+        }
+
+        tickAutoFlushStateMachine()
+
+        guard !isPerformingAutoFlush else {
+            trackerActive = false
+            return
+        }
+
+        guard machine.isConnected, machine.isReady else {
+            if trackerActive {
+                // 萃取途中断连：保留半截历史 + 声光告警提醒立即按机身键，绝不静默丢弃假装没事
+                if trackerSamples.count >= 10 {
+                    persistTrackerShot(finishSuffix: "（蓝牙断连中断）")
+                    recordEvent("shot.interrupted", "萃取中蓝牙断开，已保存断点前记录")
+                    Task { @MainActor in
+                        for _ in 0..<3 {
+                            AudioServicesPlaySystemSound(1005)
+                            try? await Task.sleep(nanoseconds: 420_000_000)
+                        }
+                    }
+                    showToast("警告：萃取中蓝牙连接断开！已保存当前记录。App 无法远程停泵，请立即按机身停止键！")
+                } else {
+                    trackerActive = false
+                }
+            }
+            return
+        }
+
+        let clPhase = closedLoop.phase
+        if clPhase == .extracting || clPhase == .taring {
+            if trackerActive { trackerActive = false }
+            if clPhase == .extracting { liveCurveSamples = closedLoop.liveSamples }
+            return
+        }
+
+        let mStatus = machine.runStatus
+        let active = mStatus == .profile || mStatus == .manual || mStatus == .freeVariable || (machine.telemetry.pressureBar > 0.9 && trackerActive)
+        if active && !trackerActive {
+            trackerActive = true
+            trackerSamples.removeAll()
+            trackerStart = Date()
+            trackerIdleTicks = 0
+            trackerBaselineWeight = currentCupScaleWeight()
+            trackerProfile = machine.uploadedWorkingProfile ?? selectedProfile
+            trackerPeakP = 0
+            trackerVolumeOffsetMl = 0
+            trackerLastRawVolumeMl = machine.telemetry.volumeMl
+            trackerHadFreeHand = (mStatus == .freeVariable)
+            trackerLastFreeMode = machine.freeSessionMode
+            trackerScaleLossTicks = 0
+        }
+        guard trackerActive else { return }
+
+        let t = machine.telemetry
+        let elapsed = Date().timeIntervalSince(trackerStart)
+        let scaleSnap = currentScaleSnapshot()
+        // 基线只在秤有新鲜读数时扣除；无秤时净重恒为 0，绝不拿机身恒 0 冒充秤读数触发逻辑
+        let w = scaleSnap.hasFresh ? max(0, scaleSnap.weight - trackerBaselineWeight) : 0.0
+        let vc = FreehandLiveLogic.volumeCompensation(rawVolume: t.volumeMl, previousRawVolume: trackerLastRawVolumeMl, currentOffset: trackerVolumeOffsetMl)
+        trackerVolumeOffsetMl = vc.offset
+        trackerLastRawVolumeMl = t.volumeMl
+        if mStatus == .freeVariable {
+            trackerHadFreeHand = true
+            trackerLastFreeMode = machine.freeSessionMode
+        }
+        trackerSamples.append(BrewSample(seq: trackerSamples.count, time: elapsed, machineTime: t.elapsedSeconds,
+                                         pressure: t.pressureBar, flow: t.flowMlS, weight: w, volume: vc.compensated, temp: t.brewTempC))
+        liveCurveSamples = trackerSamples
+        trackerPeakP = max(trackerPeakP, t.pressureBar)
+
+        // 手滑到液重自动停萃（严格校验新鲜秤；秤掉线自动关闭开关防静默失效）
+        if mStatus == .freeVariable && !machine.isFreeModeTransitioning && freeAutoStopEnabled {
+            if !scaleSnap.hasFresh {
+                trackerScaleLossTicks += 1
+                if trackerScaleLossTicks >= 12 {
+                    freeAutoStopEnabled = false
+                    trackerScaleLossTicks = 0
+                    showToast("电子秤数据中断，自动停萃已自动关闭，请手动控制或按机身键停萃")
+                }
+            } else {
+                trackerScaleLossTicks = 0
+                if FreehandLiveLogic.isAutoStopReached(netWeightG: w, targetWeightG: freeAutoStopWeightG, enabled: true) {
+                    freeAutoStopEnabled = false
+                    let targetStr = String(format: "%.0f", freeAutoStopWeightG)
+                    requestSafetyAutoStop(reason: "已达目标液重 \(targetStr)g，已自动停泵")
+                }
+            }
+        } else if mStatus != .freeVariable {
+            trackerScaleLossTicks = 0
+        }
+
+        // 普通分段曲线 App 侧保护：有秤且按重量时与机身双保险按重停；无新鲜秤时用泵水量上限保险丝防超萃
+        if mStatus == .profile && elapsed > 2.0 {
+            let tp = trackerProfile
+            if let tp = tp, tp.finishKind == .weight, tp.finishValue > 0, scaleSnap.hasFresh, !trackerHadFreeHand {
+                if w >= max(5.0, tp.finishValue - settings.preDripCompensation) {
+                    requestSafetyAutoStop(reason: "已达目标液重 \(Int((tp.finishValue).rounded()))g（App 辅助停泵）")
+                }
+            }
+            if !scaleSnap.hasFresh && vc.compensated >= settings.volumeCeilingMl, settings.volumeCeilingMl > 20 {
+                requestSafetyAutoStop(reason: "未检测到新鲜电子秤，已达安全泵水量上限 \(Int(settings.volumeCeilingMl))mL，已自动停泵")
+            }
+            if let tp = tp, !tp.usesRecordingCurve {
+                let planned = Double(tp.plannedWallDuration)
+                let wallLimit = min(200.0, max(45.0, planned + 25.0))
+                if elapsed > wallLimit {
+                    requestSafetyAutoStop(reason: "萃取墙钟超出安全上限，已自动停泵")
+                }
+            }
+        }
+
+        if !machine.isFreeModeTransitioning && mStatus == .idle && t.pressureBar < 0.7 { trackerIdleTicks += 1 } else { trackerIdleTicks = 0 }
+        if trackerIdleTicks >= 5 && elapsed > 2 {
+            persistTrackerShot(finishSuffix: nil)
+        }
+    }
+
+    private func persistTrackerShot(finishSuffix: String?) {
+        guard trackerActive || !trackerSamples.isEmpty else { return }
+        trackerActive = false
+        let mStatus = machine.runStatus
+        let t = machine.telemetry
+        let elapsed = Date().timeIntervalSince(trackerStart)
+        let scaleSnap = currentScaleSnapshot()
+        let w = scaleSnap.hasFresh ? max(0, scaleSnap.weight - trackerBaselineWeight) : (trackerSamples.last?.weight ?? 0)
+        let pressures = trackerSamples.map { $0.pressure }
+        let avgP = pressures.isEmpty ? trackerPeakP : pressures.reduce(0, +) / Double(pressures.count)
+        let yield = w.rounded()
+        let duration = (elapsed * 10).rounded() / 10
+        let p = trackerProfile ?? selectedProfile
+        var name = (mStatus == .manual && !trackerHadFreeHand) ? "手动萃取" : p.name
+        var snapshot = p
+        if trackerHadFreeHand {
+            name = trackerLastFreeMode == .pressure ? "自由手滑变压" : "自由手滑变流"
+            let brewC: Int = t.brewTempC > 1 ? Int(t.brewTempC.rounded()) : machine.config.brewTempTarget
+            let rawPts = trackerSamples.map { FreeCurvePoint(tMs: Int(($0.time * 1000).rounded()), pressure: $0.pressure, flow: $0.flow, volumeMl: $0.volume, weightG: $0.weight) }
+            let rec = FreeCurveRecording(mode: trackerLastFreeMode, points: rawPts)
+            if let built = FreeCurveLosslessBuilder.build(recording: rec, brewTempC: brewC, name: name) {
+                snapshot = built
+            } else if let compressed = FreehandRecordingCompressor.compress(samples: trackerSamples.map { FreehandSample(t: $0.time, pressure: $0.pressure, flow: $0.flow) }, mode: trackerLastFreeMode, brewTempC: brewC, name: name) {
+                snapshot = compressed
+            }
+        }
+        if let suffix = finishSuffix { name += suffix }
+        let shot = ShotRecord(startedAt: trackerStart, endedAt: Date(), profileId: snapshot.id, profileName: name,
+                              profileSnapshot: snapshot, beanName: preparedBean?.name ?? settings.beanInput.beanName,
+                              doseG: preparedBean != nil ? settings.preparedDoseG : settings.beanInput.doseG,
+                              targetYieldG: snapshot.finishKind == .weight ? snapshot.finishValue : 0,
+                              measuredYieldG: yield, durationS: max(0.1, duration), peakPressure: trackerPeakP,
+                              avgPressure: avgP, peakFlow: trackerSamples.map { $0.flow }.max() ?? 0,
+                              samples: trackerSamples, isMock: machine.isMockMode)
+        addShot(shot)
+        recordEvent(finishSuffix == nil ? "shot.completed" : "shot.interrupted", "\(shot.profileName) · \(String(format: "%.1f", shot.measuredYieldG))g")
+        if finishSuffix == nil && settings.autoReviewAfterShot && !shot.isMock && shot.samples.count >= 10 {
+            let sid = shot.id
+            Task { [weak self] in
+                guard let self, let text = await self.requestAIReview(for: shot) else { return }
+                self.updateShotReview(id: sid, text: text)
+            }
+        }
+        trackerSamples.removeAll()
+    }
+
+    private func requestSafetyAutoStop(reason: String) {
+        if trackerStopInFlight { return }
+        if Date().timeIntervalSince(trackerLastAutoStopAt) < 3.0 { return }
+        trackerStopInFlight = true
+        trackerLastAutoStopAt = Date()
+        showToast(reason)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await self.machine.stopBrewing()
+                self.machine.log("安全自动停泵已确认：\(reason)")
+            } catch {
+                AudioServicesPlaySystemSound(1005)
+                self.showToast("自动停泵指令未确认完成：\(error.localizedDescription)。请按机身停止键！")
+            }
+            self.trackerStopInFlight = false
+        }
+    }
+
+    func cancelAutoFlushCountdown() {
+        autoFlushDeadline = nil
+        autoFlushCountdownRemaining = nil
+    }
+
+    private func tickAutoFlushStateMachine() {
+        guard settings.autoFlushEnabled, machine.isConnected, machine.isReady, !machine.isMockMode else {
+            autoFlushDeadline = nil
+            autoFlushCountdownRemaining = nil
+            autoFlushWasBrewing = false
+            autoFlushBrewStartAt = nil
+            autoFlushSuppressUntilIdle = false
+            return
+        }
+        if isPerformingAutoFlush || machine.isFreeModeTransitioning { return }
+        let st = machine.runStatus
+        if st == .profile || st == .manual || st == .freeVariable {
+            if closedLoop.phase == .extracting || closedLoop.phase == .taring { autoFlushSuppressUntilIdle = true }
+            autoFlushDeadline = nil
+            autoFlushCountdownRemaining = nil
+            if !autoFlushWasBrewing {
+                autoFlushWasBrewing = true
+                autoFlushBrewStartAt = Date()
+            }
+        } else if st == .idle {
+            if autoFlushWasBrewing {
+                let dur = Date().timeIntervalSince(autoFlushBrewStartAt ?? Date())
+                autoFlushWasBrewing = false
+                autoFlushBrewStartAt = nil
+                let canTrigger = !autoFlushSuppressUntilIdle && dur >= 5.0 && machine.effectiveErrorCode == 0 && closedLoop.phase != .extracting
+                autoFlushSuppressUntilIdle = false
+                if canTrigger {
+                    let delay = min(15, max(3, settings.autoFlushDelayS))
+                    autoFlushDeadline = Date().addingTimeInterval(Double(delay))
+                    autoFlushCountdownRemaining = delay
+                }
+            } else if let deadline = autoFlushDeadline {
+                if machine.effectiveErrorCode != 0 || closedLoop.phase == .extracting {
+                    cancelAutoFlushCountdown()
+                    return
+                }
+                let rem = Int(ceil(deadline.timeIntervalSinceNow))
+                if rem <= 0 {
+                    cancelAutoFlushCountdown()
+                    startAutoFlushNow()
+                } else {
+                    autoFlushCountdownRemaining = rem
+                }
+            }
+        } else {
+            // .cleaning / .waterFlow / .unknown 期间不自动冲水
+            autoFlushDeadline = nil
+            autoFlushCountdownRemaining = nil
+            autoFlushWasBrewing = false
+            autoFlushBrewStartAt = nil
+        }
+    }
+
+    func startAutoFlushNow() {
+        guard !isPerformingAutoFlush else { return }
+        guard machine.isConnected, machine.isReady, machine.runStatus == .idle, machine.effectiveErrorCode == 0 else {
+            showToast("机器当前不在待机或无连接，已取消本次自动冲水")
+            return
+        }
+        autoFlushTask?.cancel()
+        isPerformingAutoFlush = true
+        autoFlushTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await self.machine.performLowPressureFlush(timeS: 4.0, pressureBar: 2.5)
+                self.recordMaintenanceLog(kind: "autoFlush", timeS: 4.0, standbyS: 0, count: 1, note: "萃取后 4s / 2.5 bar 低压冲水，机身 M 键参数已恢复")
+            } catch {
+                self.showToast("自动冲水未执行：\(error.localizedDescription)")
+            }
+            self.isPerformingAutoFlush = false
+            self.autoFlushWasBrewing = false
+            self.autoFlushBrewStartAt = nil
+            self.autoFlushSuppressUntilIdle = false
+        }
+    }
+
+    // MARK: - 工具与 MCP 共享执行器
+
+    func executeTool(name: String, argumentsJSON: String) async -> String {
+        let argsData = Data(argumentsJSON.utf8)
+        let args = (try? JSONSerialization.jsonObject(with: argsData) as? [String: Any]) ?? [:]
+
+        switch name {
+        case "get_machine_status":
+            let obj: [String: Any] = [
+                "connected": machine.isConnected, "ready": machine.isReady, "mockMode": machine.isMockMode,
+                "deviceName": machine.connectedDeviceName, "runStatus": machine.runStatus.rawValue, "runStatusLabel": machine.runStatus.label,
+                "brewTempC": r1(machine.telemetry.brewTempC), "targetBrewTempC": machine.config.brewTempTarget,
+                "steamTempC": r1(machine.telemetry.steamTempC), "targetSteamTempC": machine.config.steamTempTarget,
+                "brewBoilerEnabled": machine.config.brewBoilerEnabled, "steamBoilerEnabled": machine.config.steamBoilerEnabled,
+                "pressureBar": r1(machine.telemetry.pressureBar), "flowMlS": r1(machine.telemetry.flowMlS),
+                "pumpVolumeMl": machine.telemetry.volumeMl, "scaleWeightG": r1(machine.telemetry.weightG),
+                "scale1415G": r1(machine.telemetry.weight1415G), "scale1412G": r1(machine.telemetry.weight1412G),
+                "machineScaleConnected": machine.connectedScaleName as Any, "directScaleConnected": scale.isConnected,
+                "directScaleWeightG": r1(scale.weightG), "errorCode": machine.telemetry.errorCode,
+                "errorText": machine.telemetry.errorText as Any, "firmware": machine.firmwareVersion as Any,
+                "profileFormat": machine.effectiveFormat.rawValue, "lastUploadSummary": machine.lastUploadSummary,
+                "lastUploadVerified": machine.lastUploadVerified
+            ]
+            return dictString(obj)
+
+        case "list_profiles":
+            let arr: [[String: Any]] = allProfiles.prefix(50).map { p in
+                [
+                    "id": p.id.uuidString, "name": p.name, "roastTag": p.roastTag, "brewTempC": p.brewTempC,
+                    "finishKind": p.finishKind.rawValue, "finishValue": p.finishValue, "stageCount": p.stages.count,
+                    "isAI": p.isAI, "summary": p.stages.map { "\($0.label):\($0.priority.rawValue) \($0.duration)s" }.joined(separator: " -> ")
+                ]
+            }
+            return arrayString(arr)
+
+        case "get_profile_detail":
+            let idStr = args["id"] as? String
+            let found = idStr.flatMap(UUID.init).flatMap { id in allProfiles.first { $0.id == id } } ?? selectedProfile
+            let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+            return String(data: (try? encoder.encode(found)) ?? Data(), encoding: .utf8) ?? "{}"
+
+        case "get_shot_history":
+            let limit = min(max((args["limit"] as? Int) ?? (Int(args["limit"] as? Double ?? 5)), 1), 20)
+            let fmt = ISO8601DateFormatter()
+            let arr: [[String: Any]] = shots.prefix(limit).map { s in
+                [
+                    "id": s.id.uuidString, "time": fmt.string(from: s.startedAt), "profile": s.profileName, "bean": s.beanName,
+                    "doseG": s.doseG, "targetYieldG": s.targetYieldG, "measuredYieldG": s.measuredYieldG, "ratio": s.ratioText,
+                    "durationS": s.durationS, "peakPressureBar": s.peakPressure, "avgPressureBar": s.avgPressure,
+                    "peakFlowMlS": s.peakFlow, "tasteTags": s.tasteTags, "rating": s.rating, "notes": s.notes, "mock": s.isMock
+                ]
+            }
+            return arrayString(arr)
+
+        case "get_shot_curve":
+            let idStr = args["id"] as? String
+            let shot = idStr.flatMap(UUID.init).flatMap { id in shots.first { $0.id == id } } ?? shots.first
+            guard let shot else { return "{\"samples\":[],\"message\":\"暂无历史萃取曲线\"}" }
+            let maxPoints = min(max((args["maxPoints"] as? Int) ?? 60, 10), 200)
+            let samples = downsample(shot.samples, limit: maxPoints)
+            return arrayString(samples.map { s in
+                ["time": r1(s.time), "pressureBar": r1(s.pressure), "flowMlS": (s.flow * 100).rounded() / 100,
+                 "weightG": r1(s.weight), "tempC": r1(s.temp)]
+            })
+
+        case "propose_profile":
+            do {
+                guard let data = argumentsJSON.data(using: .utf8) else { throw ModbusProtocolError.invalidArgument("空 JSON") }
+                let j = try JSONValue.parse(data)
+                var p = try ProfileShareCodec.profile(from: j)
+                let issues = ProfileCompiler.validationErrors(p)
+                guard issues.isEmpty else {
+                    return dictString(["ok": false, "validationIssues": issues, "hint": "请修正参数后再次调用 propose_profile"])
+                }
+                p.isAI = true
+                let reason = (args["reason"] as? String) ?? (j["reason"]?.stringValue ?? "")
+                let grind = (args["grindAdvice"] as? String) ?? (j["grindAdvice"]?.stringValue ?? "")
+                let proposal = ProposedProfile(profile: p, reason: reason, grindAdvice: grind, source: "AI 工具提案")
+                proposals.insert(proposal, at: 0)
+                return dictString([
+                    "ok": true, "proposalId": proposal.id.uuidString, "profileName": p.name,
+                    "status": "已进入 App 待确认提案区。请在回复中说明曲线要点，并提示用户点提案卡片上的保存或下发按钮；不要声称已经写入咖啡机。"
+                ])
+            } catch {
+                return dictString(["ok": false, "error": error.localizedDescription])
+            }
+
+        case "get_closed_loop_status":
+            let cl = closedLoop
+            let candidateSummary: [String: Any]? = cl.candidate.map { ["id": $0.id.uuidString, "name": $0.name, "temp": $0.brewTempC, "target": $0.finishValue, "stages": $0.stages.count] }
+            var obj: [String: Any] = [
+                "armed": cl.phase != .idle, "phase": cl.phase.rawValue, "autonomy": cl.autonomy.rawValue,
+                "statusMessage": cl.statusMessage, "iteration": cl.currentIteration, "completedInBatch": cl.completedInBatch,
+                "lastUploadVerified": machine.lastUploadVerified, "canStartBySafetyGates": SafetyGate.canStart(cl.checks)
+            ]
+            obj["candidate"] = candidateSummary ?? NSNull()
+            return dictString(obj)
+
+        default:
+            return "{\"error\":\"不存在的工具：\(name)\"}"
+        }
+    }
+
+    @discardableResult
+    func testAIConnection() async -> String {
+        guard !isActionBusy else { return "当前有任务执行中，请稍后再测试" }
+        isActionBusy = true
+        defer { isActionBusy = false }
+        let providerName = settings.aiProviderShortTitle
+        do {
+            let reply = try await OpenAICompatibleClient.chat(apiKey: ai.getAPIKey(), baseURL: settings.aiBaseURL,
+                                                               model: settings.aiModel, protocolKind: settings.aiProtocolKind,
+                                                               initialMessages: [["role": "user", "content": "测试连接，请只回复四个字：连接正常。"]],
+                                                               tools: nil, timeout: 30)
+            let msg = "\(providerName) 连接成功：\(String(reply.prefix(40)))"
+            showToast(msg)
+            return msg
+        } catch {
+            let msg = "\(providerName) 连接失败：\(error.localizedDescription)"
+            showToast(msg)
+            return msg
+        }
+    }
+
+    func requestAIReview(for shot: ShotRecord) async -> String? {
+        do { return try await ai.reviewShot(shot) }
+        catch { showToast("AI 复盘失败：\(error.localizedDescription)"); return nil }
+    }
+
+    private func r1(_ v: Double) -> Double { (v * 10).rounded() / 10 }
+    private func dictString(_ dict: [String: Any]) -> String {
+        // NSNull / Optional 清理
+        let clean = dict.mapValues { v -> Any in
+            let mirror = Mirror(reflecting: v)
+            if mirror.displayStyle == .optional {
+                if let child = mirror.children.first { return child.value }
+                return NSNull()
+            }
+            return v
+        }
+        return String(data: (try? JSONSerialization.data(withJSONObject: clean, options: .sortedKeys)) ?? Data("{}".utf8), encoding: .utf8) ?? "{}"
+    }
+    private func arrayString(_ arr: [[String: Any]]) -> String {
+        String(data: (try? JSONSerialization.data(withJSONObject: arr)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
+    }
+    private func downsample(_ arr: [BrewSample], limit: Int) -> [BrewSample] {
+        guard arr.count > limit, limit > 1 else { return arr }
+        let step = Double(arr.count - 1) / Double(limit - 1)
+        return (0..<limit).map { arr[min(arr.count - 1, Int((Double($0) * step).rounded()))] }
+    }
+}

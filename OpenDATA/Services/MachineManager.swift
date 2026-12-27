@@ -1,0 +1,1839 @@
+import Foundation
+import CoreBluetooth
+import OpenDATACore
+
+@MainActor
+final class MachineManager: ObservableObject {
+    // 展示与状态
+    @Published var centralStateText = "蓝牙初始化中"
+    @Published var isScanning = false
+    @Published var discovered: [DiscoveredMachine] = []
+    @Published var connectedDeviceName: String = "未连接咖啡机"
+    @Published var peripheralUUID: UUID?
+    @Published var rssi: Int = 0
+    @Published var isConnected = false
+    @Published var isReady = false
+    @Published var runStatus: MachineRunStatus = .unknown
+    @Published var telemetry = MachineTelemetry()
+    @Published var config = MachineConfig()
+    @Published var firmwareVersion: Int?
+    @Published var lastPollAt: Date?
+
+    @Published var integrationFlags = 0
+    @Published var connectedScaleName: String?
+    @Published var foundScaleNames: [String] = []
+    @Published var connectedGrinderName: String?
+    @Published var foundGrinderNames: [String] = []
+    @Published var grinderStanding: Int? = nil
+    @Published var grinderOperationStatus: Int?
+
+    @Published var lastUploadSummary = "尚未下发曲线"
+    @Published var lastUploadVerified = false
+    @Published var lastUploadedProfileID: UUID?
+    @Published var uploadedWorkingProfile: BrewProfile?
+    @Published var errorBanner: String?
+    @Published var logs: [String] = []
+
+    // 可由 AppSettings 同步的偏好
+    @Published var isMockMode = false
+    @Published var weightSource: WeightRegisterSource = .automatic
+    @Published var formatOverride = "auto"
+    @Published var autoReconnect = true
+    @Published var waterSupplyMode = "tank"
+
+    // 自由手控实时会话状态（萃取中滑动变压/变流）
+    @Published var freeSessionMode: StagePriority = .pressure
+    @Published var freeTargetPressure: Double = 6.0
+    @Published var freeTargetFlow: Double = 4.0
+    @Published var isFreeModeTransitioning: Bool = false
+    @Published var lastFreeTargetSentAt: Date? = nil
+
+    private var freeTransitionToken = UUID()
+    private var cleaningRestoreTask: Task<Void, Never>?
+    private var pendingCleanRegs: [Int]?
+    private var pendingLiveFreeTarget: (mode: StagePriority, target: Double)? = nil
+    private var liveFreeWorkerRunning = false
+    private var liveFreeTimerTask: Task<Void, Never>? = nil
+    private var liveFreeLastSentValues: [Int]? = nil
+    private var liveFreeConsecutiveFailures = 0
+
+    var onLastPeripheral: ((UUID?) -> Void)?
+    var onPreferenceChange: (() -> Void)?
+
+    var isSupplyMode: Bool { waterSupplyMode == "supply" }
+    var effectiveErrorCode: Int { WaterSupplyLogic.effectiveErrorCode(telemetry.errorCode, supplyModeRaw: waterSupplyMode) }
+    var visibleAlarmText: String? {
+        guard effectiveErrorCode != 0 else { return nil }
+        return telemetry.errorText
+    }
+
+    var effectiveFormat: ProfileFormat {
+        switch formatOverride {
+        case "legacy": return .legacy
+        case "packed": return .packed
+        default: return ProfileCompiler.format(forFirmware: firmwareVersion)
+        }
+    }
+
+    private let ble = WendougeeBLETransport()
+    private var userInitiatedDisconnect = false
+    private var lastPeripheralID: UUID?
+    private var modbusStream = ModbusStreamReassembler()
+    private var controlStream = ControlFrameStream()
+    private var pollTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var pollCounter = 0
+    private var telemetryWordCount = WDG.telemetryCount
+    private var initFailureAttempts = 0
+    private var pendingScanMatchKey: String? = nil
+    private var mockCleaningEndAt: Date? = nil
+
+    private struct PendingCommand {
+        let id: UUID
+        let request: Data
+        let expectedFC: UInt8
+        let timeout: TimeInterval
+        var retriesLeft: Int
+        let label: String
+        let continuation: CheckedContinuation<Data, Error>
+        let priorityFirst: Bool
+    }
+    private var commandQueue: [PendingCommand] = []
+    private var activeCommand: PendingCommand?
+    private var activeTimeoutTask: Task<Void, Never>?
+
+    // Mock 仿真内部状态
+    private var mockLoopTask: Task<Void, Never>?
+    private var mockBrewStart: Date?
+    private var mockActiveProfile: BrewProfile = BrewProfile.presets[0]
+    private var mockFinishOverride: (kind: FinishKind, value: Double)?
+    private var mockScaleWeightG = 0.0
+    private var mockScaleBaselineAtBrew = 0.0
+    private var mockPressure = 0.0
+    private var mockFlow = 0.0
+    private var mockBrewTemp = 92.0
+    private var mockSteamTemp = 124.0
+    private var mockVolume = 0.0
+    private var mockLastWeightRate = 0.0
+    private var mockErrorCode = 0
+
+    init() {
+        wireTransport()
+        startMockTimer()
+    }
+
+    var isBrewingLikeState: Bool {
+        switch runStatus {
+        case .profile, .manual, .freeVariable: return true
+        default: return telemetry.pressureBar > 1.0
+        }
+    }
+
+    var telemetryAgeSeconds: TimeInterval { Date().timeIntervalSince(telemetry.receivedAt) }
+
+    private func wireTransport() {
+        ble.onCentralState = { [weak self] state in
+            Task { @MainActor in
+                guard let self else { return }
+                self.centralStateText = self.ble.stateDescription
+                self.isScanning = self.ble.isScanning
+                if state != .poweredOn { self.stopScan() }
+            }
+        }
+        ble.onDiscovered = { [weak self] d in
+            Task { @MainActor in
+                guard let self else { return }
+                if let idx = self.discovered.firstIndex(where: { $0.id == d.id }) {
+                    self.discovered[idx] = d
+                } else {
+                    self.discovered.insert(d, at: 0)
+                }
+                self.discovered.sort { ($0.isLikelyData ? 0 : 1, -$0.rssi) < ($1.isLikelyData ? 0 : 1, -$1.rssi) }
+                // 重连兜底：UUID 缓存失效时按广播名/MAC 后缀找回同一台机器
+                if let key = self.pendingScanMatchKey, !self.isConnected, !self.userInitiatedDisconnect {
+                    let mac = UserDefaults.standard.string(forKey: "opendata.lastMachineMAC") ?? ""
+                    let matchByMAC = !mac.isEmpty && WendougeeDiscovery.macSuffix(d.name) == mac
+                    let matchByName = !key.isEmpty && d.name == key
+                    if matchByMAC || matchByName {
+                        self.log("扫描已找回目标机器 \(d.name)，自动重连")
+                        self.pendingScanMatchKey = nil
+                        self.ble.stopScan()
+                        self.connect(peripheralID: d.id, keepTargetMatch: true)
+                    }
+                }
+            }
+        }
+        ble.onScanningChanged = { [weak self] scanning in
+            Task { @MainActor in self?.isScanning = scanning }
+        }
+        ble.onConnected = { [weak self] id, name in
+            Task { @MainActor in
+                guard let self else { return }
+                self.isConnected = true
+                self.isReady = false
+                self.peripheralUUID = id
+                self.lastPeripheralID = id
+                self.connectedDeviceName = name
+                self.lastUploadVerified = false
+                self.errorBanner = nil
+                self.onLastPeripheral?(id)
+                self.log("GATT 已连接 \(name)，发现特征…")
+            }
+        }
+        ble.onDisconnected = { [weak self] id, error in
+            Task { @MainActor in
+                guard let self else { return }
+                let wasConnected = self.isConnected
+                self.failAllCommands(ModbusProtocolError.deviceNotReady("蓝牙连接已断开"))
+                self.pollTask?.cancel()
+                self.isConnected = false
+                self.isReady = false
+                self.runStatus = .unknown
+                if !self.isMockMode { self.connectedDeviceName = "未连接咖啡机" }
+                self.log("蓝牙断开 \(id.uuidString.prefix(8)) \(error?.localizedDescription ?? "")")
+                if !self.isMockMode && (wasConnected || !self.isReady) && !self.userInitiatedDisconnect && self.autoReconnect {
+                    self.scheduleReconnect(id: id)
+                }
+            }
+        }
+        ble.onReady = { [weak self] id in
+            Task { @MainActor in await self?.initializeAfterGATTReady() }
+        }
+        ble.onModbusData = { [weak self] data in
+            Task { @MainActor in self?.handleModbusData(data) }
+        }
+        ble.onControlData = { [weak self] data in
+            Task { @MainActor in self?.handleControlData(data) }
+        }
+        ble.onError = { [weak self] msg in
+            Task { @MainActor in
+                guard let self else { return }
+                self.log("BLE: \(msg)")
+                if !self.isReady { self.errorBanner = msg }
+            }
+        }
+    }
+
+    func log(_ message: String) {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm:ss.SSS"
+        logs.insert("\(fmt.string(from: Date())) \(message)", at: 0)
+        if logs.count > 300 { logs.removeLast(logs.count - 300) }
+    }
+
+    func exportDiagnostics() throws -> URL {
+        let body = ([
+            "OpenDATA diagnostic \(ISO8601DateFormatter().string(from: Date()))",
+            "mock=\(isMockMode) connected=\(isConnected) ready=\(isReady) status=\(runStatus.rawValue)",
+            "firmware=\(String(describing: firmwareVersion)) format=\(effectiveFormat.rawValue) weightSource=\(weightSource.rawValue)",
+            "config=\(config)", "telemetry=\(telemetry)",
+            "--- recent events ---"
+        ] + Array(logs.reversed())).joined(separator: "\n")
+        return try LocalStore.writeTemp(Data(body.utf8), filename: "OpenDATA-诊断-\(Int(Date().timeIntervalSince1970)).txt")
+    }
+
+    // MARK: - 连接与扫描
+
+    func startScan(expanded: Bool = false) {
+        userInitiatedDisconnect = false
+        reconnectTask?.cancel()
+        pendingScanMatchKey = nil
+        if isMockMode {
+            startMockSimulation()
+            return
+        }
+        discovered.removeAll()
+        ble.startScan()
+        isScanning = true
+        log("开始全量扫描温豆季咖啡机（识别 WDG_Data_ / Wendougee 广播名）")
+    }
+
+    func stopScan() {
+        ble.stopScan()
+        isScanning = false
+    }
+
+    func connect(peripheralID: UUID, keepTargetMatch: Bool = false) {
+        userInitiatedDisconnect = false
+        reconnectTask?.cancel()
+        if !keepTargetMatch { pendingScanMatchKey = nil }
+        initFailureAttempts = 0
+        if isMockMode { setMockMode(false) }
+        lastPeripheralID = peripheralID
+        onLastPeripheral?(peripheralID)
+        if let name = discovered.first(where: { $0.id == peripheralID })?.name {
+            UserDefaults.standard.set(name, forKey: "opendata.lastMachineName")
+            if let mac = WendougeeDiscovery.macSuffix(name) {
+                UserDefaults.standard.set(mac, forKey: "opendata.lastMachineMAC")
+            }
+        }
+        isConnected = false
+        isReady = false
+        isScanning = false
+        errorBanner = nil
+        log("正在连接 \(peripheralID.uuidString.prefix(8))…")
+        ble.connect(id: peripheralID)
+    }
+
+    func reconnectLast(savedIDString: String) {
+        guard !isMockMode else { startMockSimulation(); return }
+        userInitiatedDisconnect = false
+        let savedName = UserDefaults.standard.string(forKey: "opendata.lastMachineName") ?? ""
+        pendingScanMatchKey = savedName.isEmpty ? nil : savedName
+        let candidate = lastPeripheralID?.uuidString ?? savedIDString
+        if let id = UUID(uuidString: candidate), !savedIDString.isEmpty {
+            connect(peripheralID: id, keepTargetMatch: true)
+        } else {
+            ble.startScan()
+        }
+    }
+
+    func disconnect() {
+        userInitiatedDisconnect = true
+        freeTransitionToken = UUID()
+        isFreeModeTransitioning = false
+        pendingLiveFreeTarget = nil
+        liveFreeTimerTask?.cancel()
+        reconnectTask?.cancel()
+        pollTask?.cancel()
+        failAllCommands(ModbusProtocolError.cancelled("用户断开连接"))
+        ble.disconnect()
+        isConnected = false
+        isReady = false
+        runStatus = .unknown
+        if !isMockMode { connectedDeviceName = "未连接咖啡机" }
+    }
+
+    private func scheduleReconnect(id: UUID) {
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self] in
+            for attempt in 1...6 {
+                let delaySec = min(2 + attempt * 2, 10)
+                try? await Task.sleep(nanoseconds: UInt64(delaySec) * 1_000_000_000)
+                guard let self, !Task.isCancelled, !self.userInitiatedDisconnect, !self.isConnected, !self.isMockMode else { return }
+                self.log("自动重连第 \(attempt) 次")
+                let savedName = UserDefaults.standard.string(forKey: "opendata.lastMachineName") ?? ""
+                self.pendingScanMatchKey = savedName.isEmpty ? nil : savedName
+                self.ble.connect(id: id)
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                if self.isConnected && self.isReady { self.pendingScanMatchKey = nil; return }
+                // UUID 直连未连上时，开启 6 秒广播扫描按名称/MAC 兜底找回
+                if !self.isConnected, self.pendingScanMatchKey != nil {
+                    self.ble.startScan()
+                    try? await Task.sleep(nanoseconds: 6_000_000_000)
+                    self.ble.stopScan()
+                }
+                if self.isConnected && self.isReady { self.pendingScanMatchKey = nil; return }
+            }
+            self?.pendingScanMatchKey = nil
+        }
+    }
+
+    private func initializeAfterGATTReady() async {
+        modbusStream.reset()
+        controlStream.reset()
+        // 对齐 GeeFlow sendInitCommands：先读核心配置区确认 Modbus 双向通，再读缺水开关/固件/语言帧，最后拉遥测。
+        do {
+            _ = try await refreshConfig(timeout: 2.5)
+            // 关键握手已通过，下面辅助读取全部容错降级，不再因为某一步超时把整台机器卡成不可用。
+            telemetryWordCount = WDG.telemetryCount
+            if let w = try? await readSingleRegister(WDG.waterAlarmRegister, timeout: 1.2) {
+                config.waterAlarmEnabled = (w == 1)
+            }
+            if isSupplyMode && config.waterAlarmEnabled {
+                // 上水模式连接即核对 396，未关则补写 FC10=0，彻底落实「上水关闭缺水报警」
+                try? await setWaterAlarmEnabled(false)
+            }
+            firmwareVersion = try? await readSingleRegister(WDG.firmwareRegister, timeout: 1.2)
+            if ble.hasControlChannel {
+                ble.writeControl(FF55Codec.setLanguage)
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            _ = try? await readTelemetryNow()
+            _ = try? await refreshStatusNow()
+            isReady = true
+            isConnected = true
+            initFailureAttempts = 0
+            errorBanner = nil
+            log("初始化完成：固件 \(firmwareVersion.map(String.init) ?? "未知")，曲线格式 \(effectiveFormat.label)，供水 \(isSupplyMode ? "上水(缺水报警关)" : "水箱")")
+            startPollingLoop()
+            if ble.hasControlChannel {
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 800_000_000)
+                    try? await self?.refreshAccessories()
+                }
+            }
+        } catch {
+            log("初始化核心配置读取失败：\(error.localizedDescription)")
+            if !userInitiatedDisconnect && !isMockMode && initFailureAttempts < 2 {
+                initFailureAttempts += 1
+                errorBanner = "机器握手未响应，正在自动重试（\(initFailureAttempts)/2）…"
+                ble.disconnect() // 触发断线回调进入 scheduleReconnect
+            } else {
+                userInitiatedDisconnect = true
+                ble.disconnect()
+                isConnected = false
+                isReady = false
+                errorBanner = "蓝牙已连上但机器未回复 Modbus 数据：请彻底退出温豆季 E-Bar App（含后台卡片）后重连，若仍不行请开关一次机器电源。"
+            }
+        }
+    }
+
+    func retryInitialization() async {
+        guard isConnected, !isMockMode else { return }
+        initFailureAttempts = 0
+        isReady = false
+        await initializeAfterGATTReady()
+    }
+
+    // MARK: - Modbus 队列（严格串行；动作脉冲绝不重试）
+
+    private func runModbus(_ request: Data, expectedFC: UInt8, timeout: TimeInterval = 0.8,
+                           allowRetry: Bool = true, label: String, priorityFirst: Bool = false) async throws -> Data {
+        guard !isMockMode, isConnected else {
+            if isMockMode { throw ModbusProtocolError.deviceNotReady("演示模式不走真实 Modbus") }
+            throw ModbusProtocolError.deviceNotReady("机器未连接")
+        }
+        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+            let item = PendingCommand(id: UUID(), request: request, expectedFC: expectedFC,
+                                      timeout: timeout, retriesLeft: allowRetry ? 2 : 0,
+                                      label: label, continuation: cont, priorityFirst: priorityFirst)
+            // 实时滑杆写插到待执行队首（排在当前正在收发的那一帧之后立即执行），不干扰启动/停止写序列时序
+            if priorityFirst, !commandQueue.isEmpty {
+                commandQueue.insert(item, at: 0)
+            } else {
+                commandQueue.append(item)
+            }
+            pumpQueue()
+        }
+    }
+
+    private func pumpQueue() {
+        guard activeCommand == nil else { return }
+        guard isConnected, !isMockMode else {
+            failAllCommands(ModbusProtocolError.deviceNotReady("连接不可用"))
+            return
+        }
+        guard !commandQueue.isEmpty else { return }
+        let next = commandQueue.removeFirst()
+        activeCommand = next
+        ble.writeModbus(next.request)
+        armActiveTimeout()
+    }
+
+    private func armActiveTimeout() {
+        activeTimeoutTask?.cancel()
+        guard let item = activeCommand else { return }
+        let id = item.id
+        let nanos = UInt64(item.timeout * 1_000_000_000)
+        activeTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled else { return }
+            self?.handleActiveTimeout(id: id)
+        }
+    }
+
+    private func handleActiveTimeout(id: UUID) {
+        guard var item = activeCommand, item.id == id else { return }
+        if item.retriesLeft > 0 {
+            item.retriesLeft -= 1
+            activeCommand = item
+            log("Modbus 超时重试（\(item.label)）")
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard let self, self.activeCommand?.id == id else { return }
+                self.ble.writeModbus(item.request)
+                self.armActiveTimeout()
+            }
+        } else {
+            completeActive(.failure(ModbusProtocolError.timeout(item.label)))
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 160_000_000)
+                self?.pumpQueue()
+            }
+        }
+    }
+
+    private func completeActive(_ result: Result<Data, Error>) {
+        guard let item = activeCommand else { return }
+        activeTimeoutTask?.cancel()
+        activeCommand = nil
+        switch result {
+        case .success(let data):
+            do {
+                _ = try ModbusCodec.validateFrame(data)
+                item.continuation.resume(returning: data)
+            } catch {
+                // Modbus 异常帧（0x8x）属于机器明确拒绝，必须作为失败抛出，绝不能当写入成功
+                item.continuation.resume(throwing: error)
+            }
+        case .failure(let error): item.continuation.resume(throwing: error)
+        }
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 25_000_000)
+            self?.pumpQueue()
+        }
+    }
+
+    private func failAllCommands(_ error: Error) {
+        activeTimeoutTask?.cancel()
+        if let active = activeCommand {
+            activeCommand = nil
+            active.continuation.resume(throwing: error)
+        }
+        let queued = commandQueue
+        commandQueue.removeAll()
+        for item in queued { item.continuation.resume(throwing: error) }
+    }
+
+    private func handleModbusData(_ data: Data) {
+        let frames = modbusStream.push(data)
+        for frame in frames {
+            if let active = activeCommand,
+               ModbusCodec.matchesResponse(frame, request: active.request, expectedFC: active.expectedFC) {
+                completeActive(.success(frame))
+            }
+        }
+    }
+
+    private func readSingleRegister(_ address: Int, timeout: TimeInterval = 0.8) async throws -> Int {
+        let req = try ModbusCodec.readHolding(address: address, count: 1)
+        let resp = try await runModbus(req, expectedFC: 0x03, timeout: timeout, allowRetry: true, label: "读寄存器 \(address)")
+        return try ModbusCodec.parseRegisters(resp, expectedCount: 1)[0]
+    }
+
+    private func writeSingle(_ address: Int, value: Int) async throws {
+        let req = try ModbusCodec.writeRegister(address: address, value: value)
+        _ = try await runModbus(req, expectedFC: 0x06, timeout: 0.8, allowRetry: true, label: "写寄存器 \(address)=\(value)")
+    }
+
+    /// GeeFlow 对 396 缺水开关、17/19 手动定压参数、0/1/2 清洁参数均使用 FC10 写 1 个字（而非 FC06）。
+    private func writeSingleFC10(_ address: Int, value: Int) async throws {
+        let req = try ModbusCodec.writeRegisters(address: address, values: [value])
+        _ = try await runModbus(req, expectedFC: 0x10, timeout: 1.0, allowRetry: true, label: "FC10 写寄存器 \(address)=\(value)")
+    }
+
+    private func writeBlock(_ address: Int, values: [Int]) async throws {
+        let req = try ModbusCodec.writeRegisters(address: address, values: values)
+        _ = try await runModbus(req, expectedFC: 0x10, timeout: 0.85, allowRetry: true, label: "写寄存器块 \(address) (\(values.count)字)")
+    }
+
+    @discardableResult
+    private func pulseCoil(_ coil: Int) async throws -> Bool {
+        // 参考 GeeFlow ModbusSession.pulseCoil（DATA-S 实测）：ON 绝不重试，但即使按下超时/抛错也必须尝试 OFF 释放。
+        let onReq = try ModbusCodec.writeCoil(address: coil, on: true)
+        let offReq = try ModbusCodec.writeCoil(address: coil, on: false)
+        func release() async throws {
+            _ = try await runModbus(offReq, expectedFC: 0x05, timeout: 4.0, allowRetry: true, label: "释放线圈 \(coil) OFF")
+        }
+        do {
+            _ = try await runModbus(onReq, expectedFC: 0x05, timeout: 1.0, allowRetry: false, label: "点动线圈 \(coil) ON")
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        } catch {
+            let pressError = error
+            _ = try? await Task { @MainActor in try? await release() }.value
+            throw pressError
+        }
+        try await release()
+        return true
+    }
+
+    // MARK: - 遥测、状态与轮询
+
+    @discardableResult
+    func readTelemetryNow() async throws -> MachineTelemetry {
+        let req = try ModbusCodec.readHolding(address: WDG.telemetryBase, count: telemetryWordCount)
+        let resp: Data
+        do {
+            resp = try await runModbus(req, expectedFC: 0x03, timeout: 0.5, allowRetry: false, label: "遥测 1404")
+        } catch ModbusProtocolError.modbusException {
+            // 若固件拒绝 20 字读而需要 22 字，自动切换一次并记忆
+            let altCount = telemetryWordCount == 20 ? 22 : 20
+            let altReq = try ModbusCodec.readHolding(address: WDG.telemetryBase, count: altCount)
+            let altResp = try await runModbus(altReq, expectedFC: 0x03, timeout: 0.8, allowRetry: false, label: "遥测 1404 备选长度")
+            let t = try ModbusCodec.parseTelemetry(altResp, weightSource: weightSource)
+            telemetryWordCount = altCount
+            telemetry = t
+            lastPollAt = Date()
+            return t
+        }
+        let words = try ModbusCodec.parseRegisters(resp)
+        telemetryWordCount = words.count
+        let t = try ModbusCodec.parseTelemetry(resp, weightSource: weightSource)
+        telemetry = t
+        lastPollAt = Date()
+        return t
+    }
+
+    @discardableResult
+    func refreshStatusNow() async throws -> MachineRunStatus {
+        let req = try ModbusCodec.readCoils(address: WDG.statusCoilBase, count: WDG.statusCoilCount)
+        let resp = try await runModbus(req, expectedFC: 0x01, timeout: 0.45, allowRetry: false, label: "状态线圈 182")
+        let s = try ModbusCodec.parseRunStatus(resp)
+        runStatus = s
+        return s
+    }
+
+    @discardableResult
+    func refreshConfig(timeout: TimeInterval = 1.2) async throws -> MachineConfig {
+        let req = try ModbusCodec.readHolding(address: WDG.configBase, count: WDG.configCount)
+        let resp = try await runModbus(req, expectedFC: 0x03, timeout: timeout, allowRetry: true, label: "参数区 0")
+        var water: Bool? = nil
+        if let w = try? await readSingleRegister(WDG.waterAlarmRegister, timeout: 0.8) { water = (w == 1) }
+        let c = try ModbusCodec.parseConfig(resp, waterAlarmEnabled: water)
+        config = c
+        return c
+    }
+
+    private func startPollingLoop() {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            while let self, !Task.isCancelled {
+                if self.isMockMode {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    continue
+                }
+                guard self.isConnected && self.isReady else {
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    continue
+                }
+                let idleQueue = self.activeCommand == nil && self.commandQueue.isEmpty
+                if idleQueue {
+                    _ = try? await self.readTelemetryNow()
+                    _ = try? await self.refreshStatusNow()
+                } else {
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                }
+                self.pollCounter += 1
+                if self.pollCounter % 60 == 0, self.runStatus == .idle {
+                    _ = try? await self.refreshConfig(timeout: 1.0)
+                }
+                // 对齐 GeeFlow：自由变压 70ms、普通萃取约 120ms、待机 200ms，兼顾曲线密度与指令优先
+                let interval: Double
+                switch self.runStatus {
+                case .freeVariable: interval = 0.08
+                case .profile, .manual: interval = 0.12
+                default: interval = 0.20
+                }
+                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+            }
+        }
+    }
+
+    // MARK: - 参数与手动控制
+
+    func setBrewTemperature(_ tempC: Int) async throws {
+        guard (75...105).contains(tempC) else { throw ModbusProtocolError.invalidArgument("冲泡水温范围 75–105°C") }
+        if isMockMode {
+            config.brewTempTarget = tempC
+            log("演示：冲泡目标温度设为 \(tempC)°C")
+            return
+        }
+        try await writeSingle(WDG.regBrewTemp, value: tempC)
+        config.brewTempTarget = tempC
+        log("写入冲泡目标温度 \(tempC)°C")
+    }
+
+    func setSteamTemperature(_ tempC: Int) async throws {
+        guard (105...140).contains(tempC) else { throw ModbusProtocolError.invalidArgument("蒸汽温度范围 105–140°C") }
+        if isMockMode { config.steamTempTarget = tempC; return }
+        try await writeSingle(WDG.regSteamTemp, value: tempC)
+        config.steamTempTarget = tempC
+        log("写入蒸汽目标温度 \(tempC)°C")
+    }
+
+    func setBoiler(brewEnabled: Bool? = nil, steamEnabled: Bool? = nil) async throws {
+        if let brewEnabled {
+            if isMockMode { config.brewBoilerEnabled = brewEnabled }
+            else {
+                try await writeSingle(WDG.regBrewBoilerState, value: brewEnabled ? 0 : 1)
+                config.brewBoilerEnabled = brewEnabled
+            }
+        }
+        if let steamEnabled {
+            if isMockMode { config.steamBoilerEnabled = steamEnabled }
+            else {
+                try await writeSingle(WDG.regSteamBoilerState, value: steamEnabled ? 0 : 1)
+                config.steamBoilerEnabled = steamEnabled
+            }
+        }
+    }
+
+    func setHeatingFullSpeed(_ enabled: Bool) async throws {
+        if isMockMode { config.heatingModeFullSpeed = enabled; return }
+        try await writeSingle(WDG.regHeatingMode, value: enabled ? 1 : 0)
+        config.heatingModeFullSpeed = enabled
+    }
+
+    func setWaterAlarmEnabled(_ enabled: Bool) async throws {
+        if isMockMode { config.waterAlarmEnabled = enabled; return }
+        // GeeFlow 实测：396 必须用 FC10 写一个寄存器，FC06 会被部分固件拒绝
+        try await writeSingleFC10(WDG.waterAlarmRegister, value: enabled ? 1 : 0)
+        config.waterAlarmEnabled = enabled
+    }
+
+    func setWaterSupplyMode(_ mode: String) async throws {
+        waterSupplyMode = mode
+        guard isMockMode || (isConnected && isReady) else { return }
+        try await setWaterAlarmEnabled(WaterSupplyLogic.waterAlarmSwitchValue(supplyModeRaw: mode))
+    }
+
+    func saveManualPreset(timeS: Double, pressureBar: Double) async throws {
+        guard timeS >= 1, timeS <= 60, pressureBar >= 0.5, pressureBar <= 12 else {
+            throw ModbusProtocolError.invalidArgument("机身 M 键预设需 1–60s、0.5–12 bar")
+        }
+        if isMockMode {
+            config.manualBrewTimeS = timeS
+            config.manualBrewPressureBar = pressureBar
+            log("演示：已保存 M 键预设 \(String(format: "%.1f", timeS))s / \(String(format: "%.1f", pressureBar)) bar（未启动）")
+            return
+        }
+        try await writeSingleFC10(WDG.regManualBrewTime, value: Int((timeS * 10).rounded()))
+        try await writeSingleFC10(WDG.regManualBrewPressure, value: Int((pressureBar * 10).rounded()))
+        config.manualBrewTimeS = timeS
+        config.manualBrewPressureBar = pressureBar
+        log("已写入机身手动定压预设（寄存器 17/19）：\(String(format: "%.1f", timeS))s / \(String(format: "%.1f", pressureBar)) bar，未启动")
+    }
+
+    func startManualBrew(timeS: Double, pressureBar: Double) async throws {
+        guard timeS >= 1, timeS <= 60, pressureBar >= 0.5, pressureBar <= 12 else {
+            throw ModbusProtocolError.invalidArgument("手动萃取需 1–60s、0.5–12 bar")
+        }
+        if isMockMode {
+            try await ensureIdleForAction()
+            var p = BrewProfile(name: "手动定压", brewTempC: config.brewTempTarget, finishKind: .volume,
+                                finishValue: 200, stages: [BrewStage(label: "手动", duration: Int(timeS.rounded()), priority: .pressure, pressure: pressureBar)])
+            mockStartBrew(with: p, finishOverride: (.volume, max(80, pressureBar * 2 * timeS)))
+            runStatus = .manual
+            return
+        }
+        _ = try await refreshStatusNow()
+        guard runStatus == .idle else { throw ModbusProtocolError.deviceNotReady("机器当前为 \(runStatus.label)，不能启动手动萃取") }
+        try ensureBrewAllowedNow()
+        let expT = Int((timeS * 10).rounded())
+        let expP = Int((pressureBar * 10).rounded())
+        try await writeSingleFC10(WDG.regManualBrewTime, value: expT)
+        try await writeSingleFC10(WDG.regManualBrewPressure, value: expP)
+        if let rt = try? await readSingleRegister(WDG.regManualBrewTime, timeout: 0.6),
+           let rp = try? await readSingleRegister(WDG.regManualBrewPressure, timeout: 0.6),
+           (rt != expT || rp != expP) {
+            throw ModbusProtocolError.verificationFailed("手动参数回读不一致（\(rt)/\(rp)），已取消启动泵")
+        }
+        try await pulseCoil(WDG.coilManualToggle)
+        config.manualBrewTimeS = timeS
+        config.manualBrewPressureBar = pressureBar
+        log("手动萃取启动：\(String(format: "%.1f", timeS))s / \(String(format: "%.1f", pressureBar)) bar")
+    }
+
+    func startCleaning() async throws {
+        if isMockMode {
+            if runStatus == .cleaning {
+                runStatus = .idle
+                mockCleaningEndAt = nil
+            } else {
+                runStatus = .cleaning
+                mockCleaningEndAt = Date().addingTimeInterval(15)
+            }
+            log("演示：冲洗/清洁状态切换")
+            return
+        }
+        try await ensureIdleForAction()
+        try await pulseCoil(WDG.coilCleaningToggle)
+        log("已发送冲洗/清洁点动脉冲")
+    }
+
+    /// 读取并写入机身清洁程序三参数（寄存器 0 冲水 0.1s、1 间歇 0.1s、2 次数，全部 FC10 写单字）
+    func setCleaningSettings(timeS: Double, standbyS: Double, count: Int) async throws {
+        if let msg = CleaningProgramLogic.validationMessage(timeS: timeS, standbyS: standbyS, count: count) {
+            throw ModbusProtocolError.invalidArgument(msg)
+        }
+        if isMockMode {
+            config.cleaningTimeS = timeS
+            config.cleaningStandbyS = standbyS
+            config.cleaningCount = count
+            log("演示：已保存清洁参数 \(timeS)s / 间歇 \(standbyS)s × \(count)")
+            return
+        }
+        guard isConnected && isReady else { throw ModbusProtocolError.deviceNotReady("咖啡机未连接就绪") }
+        let vals = CleaningProgramLogic.registerValues(timeS: timeS, standbyS: standbyS, count: count)
+        try await writeSingleFC10(WDG.cleaningTimeRegister, value: vals[0])
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        try await writeSingleFC10(WDG.cleaningStandbyRegister, value: vals[1])
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        try await writeSingleFC10(WDG.cleaningCountRegister, value: vals[2])
+        config.cleaningTimeS = timeS
+        config.cleaningStandbyS = standbyS
+        config.cleaningCount = count
+        log("已写入清洁参数并确认：冲水 \(String(format: "%.1f", timeS))s，间歇 \(String(format: "%.1f", standbyS))s，循环 \(count) 次")
+    }
+
+    func startCleaningProgram(timeS: Double, standbyS: Double, count: Int, writeSettingsFirst: Bool) async throws {
+        if let msg = CleaningProgramLogic.validationMessage(timeS: timeS, standbyS: standbyS, count: count) {
+            throw ModbusProtocolError.invalidArgument(msg)
+        }
+        if isMockMode {
+            try ensureIdleForAction()
+            config.cleaningTimeS = timeS
+            config.cleaningStandbyS = standbyS
+            config.cleaningCount = count
+            runStatus = .cleaning
+            mockCleaningEndAt = Date().addingTimeInterval(min(60, (timeS + standbyS) * Double(count)))
+            log("演示：启动清洁程序 \(String(format: "%.1f", timeS))s × \(count)")
+            return
+        }
+        _ = try await refreshStatusNow()
+        try ensureIdleForAction()
+        if writeSettingsFirst {
+            try await setCleaningSettings(timeS: timeS, standbyS: standbyS, count: count)
+        }
+        try await pulseCoil(WDG.coilCleaningToggle)
+        log("清洁程序已启动（点动 155）：冲水 \(String(format: "%.1f", timeS))s / 间歇 \(String(format: "%.1f", standbyS))s × \(count)")
+    }
+
+    /// 安全停止清洁：只在状态确认为清洁中时才点动 155，避免待机时误触发启动。
+    func stopCleaningIfActive() async throws {
+        if isMockMode {
+            if runStatus == .cleaning { runStatus = .idle; mockCleaningEndAt = nil }
+            return
+        }
+        let current: MachineRunStatus
+        do {
+            current = try await refreshStatusNow()
+        } catch {
+            throw ModbusProtocolError.deviceNotReady("读取机身清洁状态失败（蓝牙通信异常），为防止误开清洁未发送 155 脉冲；请按机身清洁键确认")
+        }
+        guard current == .cleaning else {
+            log("停止清洁请求到达时机器状态为 \(current.label)，未点动清洁开关以防误启动")
+            return
+        }
+        try await pulseCoil(WDG.coilCleaningToggle)
+        log("已发送停止清洁脉冲（155）")
+    }
+
+    func startFreeVariable(mode: StagePriority, target: Double) async throws {
+        guard target >= 0 else { throw ModbusProtocolError.invalidArgument("自由曲线目标不能为负") }
+        if mode == .pressure && target > 12 { throw ModbusProtocolError.invalidArgument("压力最大 12 bar") }
+        if mode == .flow && target > 12 { throw ModbusProtocolError.invalidArgument("自由变流固件上限 12 ml/s") }
+        freeSessionMode = mode
+        if mode == .pressure { freeTargetPressure = target } else { freeTargetFlow = target }
+        if isMockMode {
+            try await ensureIdleForAction()
+            let stage = BrewStage(label: "自由变", duration: 600, priority: mode, pressure: mode == .pressure ? target : 0, flow: mode == .flow ? target : 0)
+            let p = BrewProfile(name: "自由\(mode.label)", brewTempC: config.brewTempTarget, finishKind: .volume, finishValue: 180, stages: [stage])
+            mockStartBrew(with: p, finishOverride: (.volume, 9999))
+            runStatus = .freeVariable
+            return
+        }
+        _ = try await refreshStatusNow()
+        guard runStatus == .idle else { throw ModbusProtocolError.deviceNotReady("机器非待机，无法进入自由变压/变流") }
+        try ensureBrewAllowedNow()
+        try await writeSingle(WDG.regFreeVarPrepare, value: WDG.freeVarPrepareValue)
+        try await writeSingle(WDG.regFreeVarMode, value: mode == .pressure ? 0 : 1)
+        try await pulseCoil(WDG.coilFreeVarToggle)
+        // GeeFlow 启动脉冲后先清零目标防上次残值猛冲，再下发本次目标
+        try? await writeBlock(WDG.regFreeVarTargetBase, values: [0, 0])
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        try await updateFreeVariableTarget(mode: mode, target: target)
+        liveFreeLastSentValues = FreehandLiveLogic.registerValues(mode: mode, target: target)
+        lastFreeTargetSentAt = Date()
+        log("自由\(mode.label)启动，初始目标 \(target)")
+        // 启动握手期间用户若已拖动滑杆，立刻补发最新待发送目标
+        if pendingLiveFreeTarget != nil { kickLiveFreeWorker() }
+    }
+
+    func updateFreeVariableTarget(mode: StagePriority, target: Double) async throws {
+        if isMockMode {
+            guard mode == .pressure || mode == .flow else { return }
+            if mode == .pressure { freeTargetPressure = target } else { freeTargetFlow = target }
+            mockActiveProfile = BrewProfile(name: "自由", brewTempC: config.brewTempTarget, finishKind: .volume, finishValue: 200,
+                                            stages: [BrewStage(label: "自由", duration: 600, priority: mode,
+                                                               pressure: mode == .pressure ? target : 0, flow: mode == .flow ? target : 0)])
+            return
+        }
+        let values = mode == .pressure ? [Int((target * 10).rounded()), 0] : [0, Int((target * 10).rounded())]
+        try await writeBlock(WDG.regFreeVarTargetBase, values: values)
+        liveFreeLastSentValues = values
+        lastFreeTargetSentAt = Date()
+    }
+
+    // MARK: - 萃取中自由滑动变压/变流：跟手下发与安全接管
+
+    /// 非阻塞、可高频调用的实时滑杆入口（latest-wins 合并不积压 BLE 队列）
+    func setFreeTargetLive(mode: StagePriority, target: Double, userMaxPressureBar: Double = 12.0, immediate: Bool = false) {
+        let clamped = FreehandLiveLogic.clampTarget(mode: mode, value: target, maxPressureBar: userMaxPressureBar, maxFlowMlS: FreehandLiveLogic.hardMaxFlowMlS)
+        if mode == .pressure { freeTargetPressure = clamped } else { freeTargetFlow = clamped }
+
+        if isMockMode {
+            // 演示模式：仅在自由模式运行时跟随调节模拟压力/流量
+            if runStatus == .freeVariable && mode == freeSessionMode {
+                mockActiveProfile = BrewProfile(name: "自由", brewTempC: config.brewTempTarget, finishKind: .volume, finishValue: 200,
+                                                stages: [BrewStage(label: "自由", duration: 600, priority: mode,
+                                                                   pressure: mode == .pressure ? clamped : 0, flow: mode == .flow ? clamped : 0)])
+            }
+            return
+        }
+        guard mode == freeSessionMode, runStatus == .freeVariable || isFreeModeTransitioning else { return }
+        pendingLiveFreeTarget = (mode, clamped)
+
+        let lastT = lastFreeTargetSentAt ?? .distantPast
+        let elapsed = Date().timeIntervalSince(lastT)
+        if FreehandLiveLogic.shouldSendTarget(newTarget: clamped, lastSentTarget: nil, elapsedSinceLastSend: elapsed, immediate: immediate, minInterval: 0.10) {
+            liveFreeTimerTask?.cancel()
+            kickLiveFreeWorker()
+        } else if liveFreeTimerTask == nil {
+            let delaySec = max(0.01, 0.10 - elapsed)
+            liveFreeTimerTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(delaySec * 1_000_000_000))
+                guard let self, !Task.isCancelled else { return }
+                self.liveFreeTimerTask = nil
+                self.kickLiveFreeWorker()
+            }
+        }
+    }
+
+    func flushLiveFreeTarget() {
+        kickLiveFreeWorker()
+    }
+
+    private func kickLiveFreeWorker() {
+        guard !liveFreeWorkerRunning, !isFreeModeTransitioning, !isMockMode,
+              isConnected, runStatus == .freeVariable else { return }
+        liveFreeWorkerRunning = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.liveFreeWorkerRunning = false }
+            while let next = self.pendingLiveFreeTarget {
+                self.pendingLiveFreeTarget = nil
+                if self.isFreeModeTransitioning || self.runStatus != .freeVariable || !self.isConnected { break }
+                let vals = FreehandLiveLogic.registerValues(mode: next.mode, target: next.target)
+                if vals == self.liveFreeLastSentValues { continue }
+                self.lastFreeTargetSentAt = Date()
+                do {
+                    let req = try ModbusCodec.writeRegisters(address: WDG.regFreeVarTargetBase, values: vals)
+                    _ = try await self.runModbus(req, expectedFC: 0x10, timeout: 0.32, allowRetry: false, label: "实时手滑目标", priorityFirst: true)
+                    self.liveFreeLastSentValues = vals
+                    self.liveFreeConsecutiveFailures = 0
+                } catch {
+                    self.liveFreeConsecutiveFailures += 1
+                    if self.liveFreeConsecutiveFailures == 4 {
+                        self.log("实时手滑目标连续 4 次未收到回执（蓝牙繁忙），已自动跳过旧帧追最新滑杆位置")
+                    }
+                    if self.liveFreeConsecutiveFailures >= 12 { break }
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                }
+            }
+        }
+    }
+
+    /// 一键平滑进入/接管/切换自由手滑会话（支持 idle 新启、freeVariable 换维度、profile/manual 曲线运行中手滑接管）
+    func switchOrTakeOverToFreeSession(mode: StagePriority, target: Double, userMaxPressureBar: Double = 12.0) async throws {
+        let clamped = FreehandLiveLogic.clampTarget(mode: mode, value: target, maxPressureBar: userMaxPressureBar, maxFlowMlS: FreehandLiveLogic.hardMaxFlowMlS)
+        if mode == .pressure { freeTargetPressure = clamped } else { freeTargetFlow = clamped }
+
+        let token = UUID()
+        freeTransitionToken = token
+        isFreeModeTransitioning = true
+        pendingLiveFreeTarget = nil
+        defer {
+            if freeTransitionToken == token {
+                isFreeModeTransitioning = false
+            }
+        }
+
+        if isMockMode {
+            if runStatus != .idle {
+                runStatus = .idle
+                mockBrewStart = nil
+                mockPressure = 0
+                mockFlow = 0
+                try? await Task.sleep(nanoseconds: 80_000_000)
+            }
+            guard freeTransitionToken == token else { throw ModbusProtocolError.cancelled("手滑接管已取消") }
+            freeSessionMode = mode
+            try await startFreeVariable(mode: mode, target: clamped)
+            runStatus = .freeVariable
+            if freeTransitionToken != token {
+                runStatus = .idle
+                mockBrewStart = nil
+                throw ModbusProtocolError.cancelled("手滑接管已取消")
+            }
+            return
+        }
+
+        guard isConnected && isReady else { throw ModbusProtocolError.deviceNotReady("咖啡机蓝牙未连接就绪") }
+        if effectiveErrorCode != 0 {
+            throw ModbusProtocolError.deviceNotReady("机身存在缺水或故障报警（码 \(effectiveErrorCode)），已禁止接管或切维度重启泵")
+        }
+        if !config.brewBoilerEnabled {
+            throw ModbusProtocolError.deviceNotReady("冲泡锅炉未开启，请先开启冲泡锅炉")
+        }
+
+        var current = (try? await refreshStatusNow()) ?? runStatus
+        if current == .cleaning { throw ModbusProtocolError.deviceNotReady("清洁程序运行中，请先停止清洁再切入手滑") }
+        if current == .waterFlow { throw ModbusProtocolError.deviceNotReady("机身正在水流输出，请先按机身键停止水流") }
+        if current != .idle {
+            // 先把自由目标清零泄压，避免带压切换冲击粉饼
+            if current == .freeVariable {
+                try? await writeBlock(WDG.regFreeVarTargetBase, values: [0, 0])
+                try? await Task.sleep(nanoseconds: 220_000_000)
+            }
+            guard freeTransitionToken == token else { throw ModbusProtocolError.cancelled("手滑接管已取消") }
+
+            switch current {
+            case .profile:
+                try await pulseCoil(WDG.coilProfileToggle)
+            case .manual:
+                try await pulseCoil(WDG.coilManualToggle)
+            case .freeVariable:
+                try? await writeBlock(WDG.regFreeVarTargetBase, values: [0, 0])
+                if (try? await refreshStatusNow()) == .freeVariable {
+                    try await pulseCoil(WDG.coilFreeVarToggle)
+                }
+            case .cleaning:
+                try? await stopCleaningIfActive()
+            default:
+                break
+            }
+
+            var idleConfirmed = false
+            for _ in 0..<15 {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard freeTransitionToken == token else { throw ModbusProtocolError.cancelled("手滑接管已取消") }
+                current = (try? await refreshStatusNow()) ?? .unknown
+                if current == .idle {
+                    idleConfirmed = true
+                    break
+                }
+            }
+            guard idleConfirmed else {
+                throw ModbusProtocolError.deviceNotReady("机身尚未退回待机（当前 \(current.label)），为安全起见未自动重启泵；请点「立即停止」确认停泵后再试")
+            }
+        }
+
+        guard freeTransitionToken == token else { throw ModbusProtocolError.cancelled("手滑接管已取消") }
+        try ensureBrewAllowedNow()
+        freeSessionMode = mode
+        try await startFreeVariable(mode: mode, target: clamped)
+
+        // 若用户在启动握手的几百毫秒里按了「立即停止」，立即把刚启动的会话停掉，绝不残留泵运转
+        if freeTransitionToken != token {
+            try? await stopBrewingInternal()
+            throw ModbusProtocolError.cancelled("手滑接管已取消")
+        }
+        // 确认机身固件已切入自由模式（最多轮询约 1.0s），避免启动后立即滑杆被 idle 状态拦截
+        var confirmed = runStatus == .freeVariable
+        for _ in 0..<4 where !confirmed {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if freeTransitionToken != token {
+                try? await stopBrewingInternal()
+                throw ModbusProtocolError.cancelled("手滑接管已取消")
+            }
+            confirmed = ((try? await refreshStatusNow()) ?? .idle) == .freeVariable
+        }
+        isFreeModeTransitioning = false
+        if !confirmed {
+            log("自由模式启动后状态未确认到 freeVariable（当前 \(runStatus.rawValue)）")
+        }
+        if pendingLiveFreeTarget != nil { kickLiveFreeWorker() }
+    }
+
+    private func ensureIdleForAction() throws {
+        guard runStatus == .idle || runStatus == .unknown else {
+            throw ModbusProtocolError.deviceNotReady("机器当前为 \(runStatus.label)，请先停止当前流程")
+        }
+        try ensureBrewAllowedNow()
+    }
+
+    /// 底层防泵门禁：非上水模式缺水报警与所有故障码一律禁止启泵（上水模式 effectiveErrorCode 已将 1/8 归零）
+    private func ensureBrewAllowedNow() throws {
+        if effectiveErrorCode != 0 {
+            throw ModbusProtocolError.deviceNotReady("存在缺水或故障报警（码 \(effectiveErrorCode)），已禁止启动水泵，请先处理报警")
+        }
+    }
+
+    func stopBrewing() async throws {
+        freeTransitionToken = UUID()
+        isFreeModeTransitioning = false
+        pendingLiveFreeTarget = nil
+        liveFreeTimerTask?.cancel()
+        liveFreeTimerTask = nil
+        liveFreeLastSentValues = nil
+        try await stopBrewingInternal()
+    }
+
+    /// 只有实时读到的真实状态仍处于运行模式，才允许重发 toggle 脉冲（杜绝把已停的机器重新启动）
+    private func isStillInMode(_ targetMode: MachineRunStatus) async throws -> Bool {
+        for _ in 0..<2 {
+            if let st = try? await refreshStatusNow() { return st == targetMode }
+        }
+        throw ModbusProtocolError.deviceNotReady("停止后确认状态读取失败（蓝牙通信异常）；请立即观察机身，若仍在出水请按机身停止键")
+    }
+
+    private func stopBrewingInternal() async throws {
+        if isMockMode {
+            if mockBrewStart != nil { finishMockBrew() }
+            else if runStatus == .cleaning { runStatus = .idle }
+            else { runStatus = .idle; mockPressure = 0 }
+            log("演示：执行停止萃取")
+            return
+        }
+        // 关键安全点：停止开关全部是 toggle 线圈。绝不能在状态读取失败时凭旧缓存发脉冲（会把已停的泵启动）。
+        var s: MachineRunStatus = .unknown
+        for _ in 0..<2 {
+            if let st = try? await refreshStatusNow() { s = st; break }
+        }
+        guard s != .unknown else {
+            log("停止请求：连续 2 次读取机身实时状态失败，为防误启动泵未发送 toggle 脉冲，请按机身停止键")
+            throw ModbusProtocolError.deviceNotReady("无法确认机身当前状态（蓝牙无响应），为防止误开泵未发送停止信号；请立即按咖啡机机身停止键！")
+        }
+
+        switch s {
+        case .profile:
+            try await pulseCoil(WDG.coilProfileToggle)
+            if try await isStillInMode(.profile) {
+                // 仅当实时状态确认为仍在 profile 才补发一次
+                try await pulseCoil(WDG.coilProfileToggle)
+                if try await isStillInMode(.profile) {
+                    throw ModbusProtocolError.deviceNotReady("曲线停止脉冲已发送但机身仍在萃取状态，请立即按机身停止键！")
+                }
+            }
+            log("曲线萃取停止已确认（机身已退出 profile）")
+
+        case .manual:
+            try await pulseCoil(WDG.coilManualToggle)
+            if try await isStillInMode(.manual) {
+                try await pulseCoil(WDG.coilManualToggle)
+                if try await isStillInMode(.manual) {
+                    throw ModbusProtocolError.deviceNotReady("手动萃取停止脉冲已发送但机身仍在运行，请立即按机身停止键！")
+                }
+            }
+            log("手动萃取停止已确认（机身已退出 manual）")
+
+        case .freeVariable:
+            // 对齐 GeeFlow：写零后不做多余中间状态读取，直接点动 157 退出；最后统一刷新确认退出结果。
+            for _ in 0..<2 {
+                do {
+                    try await writeBlock(WDG.regFreeVarTargetBase, values: [0, 0])
+                    break
+                } catch { }
+            }
+            liveFreeLastSentValues = [0, 0]
+            do {
+                try await pulseCoil(WDG.coilFreeVarToggle)
+            } catch {
+                log("自由模式退出脉冲报错：\(error.localizedDescription)，立即回读确认机身真实状态")
+            }
+            if try await isStillInMode(.freeVariable) {
+                try? await writeBlock(WDG.regFreeVarTargetBase, values: [0, 0])
+                try? await pulseCoil(WDG.coilFreeVarToggle)
+                if try await isStillInMode(.freeVariable) {
+                    throw ModbusProtocolError.deviceNotReady("自由手滑仍留在运行模式（目标已归零不抽水泵，但模式未退出）；请再点一次停止或按机身键退出，否则无法开启新萃取")
+                }
+            }
+            log("自由手滑停止并退出自由模式已确认")
+
+        case .cleaning:
+            try await pulseCoil(WDG.coilCleaningToggle)
+            _ = try? await refreshStatusNow()
+            log("已发送停止清洁脉冲（155）")
+
+        case .idle:
+            log("停止请求到达时机器已是待机，未发送线圈脉冲（防误触开关）")
+
+        default:
+            // .waterFlow 等未确认安全停止线圈的状态：绝不静默假装已停，明确抛错引导用户按机身键
+            log("停止请求：机身处于「\(s.label)」，App 未盲目发送 toggle 脉冲")
+            throw ModbusProtocolError.deviceNotReady("机身当前处于「\(s.label)」状态，请按咖啡机机身上的出水/停止按键停止水流")
+        }
+    }
+
+    // MARK: - 曲线下发、回读、绑定与启动
+
+    func uploadProfile(_ profile: BrewProfile, isBinding: Bool = false,
+                       finishOverride: (kind: FinishKind, value: Double)? = nil) async throws -> Bool {
+        let issues = ProfileCompiler.validationErrors(profile, maxPressure: 12, maxFlow: 10)
+        guard issues.isEmpty else { throw ModbusProtocolError.invalidArgument(issues.joined(separator: "；")) }
+
+        if isMockMode {
+            try? await Task.sleep(nanoseconds: 550_000_000)
+            guard runStatus == .idle || runStatus == .unknown else { throw ModbusProtocolError.deviceNotReady("演示机正在运行，不能覆盖曲线") }
+            uploadedWorkingProfile = profile
+            lastUploadedProfileID = profile.id
+            lastUploadVerified = true
+            mockFinishOverride = finishOverride
+            lastUploadSummary = "演示模式：已写入 \(effectiveFormat.label) 工作区并通过仿真回读"
+            log(lastUploadSummary)
+            return true
+        }
+
+        try await refreshStatusNow()
+        guard runStatus == .idle else { throw ModbusProtocolError.deviceNotReady("机器正在 \(runStatus.label)，请先停止再写入曲线") }
+
+        let plan = try ProfileCompiler.buildPlan(profile: profile, isBinding: isBinding,
+                                                 format: effectiveFormat, finishOverride: finishOverride)
+        lastUploadVerified = false
+        lastUploadSummary = "正在写入 \(plan.format.label)…"
+        log("下发曲线「\(profile.name)」到基址 \(plan.base)，格式 \(plan.format.rawValue)")
+
+        for w in plan.writes {
+            let req = try w.frameData()
+            _ = try await runModbus(req, expectedFC: w.usesSingleFunction ? 0x06 : 0x10,
+                                    timeout: 0.8, allowRetry: true, label: "写曲线 @\(w.address)")
+        }
+        lastUploadedProfileID = profile.id
+        uploadedWorkingProfile = profile
+
+        var verifiedBlocks = 0
+        do {
+            for block in plan.readback {
+                let req = try ModbusCodec.readHolding(address: block.address, count: block.expected.count)
+                let resp = try await runModbus(req, expectedFC: 0x03, timeout: 0.8, allowRetry: true, label: "回读曲线 @\(block.address)")
+                let actual = try ModbusCodec.parseRegisters(resp, expectedCount: block.expected.count)
+                guard actual == block.expected else {
+                    throw ModbusProtocolError.verificationFailed("@\(block.address) 期望 \(block.expected)，实读 \(actual)")
+                }
+                verifiedBlocks += 1
+            }
+        } catch {
+            lastUploadVerified = false
+            lastUploadSummary = "已写入全部块（\(plan.writes.count) 块），回读在第 \(verifiedBlocks + 1) 块中断：\(error.localizedDescription)"
+            log(lastUploadSummary)
+            throw ModbusProtocolError.verificationFailed("曲线已写入但回读未通过：\(error.localizedDescription)")
+        }
+
+        if let commit = plan.commitCoil {
+            _ = try await refreshStatusNow()
+            guard runStatus == .idle else { throw ModbusProtocolError.deviceNotReady("提交曲线前机身状态变为 \(runStatus.label)，已停止后续操作") }
+            try await pulseCoil(commit)
+            try? await Task.sleep(nanoseconds: 160_000_000)
+            log("已点动曲线表提交线圈 \(commit)（\(isBinding ? "绑定槽" : "工作槽")）")
+        }
+        if let bind = plan.bindExtraWrite {
+            let req = try bind.frameData()
+            _ = try await runModbus(req, expectedFC: 0x10, timeout: 0.8, allowRetry: true, label: "绑定机身一键曲线")
+        }
+
+        lastUploadVerified = true
+        lastUploadSummary = "下发并逐块回读一致：\(profile.name)（\(plan.format.label)，\(plan.readback.count) 组校验）"
+        log(lastUploadSummary)
+        return true
+    }
+
+    /// 工作槽已上传后的启动点动。只发送一次脉冲，绝不因超时盲目重发开关。
+    @discardableResult
+    func triggerUploadedProfileStart() async throws -> Bool {
+        guard uploadedWorkingProfile != nil else {
+            throw ModbusProtocolError.deviceNotReady("尚未下发曲线到工作槽")
+        }
+        if isMockMode {
+            guard let p = uploadedWorkingProfile else { return false }
+            try ensureIdleForAction()
+            mockStartBrew(with: p, finishOverride: mockFinishOverride)
+            return true
+        }
+        _ = try await refreshStatusNow()
+        guard runStatus == .idle else {
+            throw ModbusProtocolError.deviceNotReady("启动前状态变为 \(runStatus.label)，已取消本次启动")
+        }
+        try ensureBrewAllowedNow()
+        try await pulseCoil(WDG.coilProfileToggle)
+        log("已发送曲线启动点动脉冲（150），等待机器进入萃取…")
+
+        for _ in 0..<11 {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            if let st = try? await refreshStatusNow(), st == .profile || st == .freeVariable {
+                log("已确认进入萃取（状态 \(runStatus.label)，压力 \(String(format: "%.1f", telemetry.pressureBar)) bar）")
+                return true
+            }
+        }
+        log("启动脉冲已发，但 3.3s 内未读到 Profile 状态位；未重复点动，请观察机器实际状态")
+        return false
+    }
+
+    func startProfileBrew(_ profile: BrewProfile) async throws {
+        _ = try await uploadProfile(profile, isBinding: false)
+        let confirmed = try await triggerUploadedProfileStart()
+        if !confirmed {
+            throw ModbusProtocolError.deviceNotReady("启动脉冲已发送但 3.3 秒内未读到萃取状态；为防止误触开关未重复点动，请确认机身状态（若正在出水请立即按停止）")
+        }
+    }
+
+    func bindProfileToShortcut(_ profile: BrewProfile, syncBrewTemp: Bool = true) async throws {
+        _ = try await uploadProfile(profile, isBinding: true)
+        if syncBrewTemp && !isMockMode {
+            // 机身拨杆运行绑定曲线时使用机身冲泡目标温度（寄存器 9），同步曲线设定水温以解决官方不能按曲线定温的痛点
+            if (70...110).contains(profile.brewTempC) {
+                try? await writeSingle(WDG.regBrewTemp, value: profile.brewTempC)
+                config.brewTempTarget = profile.brewTempC
+            }
+        }
+        if !isMockMode {
+            // 写入后读回绑定寄存器确认
+            if let v = try? await readSingleRegister(WDG.bindProfileRegister) {
+                guard v == 1 else { throw ModbusProtocolError.verificationFailed("绑定寄存器 \(WDG.bindProfileRegister) 读回 \(v)") }
+            }
+        }
+        log("已写入机身绑定曲线槽并确认绑定寄存器 = 1")
+    }
+
+    // MARK: - 机身附件（FF55）
+
+    private func handleControlData(_ data: Data) {
+        let frames = controlStream.push(data)
+        for f in frames {
+            guard let event = FF55Codec.parseEvent(f) else { continue }
+            switch event {
+            case .integrationFlags(let flags):
+                integrationFlags = flags
+            case .scanStatus:
+                break
+            case .scaleFound(let name), .scaleHistory(let name):
+                if FF55Codec.isScaleName(name) || !FF55Codec.isGrinderName(name) {
+                    if !foundScaleNames.contains(name) { foundScaleNames.append(name) }
+                }
+            case .scaleConnected(let name):
+                if !isGrinderOnly(name) {
+                    connectedScaleName = name
+                    if !foundScaleNames.contains(name) { foundScaleNames.append(name) }
+                }
+            case .scaleDisconnected(let name):
+                if connectedScaleName == name || connectedScaleName == nil { connectedScaleName = nil }
+            case .scaleStatus(let name):
+                connectedScaleName = name
+                if let name, !foundScaleNames.contains(name) { foundScaleNames.append(name) }
+            case .grinderFound(let name):
+                if !foundGrinderNames.contains(name) { foundGrinderNames.append(name) }
+            case .grinderConnected(let name):
+                connectedGrinderName = name
+                if !foundGrinderNames.contains(name) { foundGrinderNames.append(name) }
+            case .grinderDisconnected(let name):
+                if connectedGrinderName == name { connectedGrinderName = nil }
+            case .grinderStatus(let name):
+                connectedGrinderName = name
+            case .grinderGrindStatus(let standing, let status):
+                grinderStanding = standing
+                grinderOperationStatus = status
+            }
+        }
+    }
+
+    private func isGrinderOnly(_ name: String) -> Bool { FF55Codec.isGrinderName(name) }
+
+    private func sendControlFrame(_ data: Data) async throws {
+        if isMockMode { simulateControlFrame(data); return }
+        guard isConnected else { throw ModbusProtocolError.deviceNotReady("机器未连接") }
+        ble.writeControl(data)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+    }
+
+    func refreshAccessories() async throws {
+        try await sendControlFrame(FF55Codec.scaleSearchQuery)
+        if isMockMode {
+            integrationFlags |= 0x05
+            return
+        }
+        if integrationFlags & 0x04 != 0 || integrationFlags & 0x01 != 0 {
+            try await sendControlFrame(FF55Codec.scaleScan)
+            try await sendControlFrame(FF55Codec.scaleStatusRequest)
+        }
+        log("已查询机身附件集成标志并刷新状态")
+    }
+
+    func scanMachineScales() async throws {
+        if integrationFlags & 0x04 == 0 {
+            try await setScaleBridgeEnabled(true)
+            try await Task.sleep(nanoseconds: 600_000_000)
+        }
+        try await sendControlFrame(FF55Codec.scaleScan)
+        try await sendControlFrame(FF55Codec.scaleStatusRequest)
+    }
+
+    func scanMachineGrinders() async throws {
+        if integrationFlags & 0x01 == 0 {
+            try await setGrinderBridgeEnabled(true)
+            try await Task.sleep(nanoseconds: 600_000_000)
+        }
+        try await sendControlFrame(FF55Codec.scaleScan)
+        try await sendControlFrame(FF55Codec.scaleStatusRequest)
+    }
+
+    func setScaleBridgeEnabled(_ enabled: Bool) async throws {
+        if isMockMode {
+            integrationFlags = enabled ? (integrationFlags | 0x04) : (integrationFlags & ~0x04)
+            return
+        }
+        let flags = integrationFlags != 0 ? integrationFlags : 5
+        try await sendControlFrame(FF55Codec.integrationConnectivity(flags: flags, mask: 0x04, enabled: enabled))
+        integrationFlags = enabled ? (integrationFlags | 0x04) : (integrationFlags & ~0x04)
+    }
+
+    func setGrinderBridgeEnabled(_ enabled: Bool) async throws {
+        if isMockMode {
+            integrationFlags = enabled ? (integrationFlags | 0x01) : (integrationFlags & ~0x01)
+            return
+        }
+        let flags = integrationFlags != 0 ? integrationFlags : 4
+        try await sendControlFrame(FF55Codec.integrationConnectivity(flags: flags, mask: 0x01, enabled: enabled))
+        integrationFlags = enabled ? (integrationFlags | 0x01) : (integrationFlags & ~0x01)
+        if enabled {
+            try await sendControlFrame(FF55Codec.scaleListRequest)
+            try await sendControlFrame(FF55Codec.scaleScan)
+        }
+    }
+
+    func connectMachineScale(named name: String) async throws {
+        if isMockMode {
+            if FF55Codec.isGrinderName(name) { connectedGrinderName = name; grinderOperationStatus = 0 }
+            else { connectedScaleName = name }
+            return
+        }
+        if FF55Codec.isGrinderName(name), integrationFlags & 0x01 == 0 {
+            try await setGrinderBridgeEnabled(true)
+            try await Task.sleep(nanoseconds: 400_000_000)
+        } else if !FF55Codec.isGrinderName(name), integrationFlags & 0x04 == 0 {
+            try await setScaleBridgeEnabled(true)
+            try await Task.sleep(nanoseconds: 400_000_000)
+        }
+        try await sendControlFrame(FF55Codec.connectAccessory(name: name))
+        log("已发送机身连接配件请求：\(name)")
+    }
+
+    func disconnectMachineScale() async throws {
+        if isMockMode { connectedScaleName = nil; return }
+        guard let name = connectedScaleName else { return }
+        try await sendControlFrame(FF55Codec.disconnectAccessory(name: name))
+        connectedScaleName = nil
+        log("已请求断开机身电子秤：\(name)")
+    }
+
+    func disconnectMachineGrinder() async throws {
+        if isMockMode { connectedGrinderName = nil; return }
+        guard let name = connectedGrinderName else { return }
+        try await sendControlFrame(FF55Codec.disconnectAccessory(name: name))
+        connectedGrinderName = nil
+        log("已请求断开机身磨豆机：\(name)")
+    }
+
+    func runSingleDoseGrinder(size: Int, rpm: Int) async throws {
+        guard (0...600).contains(size), (200...1000).contains(rpm) else {
+            throw ModbusProtocolError.invalidArgument("研磨度需 0–600，转速需 200–1000 RPM")
+        }
+        guard connectedGrinderName != nil else { throw ModbusProtocolError.deviceNotReady("未连接兼容蓝牙磨豆机") }
+        if isMockMode {
+            grinderOperationStatus = 1
+            log("演示：磨豆机以 size=\(size), rpm=\(rpm) 研磨 6 秒")
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                self?.grinderOperationStatus = 0
+            }
+            return
+        }
+        guard grinderOperationStatus == nil || grinderOperationStatus == 0 else {
+            throw ModbusProtocolError.deviceNotReady("磨豆机非空闲状态（当前状态码 \(grinderOperationStatus!)）")
+        }
+        guard let standing = grinderStanding else {
+            throw ModbusProtocolError.deviceNotReady("尚未收到磨豆机 0x20 状态帧（含 standing），请稍候或重新刷新后再试")
+        }
+        try await sendControlFrame(FF55Codec.grindCommand(standing: standing, size: size, rpm: rpm))
+        log("发送磨豆机指令：size=\(size)，rpm=\(rpm)")
+    }
+
+    private func simulateControlFrame(_ data: Data) {
+        let b = [UInt8](data)
+        guard b.count > 7 else { return }
+        switch b[4] {
+        case 0x80:
+            let name = String(decoding: b[7..<(b.count - 1)], as: UTF8.self)
+            if FF55Codec.isGrinderName(name) { connectedGrinderName = name } else { connectedScaleName = name }
+        case 0x87:
+            let name = String(decoding: b[7..<(b.count - 1)], as: UTF8.self)
+            if connectedScaleName == name { connectedScaleName = nil }
+            if connectedGrinderName == name { connectedGrinderName = nil }
+        default: break
+        }
+    }
+
+    // MARK: - Mock 仿真器
+
+    func setMockMode(_ enabled: Bool) {
+        if enabled == isMockMode {
+            if enabled { startMockSimulation() }
+            return
+        }
+        if enabled { startMockSimulation() } else { stopMockSimulation() }
+        onPreferenceChange?()
+    }
+
+    private func startMockSimulation() {
+        ble.disconnect()
+        isMockMode = true
+        isConnected = true
+        isReady = true
+        peripheralUUID = nil
+        connectedDeviceName = "OpenDATA 仿真 DATA-S"
+        firmwareVersion = 18713
+        runStatus = .idle
+        config.brewTempTarget = 92
+        config.brewBoilerEnabled = true
+        config.steamBoilerEnabled = false
+        connectedScaleName = "BOOKOO-MOCK"
+        foundScaleNames = ["BOOKOO-MOCK", "TFY_Mock"]
+        foundGrinderNames = ["BGM_MockPro"]
+        integrationFlags = 0x05
+        grinderStanding = 0
+        grinderOperationStatus = 0
+        errorBanner = nil
+        lastUploadVerified = false
+        log("进入内置 DATA-S 仿真模式（固件模拟 18713，可手动改格式）")
+    }
+
+    private func stopMockSimulation() {
+        isMockMode = false
+        isConnected = false
+        isReady = false
+        runStatus = .unknown
+        connectedScaleName = nil
+        connectedDeviceName = "未连接咖啡机"
+        telemetry = MachineTelemetry()
+        mockBrewStart = nil
+        onPreferenceChange?()
+        startScan()
+    }
+
+    private func startMockTimer() {
+        mockLoopTask?.cancel()
+        mockLoopTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                self?.stepMock(dt: 0.12)
+            }
+        }
+    }
+
+    private func mockStartBrew(with profile: BrewProfile, finishOverride: (kind: FinishKind, value: Double)?) {
+        mockActiveProfile = profile
+        mockFinishOverride = finishOverride
+        mockBrewStart = Date()
+        mockPressure = 0
+        mockFlow = 0
+        mockVolume = 0
+        mockScaleBaselineAtBrew = mockScaleWeightG
+        mockLastWeightRate = 0
+        runStatus = .profile
+        lastUploadVerified = lastUploadVerified
+    }
+
+    private func finishMockBrew() {
+        mockBrewStart = nil
+        runStatus = .idle
+        let netW = mockScaleWeightG - mockScaleBaselineAtBrew
+        log("萃取结束：净液重 \(String(format: "%.1f", netW))g，泵水 \(String(format: "%.0f", mockVolume))mL")
+    }
+
+    private func stepMock(dt: Double) {
+        guard isMockMode else { return }
+        let targetBrew = Double(config.brewTempTarget)
+        mockBrewTemp += (targetBrew - mockBrewTemp) * min(1, dt * 0.35)
+        let targetSteam = config.steamBoilerEnabled ? Double(config.steamTempTarget) : min(108, mockSteamTemp)
+        mockSteamTemp += (targetSteam - mockSteamTemp) * min(1, dt * 0.05)
+
+        var elapsed = 0.0
+        if let start = mockBrewStart {
+            elapsed = Date().timeIntervalSince(start)
+            let pt = mockActiveProfile.targetPoint(at: elapsed)
+            let resistance = 2.75 + sin(elapsed * 0.35) * 0.22 // 模拟粉饼阻力
+            if pt.active {
+                if mockActiveProfile.stages.contains(where: { $0.priority == .flow && $0.flow > 0 }) && pt.pressure == 0 {
+                    // 流量优先段
+                    mockFlow += (pt.flow - mockFlow) * min(1, dt * 5)
+                    let targetP = mockFlow * resistance
+                    mockPressure += (targetP - mockPressure) * min(1, dt * 4)
+                } else {
+                    mockPressure += (pt.pressure - mockPressure) * min(1, dt * 4.5)
+                    let targetF = max(0, (mockPressure - 0.3) / resistance)
+                    mockFlow += (targetF - mockFlow) * min(1, dt * 5)
+                }
+            } else {
+                mockPressure *= 0.82
+                mockFlow *= 0.8
+            }
+            mockFlow = max(0, mockFlow)
+            mockPressure = max(0, mockPressure)
+            let prevVol = mockVolume
+            mockVolume += mockFlow * dt
+            if elapsed > 5.2 || mockVolume > 12 {
+                let prevW = mockScaleWeightG
+                let desiredFlow = max(0, mockFlow - (mockVolume - prevVol) * 0)
+                mockScaleWeightG += max(0, desiredFlow * 0.93 * dt * (elapsed > 6.5 ? 1 : (elapsed - 5.2) / 1.3))
+                mockLastWeightRate = max(0, (mockScaleWeightG - prevW) / dt)
+            }
+
+            let finish = mockFinishOverride ?? (mockActiveProfile.finishKind, mockActiveProfile.finishValue)
+            let nativeScaleReady = connectedScaleName != nil
+            if finish.kind == .weight && nativeScaleReady && (mockScaleWeightG - mockScaleBaselineAtBrew) >= finish.value {
+                finishMockBrew()
+            } else if finish.kind == .volume && mockVolume >= finish.value {
+                finishMockBrew()
+            } else if elapsed > max(95, mockActiveProfile.plannedWallDuration + 35) {
+                finishMockBrew()
+            }
+        } else {
+            if runStatus == .cleaning, let endAt = mockCleaningEndAt, Date() >= endAt {
+                runStatus = .idle
+                mockCleaningEndAt = nil
+                log("演示：清洁程序已自动完成")
+            }
+            mockPressure *= 0.65
+            mockFlow *= 0.65
+            if runStatus == .cleaning {
+                mockFlow = 3.0
+                mockVolume += mockFlow * dt
+            }
+            mockLastWeightRate = 0
+        }
+
+        var w = Array(repeating: 0, count: 22)
+        w[1] = Int((elapsed * 10).rounded())
+        w[2] = mockErrorCode
+        w[4] = Int((mockSteamTemp * 10).rounded())
+        w[5] = Int((mockBrewTemp * 10).rounded())
+        w[6] = Int((mockPressure * 10).rounded())
+        w[7] = Int(mockVolume.rounded())
+        w[8] = connectedScaleName != nil ? Int((mockScaleWeightG * 10).rounded()) : 0
+        w[11] = connectedScaleName != nil ? Int((mockScaleWeightG * 10).rounded()) : 0
+        w[13] = Int(elapsed.rounded())
+        w[18] = Int(mockFlow.rounded())
+        w[19] = Int((mockLastWeightRate * 10).rounded())
+
+        var t = MachineTelemetry()
+        t.rawWords = w
+        t.steamTempC = Double(w[4]) / 10
+        t.brewTempC = Double(w[5]) / 10
+        t.pressureBar = Double(w[6]) / 10
+        t.volumeMl = Double(w[7])
+        t.weight1415G = Double(w[11]) / 10
+        t.weight1412G = Double(w[8]) / 10
+        t.weightG = connectedScaleName != nil ? t.weight1415G : 0
+        t.flowMlS = Double(w[18])
+        t.weightRateG = Double(w[19]) / 10
+        t.elapsedSeconds = Double(w[1]) / 10
+        t.shotTimeS = w[13]
+        t.errorCode = mockErrorCode
+        t.receivedAt = Date()
+        telemetry = t
+        lastPollAt = Date()
+    }
+}
+
+
+extension MachineManager {
+    private func readRegistersChunked(address: Int, count: Int, chunkSize: Int = 40) async throws -> [Int] {
+        var result: [Int] = []
+        var offset = 0
+        while offset < count {
+            let n = min(chunkSize, count - offset)
+            let req = try ModbusCodec.readHolding(address: address + offset, count: n)
+            let resp = try await runModbus(req, expectedFC: 0x03, timeout: 1.0, allowRetry: true, label: "批量读寄存器 \(address + offset)")
+            let chunk = try ModbusCodec.parseRegisters(resp, expectedCount: n)
+            result.append(contentsOf: chunk)
+            offset += n
+        }
+        return result
+    }
+
+    /// 从机身工作槽（2048 / 模式 87）或绑定槽（2560 / 模式 88）反向读取曲线（支持分段与原生 128 点录制表）
+    func readProfileFromMachine(isBinding: Bool) async throws -> BrewProfile {
+        let label = isBinding ? "绑定槽" : "工作槽"
+        if isMockMode {
+            try await Task.sleep(nanoseconds: 400_000_000)
+            let baseProfile = uploadedWorkingProfile ?? BrewProfile.presets[0]
+            var copy = baseProfile
+            copy.id = UUID()
+            copy.name = "演示\(label) · \(baseProfile.name)"
+            copy.notes = "演示模式读取机身槽位曲线"
+            copy.updatedAt = Date()
+            return copy
+        }
+        guard isConnected && isReady else {
+            throw ModbusProtocolError.deviceNotReady("咖啡机蓝牙未连接就绪，无法读取机身曲线")
+        }
+        let modeReg = isBinding ? WDG.boundProfileModeRegister : WDG.profileModeRegister
+        let modeVal = try? await readSingleRegister(modeReg)
+        let tempC = min(105, max(75, config.brewTempTarget))
+
+        if modeVal == WDG.recordingProfileMode {
+            var banks: [Int: [Int]] = [:]
+            for base in WDG.freeVarBankBases {
+                banks[base] = try await readRegistersChunked(address: base, count: WDG.fvHalfCount)
+            }
+            let keyOffset = isBinding ? 1 : 0
+            var paramRegs: [Int: Int] = [modeReg: WDG.recordingProfileMode]
+            let paramAddrs = [
+                WDG.freeVarFinishCondBase + keyOffset,
+                WDG.fvTargetValueBase + keyOffset,
+                WDG.fvControlModeBase + keyOffset,
+                WDG.fvAutoLinkBase + keyOffset
+            ]
+            for addr in paramAddrs {
+                paramRegs[addr] = (try? await readSingleRegister(addr)) ?? 0
+            }
+            guard var out = ProfileCompiler.decodeWorkingProfile(
+                words: [], modeValue: WDG.recordingProfileMode, format: effectiveFormat,
+                name: "机身读取\(label)·原生曲线", isBinding: isBinding,
+                banks: banks, paramRegs: paramRegs) else {
+                throw ModbusProtocolError.unexpectedResponse("机身\(label)为原生曲线模式，但曲线表数据无法解码")
+            }
+            out.brewTempC = tempC
+            log("已从机身\(label)反向读取原生 128 点曲线表")
+            return out
+        }
+
+        let base = isBinding ? WDG.profileBoundBase : WDG.profileWorkingBase
+        let words = try await readRegistersChunked(address: base, count: 120)
+        guard words.contains(where: { $0 != 0 }) else {
+            throw ModbusProtocolError.unexpectedResponse("机身\(label)存储区为空，还没有保存曲线")
+        }
+        guard var out = ProfileCompiler.decodeWorkingProfile(
+            words: words, modeValue: modeVal, format: effectiveFormat,
+            name: "机身读取\(label)", isBinding: isBinding) else {
+            throw ModbusProtocolError.unexpectedResponse("机身\(label)未解码出有效分段（模式字 \(modeVal.map(String.init) ?? "?")）")
+        }
+        out.brewTempC = tempC
+        log("已从机身\(label)反向读取曲线（\(out.stages.count) 段）")
+        return out
+    }
+
+    /// 用指定冲洗参数临时启动机身清洁，清洁结束自动恢复机身存储的原参数（不影响用户机身面板原预设）
+    func runCleaningWithTempSettings(timeS: Int, standbyS: Int, count: Int) async throws {
+        if isMockMode {
+            try await startCleaningProgram(timeS: Double(timeS), standbyS: Double(standbyS), count: count, writeSettingsFirst: true)
+            let orig = pendingCleanRegs ?? [20, 5, 6]
+            config.cleaningTimeS = Double(orig[0])
+            config.cleaningStandbyS = Double(orig[1])
+            config.cleaningCount = orig[2]
+            log("演示：临时参数冲洗启动，参数显示已恢复 \(orig)")
+            return
+        }
+        // 先恢复可能残留的上一轮备份，再读取最干净的原始参数，防止连续点两次快捷冲洗丢备份
+        if let old = pendingCleanRegs, isConnected, isReady {
+            try? await writeSingleFC10(WDG.cleaningTimeRegister, value: old[0])
+            try? await writeSingleFC10(WDG.cleaningStandbyRegister, value: old[1])
+            try? await writeSingleFC10(WDG.cleaningCountRegister, value: old[2])
+            pendingCleanRegs = nil
+        }
+        let orig0 = (try? await readSingleRegister(WDG.cleaningTimeRegister)) ?? Int(config.cleaningTimeS.rounded())
+        let orig1 = (try? await readSingleRegister(WDG.cleaningStandbyRegister)) ?? Int(config.cleaningStandbyS.rounded())
+        let orig2 = (try? await readSingleRegister(WDG.cleaningCountRegister)) ?? config.cleaningCount
+        let backup = [orig0, orig1, orig2]
+
+        try await startCleaningProgram(timeS: Double(timeS), standbyS: Double(standbyS), count: count, writeSettingsFirst: true)
+        pendingCleanRegs = backup
+
+        cleaningRestoreTask?.cancel()
+        let startedAt = Date()
+        cleaningRestoreTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var idleStreak = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if Task.isCancelled { return }
+                if self.isMockMode { self.pendingCleanRegs = nil; return }
+                guard self.isConnected, self.isReady else { idleStreak = 0; continue }
+                if Date().timeIntervalSince(startedAt) < 5 { continue }
+                _ = try? await self.refreshStatusNow()
+                if self.runStatus == .idle { idleStreak += 1 } else { idleStreak = 0 }
+                let timedOut = Date().timeIntervalSince(startedAt) > 1200
+                if (idleStreak >= 3 || timedOut), let regs = self.pendingCleanRegs {
+                    self.cleaningRestoreTask = nil
+                    do {
+                        try await self.writeSingleFC10(WDG.cleaningTimeRegister, value: regs[0])
+                        try await self.writeSingleFC10(WDG.cleaningStandbyRegister, value: regs[1])
+                        try await self.writeSingleFC10(WDG.cleaningCountRegister, value: regs[2])
+                        self.config.cleaningTimeS = Double(regs[0])
+                        self.config.cleaningStandbyS = Double(regs[1])
+                        self.config.cleaningCount = regs[2]
+                        self.pendingCleanRegs = nil
+                        self.log("清洁结束，已自动恢复机身原清洁参数：\(regs[0])s / 停\(regs[1])s × \(regs[2])")
+                    } catch {
+                        self.log("恢复机身原清洁参数失败：\(error.localizedDescription)，重连待机后会重试")
+                    }
+                    return
+                }
+            }
+        }
+    }
+
+    /// 执行一次短时低压冲水降温（借用机身 M 键短时运行，结束后自动恢复原 M 键预设参数）
+    func performLowPressureFlush(timeS: Double = 4.0, pressureBar: Double = 2.5) async throws {
+        let tSec = min(10.0, max(1.5, timeS))
+        let pBar = min(5.0, max(1.0, pressureBar))
+        if isMockMode {
+            log("演示：自动冲水降温 \(tSec)s / \(pBar) bar（模拟）")
+            try await Task.sleep(nanoseconds: UInt64(min(2.0, tSec) * 1_000_000_000))
+            return
+        }
+        guard isConnected && isReady else { throw ModbusProtocolError.deviceNotReady("蓝牙未连接就绪") }
+        _ = try await refreshStatusNow()
+        guard runStatus == .idle else { throw ModbusProtocolError.deviceNotReady("机器非待机，取消自动冲水") }
+        try ensureBrewAllowedNow()
+
+        let expT = Int((tSec * 10).rounded())
+        let expP = Int((pBar * 10).rounded())
+        let origT = (try? await readSingleRegister(WDG.regManualBrewTime)) ?? Int((config.manualBrewTimeS * 10).rounded())
+        let origP = (try? await readSingleRegister(WDG.regManualBrewPressure)) ?? Int((config.manualBrewPressureBar * 10).rounded())
+
+        func restoreM() async {
+            for _ in 0..<2 {
+                do {
+                    try await self.writeSingleFC10(WDG.regManualBrewTime, value: origT)
+                    try await self.writeSingleFC10(WDG.regManualBrewPressure, value: origP)
+                    self.config.manualBrewTimeS = Double(origT) / 10.0
+                    self.config.manualBrewPressureBar = Double(origP) / 10.0
+                    return
+                } catch {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+            }
+            self.log("警告：自动冲水后恢复 M 键参数失败，请检查手动定压预设")
+        }
+
+        do {
+            try await writeSingleFC10(WDG.regManualBrewTime, value: expT)
+            try await writeSingleFC10(WDG.regManualBrewPressure, value: expP)
+            try await pulseCoil(WDG.coilManualToggle)
+            var enteredManual = false
+            for _ in 0..<10 {
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                if let st = try? await refreshStatusNow(), st == .manual {
+                    enteredManual = true
+                    break
+                }
+            }
+            guard enteredManual else {
+                await restoreM()
+                throw ModbusProtocolError.deviceNotReady("自动冲水脉冲未让机器进入手动运行，已恢复原 M 键参数")
+            }
+            let startT = Date()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                let elapsed = Date().timeIntervalSince(startT)
+                let st = (try? await refreshStatusNow()) ?? runStatus
+                if st != .manual { break } // 机身定时自然结束或用户手动停止
+                if elapsed >= tSec + 0.4 {
+                    // 兜底停泵（只在实时确认为 .manual 时）
+                    try? await stopBrewingInternal()
+                    break
+                }
+            }
+            if Task.isCancelled {
+                if (try? await refreshStatusNow()) == .manual { try? await stopBrewingInternal() }
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            await restoreM()
+            log("自动冲水降温完成，机身 M 键原参数已恢复")
+        } catch {
+            await restoreM()
+            throw error
+        }
+    }
+}
