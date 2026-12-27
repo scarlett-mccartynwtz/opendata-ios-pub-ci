@@ -170,6 +170,10 @@ struct ExtractionRunningView: View {
     @State private var startedAt = Date()
     @State private var sawRunning = false
     @State private var finished = false
+    @State private var userStopRequested = false
+    @State private var stopUnconfirmed = false
+    @State private var freeSessionLocked = false
+    @State private var sessionWasFreeHand = false
     @State private var completedShot: ShotRecord? = nil
     @State private var reviewText = ""
     @State private var isReviewLoading = false
@@ -227,10 +231,20 @@ struct ExtractionRunningView: View {
 
     /// 切维度/接管重启泵握手期间机身物理上短暂退回 idle 泄压再重启；UI 会话视同连续运行，绝不当作已结束或待机。
     private var benchRunStatus: MachineRunStatus {
-        (machine.isFreeModeTransitioning && machine.preFreeTransitionStatus != .idle) ? machine.preFreeTransitionStatus : machine.runStatus
+        if !userStopRequested {
+            if machine.isFreeModeTransitioning {
+                return machine.preFreeTransitionStatus != .idle ? machine.preFreeTransitionStatus : .freeVariable
+            }
+            if (freeSessionLocked || sessionWasFreeHand) && machine.runStatus == .idle {
+                return .freeVariable
+            }
+        }
+        return machine.runStatus
     }
 
     private var isLiveRunning: Bool {
+        // 用户点停止或停泵中优先级最高：残压未泄尽、迟到状态回包绝不把运行态/停止按钮复活
+        if stopping || userStopRequested || stopUnconfirmed { return false }
         if machine.isFreeModeTransitioning { return true }
         if finished { return false }
         if sawRunning || machine.isBrewingLikeState { return true }
@@ -269,7 +283,11 @@ struct ExtractionRunningView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 350_000_000)
                 let elapsed = Date().timeIntervalSince(startedAt)
-                if !machine.isFreeModeTransitioning && (machine.isBrewingLikeState || machine.telemetry.pressureBar > 1.2) {
+                if machine.runStatus == .freeVariable && !machine.isFreeModeTransitioning && !userStopRequested {
+                    freeSessionLocked = true
+                    sessionWasFreeHand = true
+                }
+                if !machine.isFreeModeTransitioning && !stopping && !userStopRequested && !stopUnconfirmed && (machine.isBrewingLikeState || machine.telemetry.pressureBar > 1.2) {
                     if !sawRunning { startedAt = Date() }
                     sawRunning = true
                     launchedAt = nil
@@ -315,6 +333,10 @@ struct ExtractionRunningView: View {
 
     private func resetPreviewAfterSwitch(clearSamples: Bool) {
         finished = false
+        userStopRequested = false
+        stopUnconfirmed = false
+        freeSessionLocked = false
+        sessionWasFreeHand = false
         completedShot = nil
         reviewText = ""
         startError = nil
@@ -329,7 +351,7 @@ struct ExtractionRunningView: View {
 
     private var telemetryBar: some View {
         let info = activeStageInfo(elapsed: isLiveRunning ? max(0, Date().timeIntervalSince(startedAt)) : lastFinishedDuration)
-        let shownElapsed: Int? = (isLiveRunning || machine.isBrewingLikeState) ? Int(max(0, Date().timeIntervalSince(startedAt))) : nil
+        let shownElapsed: Int? = isLiveRunning ? Int(max(0, Date().timeIntervalSince(startedAt))) : nil
         let tempText = hasMachine ? String(format: "%.1f", machine.telemetry.brewTempC) : "--"
         return StudioLiveTelemetryPanel(
             elapsedSeconds: shownElapsed,
@@ -338,7 +360,7 @@ struct ExtractionRunningView: View {
             temperatureText: tempText,
             stageCount: max(1, chartDisplayProfile.stages.count),
             activeStageIndex: info.index,
-            stagePhase: finished ? .completed : (isLiveRunning ? .running : .idle),
+            stagePhase: (finished || userStopRequested) ? .completed : (isLiveRunning ? .running : .idle),
             stageProgress: info.progress
         )
     }
@@ -417,6 +439,8 @@ struct ExtractionRunningView: View {
     }
 
     private var statusCaption: String {
+        if stopping || userStopRequested || finished { return "已结束" }
+        if freeSessionLocked || machine.runStatus == .freeVariable { return "自由手滑中" }
         if machine.isFreeModeTransitioning {
             let pre = machine.preFreeTransitionStatus
             if pre == .freeVariable || freehandModePref { return "自由手滑中" }
@@ -424,8 +448,7 @@ struct ExtractionRunningView: View {
         }
         if benchRunStatus == .freeVariable { return "自由手滑中" }
         if freehandModePref && !isLiveRunning { return "手滑待开始" }
-        if isLiveRunning || machine.isBrewingLikeState { return "萃取中" }
-        if finished { return "已结束" }
+        if isLiveRunning { return "萃取中" }
         return "目标曲线预览"
     }
 
@@ -540,13 +563,13 @@ struct ExtractionRunningView: View {
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Theme.studioBorder(scheme), lineWidth: 1))
             }
             .accessibilityIdentifier("doseTuneBtn")
-            .disabled(isLiveRunning || machine.isBrewingLikeState)
+            .disabled(isLiveRunning)
 
-            if isLiveRunning || machine.isBrewingLikeState || stopping {
+            if isLiveRunning || stopping || stopUnconfirmed {
                 Button { stopBrewNow() } label: {
                     HStack(spacing: 6) {
                         if stopping { ProgressView().tint(Color.white).scaleEffect(0.8) }
-                        Text(stopping ? "停止中…" : "立即停止").font(.system(size: 14, weight: .bold))
+                        Text(stopping ? "停止中…" : (stopUnconfirmed ? "再点停止" : "立即停止")).font(.system(size: 14, weight: .bold))
                     }
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity).frame(height: 42)
@@ -642,7 +665,7 @@ struct ExtractionRunningView: View {
 
     private func tapPresetSlot(slot: Int, profile p: BrewProfile?) {
         guard let p else { editSlotNumber = slot; return }
-        if isLiveRunning || machine.isBrewingLikeState {
+        if isLiveRunning {
             model.showToast("萃取进行中不能切换预设曲线，请先停止")
             return
         }
@@ -747,7 +770,7 @@ struct ExtractionRunningView: View {
 
     private var actionButtonsRowCompact: some View {
         HStack(spacing: 6) {
-            if !isLiveRunning && !machine.isBrewingLikeState {
+            if !isLiveRunning && !stopUnconfirmed {
                 Button { showDoseSheet = true } label: {
                     Text("调豆\(Int(model.settings.preparedDoseG.rounded()))g").font(.system(size: 11.5, weight: .medium))
                         .foregroundColor(Theme.studioInk(scheme))
@@ -756,9 +779,9 @@ struct ExtractionRunningView: View {
                         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.studioBorder(scheme)))
                 }
             }
-            if isLiveRunning || machine.isBrewingLikeState || stopping {
+            if isLiveRunning || stopping || stopUnconfirmed {
                 Button { stopBrewNow() } label: {
-                    Text(stopping ? "停止中" : "立即停止").font(.system(size: 12, weight: .bold))
+                    Text(stopping ? "停止中" : (stopUnconfirmed ? "再点停止" : "立即停止")).font(.system(size: 12, weight: .bold))
                         .foregroundColor(.white).frame(maxWidth: .infinity, minHeight: 34)
                         .background(Theme.stopRed).clipShape(RoundedRectangle(cornerRadius: 8))
                 }
@@ -926,7 +949,7 @@ struct ExtractionRunningView: View {
                             .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 9))
                             .overlay(RoundedRectangle(cornerRadius: 9).stroke(Theme.studioBorder(scheme)))
                     }
-                    .disabled(isLiveRunning || machine.isBrewingLikeState)
+                    .disabled(isLiveRunning)
                     Button { showManualSheet = true } label: {
                         Text("手动定压 / 自由变压").font(.caption.weight(.medium)).foregroundColor(Theme.studioInk(scheme))
                             .frame(maxWidth: .infinity).frame(height: 36)
@@ -1055,12 +1078,13 @@ struct ExtractionRunningView: View {
     }
 
     private var freeHandChartName: String {
-        if machine.runStatus == .freeVariable { return "自由手滑 · \(machine.freeSessionMode.label)" }
-        return "自由手滑 · \(fhInitialMode.label)"
+        let m = pendingSwitchTargetMode ?? (machine.freeSessionMode)
+        return "自由手滑 · \(m.label)"
     }
 
     private var isFreeHandChartContext: Bool {
-        if machine.runStatus == .freeVariable || machine.isFreeModeTransitioning { return true }
+        if sessionWasFreeHand || freeSessionLocked || machine.runStatus == .freeVariable { return true }
+        if machine.isFreeModeTransitioning && machine.preFreeTransitionStatus == .freeVariable { return true }
         return freehandModePref && (isLiveRunning || (!isLiveRunning && machine.runStatus != .profile && machine.runStatus != .manual))
     }
 
@@ -1557,12 +1581,14 @@ struct ExtractionRunningView: View {
                 }
                 fhDragValue = nil
                 takeoverInFlight = false
+                freeSessionLocked = true
+                sessionWasFreeHand = true
                 model.showToast("已切换为自由手滑（\(mode.label)），现在滑动滑杆实时控制")
             } catch {
                 takeoverInFlight = false
                 fhDragValue = nil
                 if case ModbusProtocolError.cancelled = error {
-                    fhInfoText = "手滑接管已取消"
+                    fhInfoText = nil
                 } else {
                     fhInfoText = "接管未完成：\(error.localizedDescription)"
                     model.showToast("接管未完成：\(error.localizedDescription)")
@@ -1590,10 +1616,16 @@ struct ExtractionRunningView: View {
             defer { fhActionBusy = false; pendingSwitchTargetMode = nil; pendingSwitchTarget = 0 }
             do {
                 try await machine.switchOrTakeOverToFreeSession(mode: newMode, target: target, userMaxPressureBar: model.settings.maxAutoPressure)
+                freeSessionLocked = true
+                sessionWasFreeHand = true
                 fhInfoText = "已切换为\(newMode == .pressure ? "压力优先（滑 bar 变压）" : "流量优先（滑 ml/s 变流）")"
             } catch {
-                fhInfoText = "切换未完成：\(error.localizedDescription)"
-                model.showToast("切换模式未完成：\(error.localizedDescription)")
+                if case ModbusProtocolError.cancelled = error {
+                    fhInfoText = nil
+                } else {
+                    fhInfoText = "切换未完成：\(error.localizedDescription)"
+                    model.showToast("切换模式未完成：\(error.localizedDescription)")
+                }
             }
         }
     }
@@ -1605,9 +1637,13 @@ struct ExtractionRunningView: View {
             return
         }
         if finished { resetForNextCup() }
+        userStopRequested = false
+        stopUnconfirmed = false
+        freeSessionLocked = true
+        sessionWasFreeHand = true
         isStarting = true
         startError = nil
-        startStageText = "启动自由手滑"
+        startStageText = ""
         fhInfoText = nil
         let mode = fhInitialMode
         let initTarget = mode == .pressure ? fhInitialPressure : fhInitialFlow
@@ -1631,8 +1667,13 @@ struct ExtractionRunningView: View {
             } catch {
                 isStarting = false
                 startStageText = ""
-                startError = error.localizedDescription
-                model.showToast("自由手滑启动未完成：\(error.localizedDescription)")
+                if case ModbusProtocolError.cancelled = error {
+                    // 用户主动停止触发的取消：静默复位，不插红字、不弹误导 Toast
+                } else {
+                    freeSessionLocked = false
+                    startError = error.localizedDescription
+                    model.showToast("自由手滑启动未完成：\(error.localizedDescription)")
+                }
             }
         }
     }
@@ -1659,6 +1700,10 @@ struct ExtractionRunningView: View {
             return
         }
         if finished { resetForNextCup() }
+        userStopRequested = false
+        stopUnconfirmed = false
+        freeSessionLocked = true
+        sessionWasFreeHand = true
         fhSwitchMode = mode
         fhInitialMode = mode
         if mode == .pressure { fhInitialPressure = clamped } else { fhInitialFlow = clamped }
@@ -1690,8 +1735,13 @@ struct ExtractionRunningView: View {
                 startStageText = ""
                 fhDragValue = nil
                 launchedAt = nil
-                startError = error.localizedDescription
-                model.showToast("自由手滑启动未完成：\(error.localizedDescription)")
+                if case ModbusProtocolError.cancelled = error {
+                    // 用户主动停止：静默退出，不设 startError、不弹取消 Toast，避免插红字和提示闪
+                } else {
+                    freeSessionLocked = false
+                    startError = error.localizedDescription
+                    model.showToast("自由手滑启动未完成：\(error.localizedDescription)")
+                }
             }
         }
     }
@@ -1765,6 +1815,10 @@ struct ExtractionRunningView: View {
 
     private func resetForNextCup() {
         finished = false
+        userStopRequested = false
+        stopUnconfirmed = false
+        freeSessionLocked = false
+        sessionWasFreeHand = false
         sawRunning = false
         completedShot = nil
         reviewText = ""
@@ -1777,14 +1831,34 @@ struct ExtractionRunningView: View {
     private func stopBrewNow() {
         guard !stopping else { return }
         stopping = true
+        userStopRequested = true
+        stopUnconfirmed = false
+        fhDragValue = nil
+        let dur = max(1, Date().timeIntervalSince(startedAt))
         Task { @MainActor in
             do {
                 try await machine.stopBrewing()
                 stopping = false
-                finishCup(elapsed: Date().timeIntervalSince(startedAt))
+                stopUnconfirmed = false
+                freeSessionLocked = false
+                pendingSwitchTargetMode = nil
+                pendingSwitchTarget = 0
+                sawRunning = false
+                launchedAt = nil
+                lastFinishedDuration = dur
+                finished = true
+                let s = completedShot ?? model.shots.first(where: { $0.startedAt.timeIntervalSince(startedAt) > -10 })
+                completedShot = s
+                if let s {
+                    reviewText = s.aiReview
+                    if reviewText.isEmpty && model.ai.hasAPIKey {
+                        Task { await triggerReview(for: s) }
+                    }
+                }
             } catch {
+                // 停止未确认：保持非运行态并给出明确的「再点停止」红色入口，绝不复活运行态也不往 readoutsRow 插红字顶卡片
                 stopping = false
-                startError = error.localizedDescription
+                stopUnconfirmed = true
                 model.showToast("停泵指令未确认完成：\(error.localizedDescription)。请立即再点一次停止，或按咖啡机机身停止键！")
             }
         }
@@ -1797,17 +1871,19 @@ struct ExtractionRunningView: View {
         }
         guard hasMachine, !isStarting else { return }
         if finished { resetForNextCup() }
+        userStopRequested = false
+        stopUnconfirmed = false
+        freeSessionLocked = false
+        sessionWasFreeHand = false
         isStarting = true
         startError = nil
-        startStageText = "准备中"
+        startStageText = ""
         Task { @MainActor in
             do {
                 if autoSetTemp && machine.config.brewTempTarget != profile.brewTempC {
-                    startStageText = "设水温 \(profile.brewTempC)°C"
                     try await machine.setBrewTemperature(profile.brewTempC)
                 }
                 await model.prepareScaleZeroBeforeBrew()
-                startStageText = "下发曲线校验中"
                 try await machine.startProfileBrew(profile)
                 model.touchRecentProfile(profile.id)
                 model.recordEvent("brew.started", profile.name)
@@ -1824,6 +1900,7 @@ struct ExtractionRunningView: View {
 
     private func finishCup(elapsed: Double) {
         guard !machine.isFreeModeTransitioning else { return }
+        freeSessionLocked = false
         guard !finished else { return }
         lastFinishedDuration = max(1, elapsed)
         finished = true

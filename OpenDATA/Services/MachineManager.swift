@@ -51,6 +51,8 @@ final class MachineManager: ObservableObject {
     @Published var lastFreeTargetSentAt: Date? = nil
 
     private var freeTransitionToken = UUID()
+    private var stopGeneration = 0
+    private var activeStopTask: Task<Void, Error>? = nil
     private var cleaningRestoreTask: Task<Void, Never>?
     private var pendingCleanRegs: [Int]?
     private var pendingLiveFreeTarget: (mode: StagePriority, target: Double)? = nil
@@ -813,7 +815,7 @@ final class MachineManager: ObservableObject {
         log("已发送停止清洁脉冲（155）")
     }
 
-    func startFreeVariable(mode: StagePriority, target: Double) async throws {
+    func startFreeVariable(mode: StagePriority, target: Double, expectedStopGen: Int? = nil) async throws {
         guard target >= 0 else { throw ModbusProtocolError.invalidArgument("自由曲线目标不能为负") }
         if mode == .pressure && target > 12 { throw ModbusProtocolError.invalidArgument("压力最大 12 bar") }
         if mode == .flow && target > 12 { throw ModbusProtocolError.invalidArgument("自由变流固件上限 12 ml/s") }
@@ -827,11 +829,26 @@ final class MachineManager: ObservableObject {
             runStatus = .freeVariable
             return
         }
+        if let g = expectedStopGen, g != stopGeneration {
+            throw ModbusProtocolError.cancelled("已请求停止，取消自由模式启动")
+        }
         _ = try await refreshStatusNow()
+        if let g = expectedStopGen, g != stopGeneration {
+            throw ModbusProtocolError.cancelled("已请求停止，取消自由模式启动")
+        }
         guard runStatus == .idle else { throw ModbusProtocolError.deviceNotReady("机器非待机，无法进入自由变压/变流") }
         try ensureBrewAllowedNow()
+        if let g = expectedStopGen, g != stopGeneration {
+            throw ModbusProtocolError.cancelled("已请求停止，取消自由模式启动")
+        }
         try await writeSingle(WDG.regFreeVarPrepare, value: WDG.freeVarPrepareValue)
+        if let g = expectedStopGen, g != stopGeneration {
+            throw ModbusProtocolError.cancelled("已请求停止，取消自由模式启动")
+        }
         try await writeSingle(WDG.regFreeVarMode, value: mode == .pressure ? 0 : 1)
+        if let g = expectedStopGen, g != stopGeneration {
+            throw ModbusProtocolError.cancelled("已请求停止，取消自由模式启动")
+        }
         try await pulseCoil(WDG.coilFreeVarToggle)
         // GeeFlow 启动脉冲后先清零目标防上次残值猛冲，再下发本次目标
         try? await writeBlock(WDG.regFreeVarTargetBase, values: [0, 0])
@@ -936,11 +953,13 @@ final class MachineManager: ObservableObject {
     func switchOrTakeOverToFreeSession(mode: StagePriority, target: Double, userMaxPressureBar: Double = 12.0) async throws {
         let clamped = FreehandLiveLogic.clampTarget(mode: mode, value: target, maxPressureBar: userMaxPressureBar, maxFlowMlS: FreehandLiveLogic.hardMaxFlowMlS)
         if mode == .pressure { freeTargetPressure = clamped } else { freeTargetFlow = clamped }
+        // 提前同步目标模式与快照：手滑会话（含待机直启）在整个握手/切维度过渡期 UI 状态锁定，不跳回 idle 或旧模式
+        freeSessionMode = mode
+        let startStopGen = stopGeneration
 
         let token = UUID()
         freeTransitionToken = token
-        // 先记录过渡前运行状态快照，再打开过渡标志：SwiftUI 同一帧内读到的两者必定一致
-        preFreeTransitionStatus = runStatus
+        preFreeTransitionStatus = (runStatus == .idle) ? .freeVariable : runStatus
         isFreeModeTransitioning = true
         pendingLiveFreeTarget = nil
         defer {
@@ -958,9 +977,9 @@ final class MachineManager: ObservableObject {
                 mockFlow = 0
                 try? await Task.sleep(nanoseconds: 650_000_000)
             }
-            guard freeTransitionToken == token else { throw ModbusProtocolError.cancelled("手滑接管已取消") }
+            guard freeTransitionToken == token, startStopGen == stopGeneration else { throw ModbusProtocolError.cancelled("手滑接管已取消") }
             freeSessionMode = mode
-            try await startFreeVariable(mode: mode, target: clamped)
+            try await startFreeVariable(mode: mode, target: clamped, expectedStopGen: startStopGen)
             runStatus = .freeVariable
             if freeTransitionToken != token {
                 runStatus = .idle
@@ -1025,11 +1044,10 @@ final class MachineManager: ObservableObject {
         guard freeTransitionToken == token else { throw ModbusProtocolError.cancelled("手滑接管已取消") }
         try ensureBrewAllowedNow()
         freeSessionMode = mode
-        try await startFreeVariable(mode: mode, target: clamped)
+        try await startFreeVariable(mode: mode, target: clamped, expectedStopGen: startStopGen)
 
-        // 若用户在启动握手的几百毫秒里按了「立即停止」，立即把刚启动的会话停掉，绝不残留泵运转
-        if freeTransitionToken != token {
-            try? await stopBrewingInternal()
+        if freeTransitionToken != token || startStopGen != stopGeneration {
+            try? await stopBrewing()
             throw ModbusProtocolError.cancelled("手滑接管已取消")
         }
         // 确认机身固件已切入自由模式（最多轮询约 1.0s），避免启动后立即滑杆被 idle 状态拦截
@@ -1038,8 +1056,8 @@ final class MachineManager: ObservableObject {
             if i > 0 {
                 try? await Task.sleep(nanoseconds: 150_000_000)
             }
-            if freeTransitionToken != token {
-                try? await stopBrewingInternal()
+            if freeTransitionToken != token || startStopGen != stopGeneration {
+                try? await stopBrewing()
                 throw ModbusProtocolError.cancelled("手滑接管已取消")
             }
             confirmed = ((try? await refreshStatusNow()) ?? .idle) == .freeVariable
@@ -1065,6 +1083,7 @@ final class MachineManager: ObservableObject {
     }
 
     func stopBrewing() async throws {
+        stopGeneration &+= 1
         freeTransitionToken = UUID()
         isFreeModeTransitioning = false
         preFreeTransitionStatus = .idle
@@ -1072,7 +1091,16 @@ final class MachineManager: ObservableObject {
         liveFreeTimerTask?.cancel()
         liveFreeTimerTask = nil
         liveFreeLastSentValues = nil
-        try await stopBrewingInternal()
+        // 全局停泵互斥：切维度途中点停止、握手兜底补停并发调用时共用同一个停泵任务，绝不双发 toggle 脉冲
+        if let running = activeStopTask {
+            return try await running.value
+        }
+        let t = Task { @MainActor in
+            try await self.stopBrewingInternal()
+        }
+        activeStopTask = t
+        defer { activeStopTask = nil }
+        try await t.value
     }
 
     /// 只有实时读到的真实状态仍处于运行模式，才允许重发 toggle 脉冲（杜绝把已停的机器重新启动）
