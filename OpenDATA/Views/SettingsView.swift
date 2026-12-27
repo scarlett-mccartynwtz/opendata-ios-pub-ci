@@ -79,7 +79,7 @@ struct SettingsView: View {
                         Text("自动压力硬上限：\(String(format: "%.1f", model.settings.maxAutoPressure)) bar").font(.subheadline)
                         Slider(value: $model.settings.maxAutoPressure, in: 5...10.5, step: 0.5)
                     }
-                    HStack { Text("水温容差（±°C）"); Spacer(); Stepper("\(String(format: "%.1f", model.settings.brewTempTolerance))", value: $model.settings.brewTempTolerance, in: 0.5...5, step: 0.5) }
+                    HStack { Text("水温容差（±°C）"); Spacer(); Stepper("\(String(format: "%.1f", model.settings.brewTempTolerance))", value: $model.settings.brewTempTolerance, in: 0.1...5, step: 0.1) }
                     HStack { Text("无秤液重曲线泵水量上限（mL）"); Spacer(); Stepper("\(Int(model.settings.volumeCeilingMl))", value: $model.settings.volumeCeilingMl, in: 60...200, step: 5) }
                     Toggle("萃取与手滑时屏幕常亮", isOn: $model.settings.keepScreenOnDuringBrew)
                     Toggle("萃取后自动冲水降温", isOn: $model.settings.autoFlushEnabled)

@@ -96,4 +96,26 @@ final class ProfileClosedLoopTests: XCTestCase {
         s.hasFreshScale = false
         XCTAssertFalse(SafetyGate.canStart(SafetyGate.evaluate(snapshot: s, profile: BrewProfile.presets[0], autonomy: .l2SemiAuto)))
     }
+    func testWaterTempToleranceSupportsPointOne() {
+        var s = SafetySnapshot(isConnected: true, isReady: true, status: .idle, errorCode: 0,
+                               brewTempC: 93.2, targetBrewTempC: 93, brewBoilerEnabled: true, pressureBar: 0.1,
+                               telemetryAgeS: 0.2, hasFreshScale: true, scaleAgeS: 0.3, scaleWeightG: 0.1,
+                               profileUploaded: true, readbackVerified: true)
+        var currentTol = 0.1
+        func boilerPassed() -> Bool {
+            SafetyGate.evaluate(snapshot: s, profile: BrewProfile.presets[0], autonomy: .l2SemiAuto,
+                                brewTempToleranceC: currentTol).first(where: { $0.id == "boiler" })?.passed ?? false
+        }
+        XCTAssertFalse(boilerPassed(), "0.1C tolerance must reject 93.2C vs target 93C")
+        s.brewTempC = 92.9
+        XCTAssertTrue(boilerPassed(), "0.1C tolerance must accept exact boundary 92.9C vs target 93C")
+        s.brewTempC = 93.1
+        XCTAssertTrue(boilerPassed(), "0.1C tolerance must accept 93.1C vs target 93C")
+        currentTol = 0.2
+        s.brewTempC = 93.15
+        XCTAssertTrue(boilerPassed(), "0.2C tolerance must accept 93.15C")
+        // Legacy default tolerance stays 2.5 when not explicitly passed
+        XCTAssertTrue(SafetyGate.evaluate(snapshot: s, profile: BrewProfile.presets[0], autonomy: .l2SemiAuto).first(where: { $0.id == "boiler" })?.passed ?? false)
+    }
 }
+

@@ -60,9 +60,11 @@ public enum SafetyGate {
                                  detail: alarmOK ? "无报警" : "报警码 \(snapshot.errorCode)（缺水/传感器/加热等需先处理）",
                                  passed: alarmOK))
 
-        let boilerOK = snapshot.brewBoilerEnabled && tempDiff <= max(brewTempToleranceC, 2.5)
+        let tempTol = max(0.1, brewTempToleranceC)
+        // 0.1°C 精度边界保护：避免二进制浮点误差（如 abs(92.9 - 93.0) > 0.1）导致差一丝误判不达标
+        let boilerOK = snapshot.brewBoilerEnabled && tempDiff <= tempTol + 0.0001
         items.append(SafetyCheck(id: "boiler", title: "冲泡锅炉开启且温度达标",
-                                 detail: String(format: "当前 %.1f°C / 目标 %d°C（容差 ±%.1f°C）", snapshot.brewTempC, snapshot.targetBrewTempC, max(brewTempToleranceC, 2.5)),
+                                 detail: String(format: "当前 %.1f°C / 目标 %d°C（容差 ±%.1f°C）", snapshot.brewTempC, snapshot.targetBrewTempC, tempTol),
                                  passed: boilerOK))
 
         let pressureOK = snapshot.pressureBar <= 0.8
