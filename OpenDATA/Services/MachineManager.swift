@@ -389,21 +389,19 @@ final class MachineManager: ObservableObject {
     // MARK: - Modbus 队列（严格串行；动作脉冲绝不重试）
 
     private func runModbus(_ request: Data, expectedFC: UInt8, timeout: TimeInterval = 0.8,
-                           allowRetry: Bool = true, label: String, priorityFirst: Bool = false) async throws -> Data {
+                           allowRetry: Bool = true, label: String, priorityFirst: Bool = false,
+                           isBackgroundPoll: Bool = false) async throws -> Data {
         guard !isMockMode, isConnected else {
             if isMockMode { throw ModbusProtocolError.deviceNotReady("演示模式不走真实 Modbus") }
             throw ModbusProtocolError.deviceNotReady("机器未连接")
         }
+        // 自由模式接管/切维度握手期间：非轮询类握手指令优先于后台轮询执行，且同优先级严格 FIFO 保持先后顺序不颠倒
+        let effectivePriority = priorityFirst || (isFreeModeTransitioning && !isBackgroundPoll)
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
             let item = PendingCommand(id: UUID(), request: request, expectedFC: expectedFC,
                                       timeout: timeout, retriesLeft: allowRetry ? 2 : 0,
-                                      label: label, continuation: cont, priorityFirst: priorityFirst)
-            // 实时滑杆写插到待执行队首（排在当前正在收发的那一帧之后立即执行），不干扰启动/停止写序列时序
-            if priorityFirst, !commandQueue.isEmpty {
-                commandQueue.insert(item, at: 0)
-            } else {
-                commandQueue.append(item)
-            }
+                                      label: label, continuation: cont, priorityFirst: effectivePriority)
+            commandQueue.append(item)
             pumpQueue()
         }
     }
@@ -415,7 +413,9 @@ final class MachineManager: ObservableObject {
             return
         }
         guard !commandQueue.isEmpty else { return }
-        let next = commandQueue.removeFirst()
+        // 优先取队中第一条优先指令（同优先级保持 FIFO，绝不插到下标0颠倒寄存器写入顺序），不阻塞在当前正在收发的帧之后
+        let pickIndex = commandQueue.firstIndex(where: { $0.priorityFirst }) ?? 0
+        let next = commandQueue.remove(at: pickIndex)
         activeCommand = next
         ble.writeModbus(next.request)
         armActiveTimeout()
@@ -545,12 +545,12 @@ final class MachineManager: ObservableObject {
         let req = try ModbusCodec.readHolding(address: WDG.telemetryBase, count: telemetryWordCount)
         let resp: Data
         do {
-            resp = try await runModbus(req, expectedFC: 0x03, timeout: 0.5, allowRetry: false, label: "遥测 1404")
+            resp = try await runModbus(req, expectedFC: 0x03, timeout: 0.5, allowRetry: false, label: "遥测 1404", isBackgroundPoll: true)
         } catch ModbusProtocolError.modbusException {
             // 若固件拒绝 20 字读而需要 22 字，自动切换一次并记忆
             let altCount = telemetryWordCount == 20 ? 22 : 20
             let altReq = try ModbusCodec.readHolding(address: WDG.telemetryBase, count: altCount)
-            let altResp = try await runModbus(altReq, expectedFC: 0x03, timeout: 0.8, allowRetry: false, label: "遥测 1404 备选长度")
+            let altResp = try await runModbus(altReq, expectedFC: 0x03, timeout: 0.8, allowRetry: false, label: "遥测 1404 备选长度", isBackgroundPoll: true)
             let t = try ModbusCodec.parseTelemetry(altResp, weightSource: weightSource)
             telemetryWordCount = altCount
             telemetry = t
@@ -566,9 +566,9 @@ final class MachineManager: ObservableObject {
     }
 
     @discardableResult
-    func refreshStatusNow() async throws -> MachineRunStatus {
+    func refreshStatusNow(isBackgroundPoll: Bool = false) async throws -> MachineRunStatus {
         let req = try ModbusCodec.readCoils(address: WDG.statusCoilBase, count: WDG.statusCoilCount)
-        let resp = try await runModbus(req, expectedFC: 0x01, timeout: 0.45, allowRetry: false, label: "状态线圈 182")
+        let resp = try await runModbus(req, expectedFC: 0x01, timeout: 0.45, allowRetry: false, label: "状态线圈 182", isBackgroundPoll: isBackgroundPoll)
         let s = try ModbusCodec.parseRunStatus(resp)
         runStatus = s
         return s
@@ -600,7 +600,7 @@ final class MachineManager: ObservableObject {
                 let idleQueue = self.activeCommand == nil && self.commandQueue.isEmpty
                 if idleQueue {
                     _ = try? await self.readTelemetryNow()
-                    _ = try? await self.refreshStatusNow()
+                    _ = try? await self.refreshStatusNow(isBackgroundPoll: true)
                 } else {
                     try? await Task.sleep(nanoseconds: 60_000_000)
                 }
@@ -861,7 +861,11 @@ final class MachineManager: ObservableObject {
     /// 非阻塞、可高频调用的实时滑杆入口（latest-wins 合并不积压 BLE 队列）
     func setFreeTargetLive(mode: StagePriority, target: Double, userMaxPressureBar: Double = 12.0, immediate: Bool = false) {
         let clamped = FreehandLiveLogic.clampTarget(mode: mode, value: target, maxPressureBar: userMaxPressureBar, maxFlowMlS: FreehandLiveLogic.hardMaxFlowMlS)
-        if mode == .pressure { freeTargetPressure = clamped } else { freeTargetFlow = clamped }
+        if mode == .pressure {
+            if abs(freeTargetPressure - clamped) > 0.0001 { freeTargetPressure = clamped }
+        } else {
+            if abs(freeTargetFlow - clamped) > 0.0001 { freeTargetFlow = clamped }
+        }
 
         if isMockMode {
             // 演示模式：仅在自由模式运行时跟随调节模拟压力/流量
@@ -996,8 +1000,10 @@ final class MachineManager: ObservableObject {
             }
 
             var idleConfirmed = false
-            for _ in 0..<15 {
-                try? await Task.sleep(nanoseconds: 200_000_000)
+            for i in 0..<20 {
+                if i > 0 {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                }
                 guard freeTransitionToken == token else { throw ModbusProtocolError.cancelled("手滑接管已取消") }
                 current = (try? await refreshStatusNow()) ?? .unknown
                 if current == .idle {
@@ -1022,8 +1028,10 @@ final class MachineManager: ObservableObject {
         }
         // 确认机身固件已切入自由模式（最多轮询约 1.0s），避免启动后立即滑杆被 idle 状态拦截
         var confirmed = runStatus == .freeVariable
-        for _ in 0..<4 where !confirmed {
-            try? await Task.sleep(nanoseconds: 250_000_000)
+        for i in 0..<6 where !confirmed {
+            if i > 0 {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
             if freeTransitionToken != token {
                 try? await stopBrewingInternal()
                 throw ModbusProtocolError.cancelled("手滑接管已取消")

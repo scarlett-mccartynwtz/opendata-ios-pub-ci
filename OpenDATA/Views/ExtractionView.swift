@@ -197,6 +197,7 @@ struct ExtractionRunningView: View {
     @State private var fhAutoStop = false
     @State private var fhTargetWeight: Double = 36.0
     @State private var fhSwitchMode: StagePriority = .pressure
+    @State private var pendingSwitchTargetMode: StagePriority? = nil
     @State private var fhDragValue: Double? = nil
     @State private var fhActionBusy = false
     @State private var takeoverInFlight = false
@@ -1209,7 +1210,7 @@ struct ExtractionRunningView: View {
         .buttonStyle(.plain)
     }
 
-    private func freehandScrubberView(mode: StagePriority, value: Double, upper: Double, measured: Double, height: CGFloat, enabled: Bool, accent: Color, onDrag: @escaping (Double, Bool) -> Void) -> some View {
+    private func freehandScrubberView(mode: StagePriority, value: Double, upper: Double, measured: Double, height: CGFloat, enabled: Bool, accent: Color, dimWhenDisabled: Bool = true, onDrag: @escaping (Double, Bool) -> Void) -> some View {
         let safeUpper = max(0.1, upper)
         let frac = max(0, min(1, value / safeUpper))
         let mFrac = max(0, min(1, measured / safeUpper))
@@ -1252,7 +1253,7 @@ struct ExtractionRunningView: View {
                     }
             )
             .accessibilityIdentifier("freehandScrubber")
-            .opacity(enabled ? 1.0 : 0.5)
+            .opacity(enabled || !dimWhenDisabled ? 1.0 : 0.5)
         }
         .frame(height: height)
     }
@@ -1263,10 +1264,11 @@ struct ExtractionRunningView: View {
 
     /// 固定尺寸的统一手滑/接管大卡：接管前（曲线萃取中）、接管中、接管后行数与高度完全一致，绝不跳动。
     private func freehandUnifiedCard(compact: Bool) -> some View {
-        let isHandActive = machine.runStatus == .freeVariable
+        // 切维度/接管握手期间 runStatus 会短暂退回 idle，用 isFreeModeTransitioning 维持手滑激活态，避免数字掉0、按钮闪灰
+        let isHandActive = machine.runStatus == .freeVariable || machine.isFreeModeTransitioning
         let isCurveRunning = machine.runStatus == .profile || machine.runStatus == .manual
         let canControl = isHandActive || isCurveRunning
-        let mode: StagePriority = isHandActive ? machine.freeSessionMode : fhSwitchMode
+        let mode: StagePriority = pendingSwitchTargetMode ?? (isHandActive ? machine.freeSessionMode : fhSwitchMode)
         let unit = mode == .pressure ? "bar" : "ml/s"
         let upper = mode == .pressure ? FreehandLiveLogic.maxPressureLimit(userMaxPressureBar: model.settings.maxAutoPressure) : FreehandLiveLogic.maxFlowLimit()
         let measuredVal = mode == .pressure ? machine.telemetry.pressureBar : machine.telemetry.flowMlS
@@ -1342,7 +1344,7 @@ struct ExtractionRunningView: View {
             freehandScrubberView(
                 mode: mode, value: targetVal, upper: upper, measured: measuredVal,
                 height: compact ? 44 : 56, enabled: canControl && !isTrans,
-                accent: Theme.pressureBlue,
+                accent: Theme.pressureBlue, dimWhenDisabled: false,
                 onDrag: { v, editing in handleTakeoverDrag(value: v, editing: editing) }
             )
 
@@ -1362,7 +1364,7 @@ struct ExtractionRunningView: View {
                 }
             }
             .disabled(!canControl || isTrans)
-            .opacity(canControl ? 1.0 : 0.45)
+            .opacity(canControl || machine.isFreeModeTransitioning ? 1.0 : 0.45)
 
             // 5. 快捷预设行（始终存在，点击可直接接管到该预设）
             HStack(spacing: 6) {
@@ -1381,7 +1383,7 @@ struct ExtractionRunningView: View {
                 }
             }
             .disabled(!canControl || isTrans)
-            .opacity(canControl ? 1.0 : 0.45)
+            .opacity(canControl || machine.isFreeModeTransitioning ? 1.0 : 0.45)
 
             // 6. 自动停萃与去皮行（控件占位恒定，不随开关伸缩）
             HStack(spacing: 8) {
@@ -1467,6 +1469,7 @@ struct ExtractionRunningView: View {
                 .clipShape(Capsule())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("freehandPreset_\(label)")
     }
 
     private func applyFreeTargetOrTakeover(mode: StagePriority, target: Double) {
@@ -1533,11 +1536,14 @@ struct ExtractionRunningView: View {
             return
         }
         fhActionBusy = true
+        fhSwitchMode = newMode
+        pendingSwitchTargetMode = newMode
+        // 平滑衔接当前工况：切向某维度时优先以当前实测值为起步目标，避免沿用陈旧预设值导致水压/流速猛冲或憋停
         let target: Double = newMode == .pressure
-            ? min(FreehandLiveLogic.maxPressureLimit(userMaxPressureBar: model.settings.maxAutoPressure), max(0.5, machine.freeTargetPressure > 0 ? machine.freeTargetPressure : 6.0))
-            : max(0.5, machine.freeTargetFlow > 0 ? machine.freeTargetFlow : 3.5)
+            ? FreehandLiveLogic.clampTarget(mode: .pressure, value: machine.telemetry.pressureBar > 0.6 ? machine.telemetry.pressureBar : (machine.freeTargetPressure > 0 ? machine.freeTargetPressure : 6.0), maxPressureBar: model.settings.maxAutoPressure)
+            : FreehandLiveLogic.clampTarget(mode: .flow, value: machine.telemetry.flowMlS > 0.3 ? machine.telemetry.flowMlS : (machine.freeTargetFlow > 0 ? machine.freeTargetFlow : 3.5))
         Task { @MainActor in
-            defer { fhActionBusy = false }
+            defer { fhActionBusy = false; pendingSwitchTargetMode = nil }
             do {
                 try await machine.switchOrTakeOverToFreeSession(mode: newMode, target: target, userMaxPressureBar: model.settings.maxAutoPressure)
                 fhInfoText = "已切换为\(newMode == .pressure ? "压力优先（滑 bar 变压）" : "流量优先（滑 ml/s 变流）")"
