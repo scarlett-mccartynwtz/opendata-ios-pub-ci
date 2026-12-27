@@ -707,6 +707,14 @@ struct ProfileEditorView: View {
     private var isPresetSource: Bool { BrewProfile.presets.contains(where: { $0.id == draft.id }) }
     private var draftHasRecording: Bool { draft.usesRecordingCurve }
 
+    private var editorCurvePreview: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ProfileTargetTimelineCard(profile: draft, focusMetric: .constant(draft.stages.contains(where: { $0.priority == .flow }) ? .flow : .pressure))
+            Text("目标曲线随下方阶段参数实时更新（虚线）。同一阶段内压力或流量优先二选一，不同阶段之间可自由混合压力段与流量段。").font(.caption2).foregroundStyle(Theme.muted)
+        }
+        .cardStyle()
+    }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
@@ -776,11 +784,7 @@ struct ProfileEditorView: View {
                 .font(.subheadline)
                 .cardStyle()
 
-                VStack(alignment: .leading, spacing: 8) {
-                    ProfileTargetTimelineCard(profile: draft, focusMetric: .constant(draft.stages.contains(where: { $0.priority == .flow }) ? .flow : .pressure))
-                    Text("目标曲线随下方阶段参数实时更新（虚线）。同一阶段内压力或流量优先二选一，不同阶段之间可自由混合压力段与流量段。").font(.caption2).foregroundStyle(Theme.muted)
-                }
-                .cardStyle()
+                editorCurvePreview
 
                 ForEach(draft.stages.indices, id: \.self) { idx in
                     StageEditorCard(stage: $draft.stages[idx], index: idx, total: draft.stages.count,
@@ -1003,6 +1007,67 @@ struct ProposalInboxView: View {
 }
 
 // MARK: - Real target curve preview on time axis (used by curve detail & editor)
+struct ProfileTargetTimelineCard: View {
+    var profile: BrewProfile
+    @Binding var focusMetric: CurveMetric
+    @Environment(\.colorScheme) private var scheme
+
+    private var hasPressure: Bool { profile.stages.contains(where: { $0.priority == .pressure }) }
+    private var hasFlow: Bool { profile.stages.contains(where: { $0.priority == .flow }) }
+    private var visible: Set<CurveMetric> {
+        var s: Set<CurveMetric> = []
+        if hasPressure { s.insert(.pressure) }
+        if hasFlow { s.insert(.flow) }
+        if s.isEmpty { s = [.pressure] }
+        return s
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("时间轴目标曲线").font(.system(size: 14, weight: .semibold)).foregroundColor(Theme.studioInk(scheme))
+                Spacer()
+                Text("总时长 ~\(profile.plannedWallDuration)s").font(.caption2.monospacedDigit()).foregroundColor(Theme.studioMuted(scheme))
+            }
+            HStack(spacing: 12) {
+                if hasPressure {
+                    Button { focusMetric = .pressure } label: {
+                        HStack(spacing: 4) {
+                            Circle().fill(CurveMetric.pressure.color(scheme)).frame(width: 7, height: 7)
+                            Text("压力目标 (bar)").font(.caption).foregroundColor(focusMetric == .pressure ? Theme.studioInk(scheme) : Theme.studioMuted(scheme))
+                        }
+                    }.buttonStyle(.plain)
+                }
+                if hasFlow {
+                    Button { focusMetric = .flow } label: {
+                        HStack(spacing: 4) {
+                            Circle().fill(CurveMetric.flow.color(scheme)).frame(width: 7, height: 7)
+                            Text("流量目标 (mL/s)").font(.caption).foregroundColor(focusMetric == .flow ? Theme.studioInk(scheme) : Theme.studioMuted(scheme))
+                        }
+                    }.buttonStyle(.plain)
+                }
+                Spacer()
+            }
+            LiveCurveChartView(
+                profile: profile,
+                samples: [],
+                visibleMetrics: visible,
+                focusMetric: $focusMetric,
+                showTargets: true,
+                showStageLabels: true,
+                showEndpointLabels: false,
+                fixedAxes: false,
+                initialTimeSeconds: max(40, Double(profile.plannedWallDuration) + 8),
+                referenceSamples: [],
+                height: 205
+            )
+            Text("横轴为真实萃取时间轴（含关泵浸泡段），开泵后实测曲线将以实线叠加。")
+                .font(.caption2).foregroundColor(Theme.studioMuted(scheme))
+        }
+        .padding(14)
+        .studioCardStyle(scheme: scheme)
+    }
+}
 
 private struct UserProfileOrderSheet: View {
     @EnvironmentObject private var model: AppModel
