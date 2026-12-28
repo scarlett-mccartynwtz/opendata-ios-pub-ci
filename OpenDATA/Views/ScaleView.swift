@@ -56,6 +56,9 @@ struct ScaleView: View {
             }
             .background(Theme.studioPage(scheme))
             .navigationBarHidden(true)
+            .onDisappear {
+                if scale.isScanning { scale.stopScan() }
+            }
             .onAppear {
                 scale.machineWeightProvider = { [weak machine] in
                     guard let machine else { return (0, 0) }

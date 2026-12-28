@@ -327,6 +327,7 @@ final class DirectScaleManager: ObservableObject {
     private var tareCounter = 0
     private var demoCupWeightG = 0.0
     private var demoKind: DirectScaleKind = .bookoo
+    private var scanTimeoutTask: Task<Void, Never>?
     private var connectAttempt = 0
     var machineWeightProvider: (() -> (weight: Double, flow: Double))? = nil
 
@@ -334,6 +335,8 @@ final class DirectScaleManager: ObservableObject {
         transport.onDiscover = { [weak self] c in
             Task { @MainActor in
                 guard let self else { return }
+                // 双保险：任何磨豆机名（含 BOOKOO MT80）绝不进入电子秤候选
+                if Moto80Protocol.isMotto80Name(c.name) || c.name.lowercased().contains("motto80") { return }
                 if let i = self.candidates.firstIndex(where: { $0.id == c.id }) { self.candidates[i] = c }
                 else { self.candidates.insert(c, at: 0) }
             }
@@ -392,9 +395,18 @@ final class DirectScaleManager: ObservableObject {
         candidates.removeAll()
         transport.scan()
         isScanning = true
+        // 25 秒自动停止全量扫描，避免切走后后台无限扫描占用 BLE 射频
+        scanTimeoutTask?.cancel()
+        scanTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 25_000_000_000)
+            guard let self, !Task.isCancelled, self.isScanning, !self.isConnected else { return }
+            self.stopScan()
+        }
     }
 
     func stopScan() {
+        scanTimeoutTask?.cancel()
+        scanTimeoutTask = nil
         transport.stopScan()
         isScanning = false
     }

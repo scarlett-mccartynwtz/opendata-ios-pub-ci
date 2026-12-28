@@ -384,9 +384,17 @@ public enum FF55Codec {
         return build(cmd: 0x20, payload: payload, standing: UInt16(max(0, min(65535, standing))))
     }
 
+    /// 手机直连 BOOKOO MT80 / Motto80 磨豆机（不属于机身桥接原生秤/磨豆机型号，桥接侧一律不得当秤处理）
+    public static func isMotto80GrinderName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return Moto80Protocol.isMotto80Name(name) || lower.contains("motto80")
+    }
+
     public static func isScaleName(_ name: String) -> Bool {
-        let prefixes = ["BOOKOO", "TFY_", "AiLink_", "ECLAIR", "wiseda"]
-        return prefixes.contains { name.hasPrefix($0) }
+        if isMotto80GrinderName(name) || isGrinderName(name) { return false }
+        let lower = name.lowercased()
+        let prefixes = ["bookoo", "tfy_", "ailink_", "eclair", "wiseda"]
+        return prefixes.contains { lower.hasPrefix($0) }
     }
 
     public static func isGrinderName(_ name: String) -> Bool {
@@ -428,12 +436,14 @@ public enum FF55Codec {
             let nameLen = Int(data[1])
             guard nameLen > 0, 2 + nameLen <= data.count else { return nil }
             let name = cleanASCII(data[2..<(2 + nameLen)])
+            if isMotto80GrinderName(name) { return nil }
             if type == 0 || isGrinderName(name) { return .grinderFound(name) }
             return .scaleHistory(name)
         case 0x81:
             let name = cleanASCII(data)
             guard !name.isEmpty else { return nil }
             if isGrinderName(name) { return .grinderFound(name) }
+            if isMotto80GrinderName(name) { return nil }
             if isScaleName(name) { return .scaleFound(name) }
             return nil
         case 0x80, 0x86:

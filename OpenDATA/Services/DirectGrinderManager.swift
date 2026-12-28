@@ -380,6 +380,7 @@ final class DirectGrinderManager: ObservableObject {
     private var demoTombstones: [Moto80Tombstone] = []
     private var demoDeletedSeq: Int = 10
     private var demoTimer: Timer?
+    private var scanTimeoutTask: Task<Void, Never>?
     private var autoConnectUUID: UUID?
 
     init() {
@@ -460,9 +461,19 @@ final class DirectGrinderManager: ObservableObject {
         transport.scan()
         isScanning = true
         if !isConnected { statusText = "正在扫描附近的 BOOKOO Motto80（广播名 BOOKOO MT80 …）…" }
+        // 25 秒无连接自动停止全量扫描（AllowDuplicates 持续回调会占用射频与耗电，避免长时间挂着干扰萃取蓝牙链路）
+        scanTimeoutTask?.cancel()
+        scanTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 25_000_000_000)
+            guard let self, !Task.isCancelled, self.isScanning, !self.isConnected, self.autoConnectUUID == nil else { return }
+            self.stopScan()
+            self.statusText = "扫描已自动停止，点「扫描」可重新查找"
+        }
     }
 
     func stopScan() {
+        scanTimeoutTask?.cancel()
+        scanTimeoutTask = nil
         autoConnectUUID = nil
         transport.stopScan()
         isScanning = false
@@ -521,10 +532,17 @@ final class DirectGrinderManager: ObservableObject {
     }
 
     func disconnect() {
+        // 修复：演示模式下点「退出演示模式」走的就是 disconnect()，必须先销毁 demoTimer 并退出演示态
+        if isDemoMode { disconnectDemo() }
         connectAttempt += 1
         stopScan()
         transport.disconnect()
         handleDisconnected(nil)
+    }
+
+    deinit {
+        demoTimer?.invalidate()
+        scanTimeoutTask?.cancel()
     }
 
     private func resetSessionInternal() {
@@ -811,6 +829,19 @@ final class DirectGrinderManager: ObservableObject {
     func selectPresetSlot(_ index: Int) async throws {
         guard (-1...9).contains(index) else { throw Moto80ClientError.invalidRequest }
         try await updateSettings(["selectPreset": index], label: "切换预设")
+        guard index >= 0, let preset = presets.first(where: { $0.index == index }) else { return }
+        // 非电动调磨：切预设后对比实测刀盘间距与预设目标间距，提醒用户手拧刀盘（复用现有状态栏与轻提示，不改 UI）
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            guard let self, self.settings.selectPreset == index,
+                  let p = self.presets.first(where: { $0.index == index }) else { return }
+            let measured = self.periodInfo?.bladeGap ?? 0
+            if measured > 0, abs(measured - p.bladeGap) > 15 {
+                let tip = "请手拧刀盘：预设「\(p.name)」目标 \(p.bladeGap)µm，当前实测 \(measured)µm（差 \(measured - p.bladeGap > 0 ? "+" : "")\(measured - p.bladeGap)µm）"
+                self.statusText = tip
+                self.onToast?(tip)
+            }
+        }
     }
 
     func addPreset(name: String, bladeGap: Int, feedingRpm: Int, grindRpm: Int) async throws {
@@ -987,6 +1018,9 @@ final class DirectGrinderManager: ObservableObject {
         tombstones = []
         demoTombstones = []
         sections = []
+        settings = Moto80GeneSettings()
+        lastSampleAt = nil
+        busyAction = nil
         statusText = "未连接 BOOKOO Motto80 磨豆机"
     }
 

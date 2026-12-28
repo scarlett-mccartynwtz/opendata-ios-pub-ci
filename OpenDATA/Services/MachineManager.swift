@@ -1330,7 +1330,8 @@ final class MachineManager: ObservableObject {
             case .scanStatus:
                 break
             case .scaleFound(let name), .scaleHistory(let name):
-                if FF55Codec.isScaleName(name) || !FF55Codec.isGrinderName(name) {
+                // 严格秤白名单（已排除 BOOKOO MT80 等磨豆机），不再用「非磨豆机即秤」宽松条件
+                if FF55Codec.isScaleName(name) {
                     if !foundScaleNames.contains(name) { foundScaleNames.append(name) }
                 }
             case .scaleConnected(let name):
@@ -1359,7 +1360,7 @@ final class MachineManager: ObservableObject {
         }
     }
 
-    private func isGrinderOnly(_ name: String) -> Bool { FF55Codec.isGrinderName(name) }
+    private func isGrinderOnly(_ name: String) -> Bool { FF55Codec.isGrinderName(name) || FF55Codec.isMotto80GrinderName(name) }
 
     private func sendControlFrame(_ data: Data) async throws {
         if isMockMode { simulateControlFrame(data); return }

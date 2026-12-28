@@ -175,10 +175,16 @@ public enum BookooCodec {
 
 public enum DirectScaleClassifier {
     public static func classify(name: String, serviceUUIDs: [String], manufacturerData: Data?) -> DirectScaleKind? {
-        let n = name.lowercased()
+        let n = name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         let services = Set(serviceUUIDs.map { canonicalBLEUUID($0) })
+        // 关键防误识：BOOKOO MT80 / Motto80 磨豆机广播名同样含 "bookoo"，且只广播 FFFF 与名称、不含 0x0FFE。
+        // 只要不是明确携带秤专属 0x0FFE 服务的设备，所有磨豆机名一律不得归类为电子秤，防止误连抢占磨豆机蓝牙。
+        let isBookooScaleService = services.contains(BookooCodec.serviceUUID)
+        if Moto80Protocol.isMotto80Name(name) || n.contains("motto80") || n.hasPrefix("bgm_") || n.hasPrefix("milo") {
+            return isBookooScaleService ? .bookoo : nil
+        }
         if n.contains("bookoo") { return .bookoo }
-        if services.contains(BookooCodec.serviceUUID) { return .bookoo }
+        if isBookooScaleService { return .bookoo }
 
         if let m = manufacturerData, m.count >= 2, services.contains(TimemoreCodec.serviceUUID) {
             let a = Int(m[m.startIndex]), b = Int(m[m.index(m.startIndex, offsetBy: 1)])
