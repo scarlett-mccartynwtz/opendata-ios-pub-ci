@@ -1323,12 +1323,12 @@ struct ExtractionRunningView: View {
             if machine.isFreeModeTransitioning || fhActionBusy { return "切换模式中…" }
             if isHandActive { return "手滑中 · \(mode == .pressure ? "压力" : "流量")优先" }
             if isCurveRunning { return "曲线自动中 · 滑动松手接管" }
-            return "自由手滑 · 滑动松手自动开萃"
+            return "自由手滑 · 从 0 推滑即线性调压"
         }()
 
         let infoLine: String = fhInfoText ?? (isHandActive
             ? "按住滑轨拖动实时变压/变流，松手保持当前设定目标。"
-            : (isCurveRunning ? "拖动滑轨松手即接管到当前目标，也可点预设直接接管。" : "从 0 向右滑滑轨，松手按滑到的目标自动开萃。"))
+            : (isCurveRunning ? "按住滑轨推动即可实时接管，压力随手位置线性变化。" : "从 0 向右推滑轨压力随手实时线性上升，左推降压，停在哪保持哪。"))
 
         return VStack(alignment: .leading, spacing: compact ? 6 : 9) {
             // 1. 标题与维度切换（位置固定）
@@ -1384,9 +1384,12 @@ struct ExtractionRunningView: View {
             }
 
             // 3. 固定高度大滑轨
+            let isLinearStartInFlight = isStarting && freeSessionLocked
+            // 手动线性跟手关键：本次线性启动/接管握手期间滑轨手势绝不中断（持续跟手缓存目标），仅切维度/微调忙时锁定
+            let scrubberEnabled = !fhActionBusy && !(machine.isFreeModeTransitioning && !isLinearStartInFlight && !takeoverInFlight)
             freehandScrubberView(
                 mode: mode, value: targetVal, upper: upper, measured: measuredVal,
-                height: compact ? 44 : 56, enabled: !isTrans,
+                height: compact ? 44 : 56, enabled: scrubberEnabled,
                 accent: Theme.pressureBlue, dimWhenDisabled: false,
                 onDrag: { v, editing in handleTakeoverDrag(value: v, editing: editing, modeHint: mode) }
             )
@@ -1534,30 +1537,40 @@ struct ExtractionRunningView: View {
 
     private func handleTakeoverDrag(value: Double, editing: Bool, modeHint: StagePriority? = nil) {
         let activeMode = modeHint ?? fhSwitchMode
-        // 已在自由手滑中：拖动实时调目标，松手立即下发保持
+        // 1. 已在自由手滑运行中：推到哪里压力就实时给到哪里（线性跟随手指，松手只是停在当前位置）
         if machine.runStatus == .freeVariable && !machine.isFreeModeTransitioning {
             machine.setFreeTargetLive(mode: machine.freeSessionMode, target: value, userMaxPressureBar: model.settings.maxAutoPressure, immediate: !editing)
             fhDragValue = editing ? value : nil
             return
         }
-        // 未在手滑（待机或曲线中）：手指拖动时只本地预览跟手，松手才执行接管或自动开萃，避免手指刚碰低端就提前开泵
-        fhDragValue = value
-        guard !editing else { return }
-        guard !machine.isFreeModeTransitioning, !isStarting, !takeoverInFlight, !fhActionBusy else { return }
-        if value < 0.15 {
-            fhDragValue = nil
-            model.showToast("当前还在 0 位：向右滑滑轨到目标压力/流量后松手即可自动开萃")
+        // 2. 线性启动/接管握手进行中：手指继续滑不中断，实时缓存到机器层 pendingLiveFreeTarget，开泵确认瞬间自动追到手指最新位置
+        let inLinearHandshake = (isStarting && freeSessionLocked) || (takeoverInFlight && machine.isFreeModeTransitioning)
+        if inLinearHandshake {
+            let m = takeoverInFlight ? activeMode : fhSwitchMode
+            fhDragValue = editing ? value : nil
+            machine.setFreeTargetLive(mode: m, target: value, userMaxPressureBar: model.settings.maxAutoPressure, immediate: !editing)
             return
         }
-        fhSwitchMode = activeMode
-        if machine.runStatus == .profile || machine.runStatus == .manual {
-            // 曲线运行中：松手一次性平滑接管
-            performTakeover(mode: activeMode, target: value, fromDrag: true)
-        } else if machine.runStatus == .idle {
-            // 待机：松手直接自动开萃进入自由手滑，无需先点曲线
+        // 其它过渡（如右上角切维度按钮进行中）：忽略滑轨操作避免打断切换
+        if machine.isFreeModeTransitioning || fhActionBusy || takeoverInFlight { return }
+
+        // 3. 待机手动线性变压/变流：从 0 起步，手指向右推离 0 位（≥0.3）立即开泵按当前位置给压，不等松手！
+        if machine.runStatus == .idle {
+            fhSwitchMode = activeMode
+            if value < 0.3 {
+                // 还在 0 附近：只本地预览大字，松手回到 0.0；不启动泵
+                fhDragValue = editing ? value : nil
+                return
+            }
             startFreeHandDirect(mode: activeMode, target: value)
-        } else {
-            fhDragValue = nil
+            return
+        }
+
+        // 4. 曲线运行中：手指一推即开始平滑接管到当前位置，接管期间手指继续推动由分支 2 实时缓存跟随，松手保持
+        if machine.runStatus == .profile || machine.runStatus == .manual {
+            fhSwitchMode = activeMode
+            fhDragValue = value
+            performTakeover(mode: activeMode, target: value, fromDrag: true)
         }
     }
 
@@ -1726,6 +1739,9 @@ struct ExtractionRunningView: View {
                 completedShot = nil
                 reviewText = ""
                 launchedAt = Date()
+                if let latest = fhDragValue, latest >= 0.15 {
+                    machine.setFreeTargetLive(mode: mode, target: latest, userMaxPressureBar: model.settings.maxAutoPressure, immediate: true)
+                }
                 fhDragValue = nil
                 isStarting = false
                 startStageText = ""
