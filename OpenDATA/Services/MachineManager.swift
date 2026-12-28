@@ -1579,7 +1579,7 @@ final class MachineManager: ObservableObject {
         if let blocker = capabilities.profileBlocker(profile) {
             throw ModbusProtocolError.invalidArgument(blocker)
         }
-        let issues = ProfileCompiler.validationErrors(profile, maxPressure: userMaxPressureBar, maxFlow: 8.0)
+        let issues = ProfileCompiler.validationErrors(profile, maxPressure: 12, maxFlow: 10)
         guard issues.isEmpty else { throw ModbusProtocolError.invalidArgument(issues.joined(separator: "；")) }
 
         if isMockMode {
