@@ -166,6 +166,7 @@ struct ExtractionRunningView: View {
     @EnvironmentObject private var machine: MachineManager
     @EnvironmentObject private var scale: DirectScaleManager
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.horizontalSizeClass) private var hSizeClass
 
     @State private var startedAt = Date()
     @State private var sawRunning = false
@@ -173,6 +174,7 @@ struct ExtractionRunningView: View {
     @State private var userStopRequested = false
     @State private var stopUnconfirmed = false
     @State private var freeSessionLocked = false
+    @State private var dimensionSwitchInFlight = false
     @State private var sessionWasFreeHand = false
     @State private var completedShot: ShotRecord? = nil
     @State private var reviewText = ""
@@ -245,7 +247,10 @@ struct ExtractionRunningView: View {
     private var isLiveRunning: Bool {
         // 用户点停止或停泵中优先级最高：残压未泄尽、迟到状态回包绝不把运行态/停止按钮复活
         if stopping || userStopRequested || stopUnconfirmed { return false }
+        // 手滑切维度/接管切换全程锁定连续运行：退泵重启空窗绝不掉回开始按钮（防「立即停止」闪）
+        if dimensionSwitchInFlight || takeoverInFlight { return true }
         if machine.isFreeModeTransitioning { return true }
+        if freeSessionLocked && machine.runStatus != .cleaning && machine.runStatus != .flushing { return true }
         if finished { return false }
         if sawRunning || machine.isBrewingLikeState { return true }
         if let launched = launchedAt { return Date().timeIntervalSince(launched) < 15 }
@@ -263,6 +268,9 @@ struct ExtractionRunningView: View {
                     if isLandscape {
                         if StudioLayoutPolicy.compactLandscapeExtraction(size: geo.size) {
                             compactLandscapeBench
+                        } else if hSizeClass == .regular || geo.size.width >= 700 {
+                            // iPad 横屏专属：萃取曲线在上，手动变压大卡横铺在曲线正下方（滑轨更宽更长）
+                            ipadLandscapeBench(elapsed: elapsed)
                         } else {
                             landscapeBench(elapsed: elapsed)
                         }
@@ -297,7 +305,7 @@ struct ExtractionRunningView: View {
                     completedShot = s
                     if reviewText.isEmpty { reviewText = s.aiReview }
                 }
-                if !machine.isFreeModeTransitioning && sawRunning && elapsed > 8 && machine.runStatus == .idle && machine.telemetry.pressureBar < 0.6 {
+                if !machine.isFreeModeTransitioning && !dimensionSwitchInFlight && !freeSessionLocked && sawRunning && elapsed > 8 && machine.runStatus == .idle && machine.telemetry.pressureBar < 0.6 {
                     finishCup(elapsed: elapsed)
                 }
             }
@@ -440,7 +448,7 @@ struct ExtractionRunningView: View {
 
     private var statusCaption: String {
         if stopping || userStopRequested || finished { return "已结束" }
-        if freeSessionLocked || machine.runStatus == .freeVariable { return "自由手滑中" }
+        if freeSessionLocked || dimensionSwitchInFlight || machine.runStatus == .freeVariable { return "自由手滑中" }
         if machine.isFreeModeTransitioning {
             let pre = machine.preFreeTransitionStatus
             if pre == .freeVariable || freehandModePref { return "自由手滑中" }
@@ -831,6 +839,141 @@ struct ExtractionRunningView: View {
         .buttonStyle(.plain)
     }
 
+    /// iPad 横屏专用工作台：萃取曲线在上、完整手滑大卡固定在曲线正下方（超宽滑轨，滑动精细）；
+    /// 右侧固定窄栏只放模式切换、摘要、全宽启停按钮、选豆/手控和预设，右栏宽度恒定不跳变。
+    /// 手滑卡待机、开萃、接管、切维度均渲染同一张 compact: false 固定尺寸大卡，绝不换卡、不变高、不移位。
+    private func ipadLandscapeBench(elapsed: Double) -> some View {
+        let modeLocked = benchRunStatus != .idle || machine.isFreeModeTransitioning
+        return VStack(spacing: 8) {
+            HStack(spacing: 12) {
+                handCompactTelemetryStrip(elapsed: elapsed)
+                    .frame(maxWidth: .infinity)
+                chartControlButtons
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .frame(height: 48)
+
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 8) {
+                    curveTitleBlock
+                    GeometryReader { g in
+                        liveCurveChart(height: max(120, g.size.height))
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityIdentifier("ipadCurveAboveHandCard")
+
+                    // 萃取线正下方：同一张固定大卡常显，滑轨横向贯穿主列全宽
+                    freehandUnifiedCard(compact: false)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+
+                VStack(spacing: 10) {
+                    extractionModePickerBar(compact: true)
+                        .disabled(modeLocked)
+                        .opacity(modeLocked ? 0.65 : 1.0)
+
+                    benchSideSummaryCard
+
+                    ipadPrimaryActionButton
+
+                    HStack(spacing: 8) {
+                        Button { showDoseSheet = true } label: {
+                            Text("调豆").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.studioInk(scheme))
+                                .frame(maxWidth: .infinity).frame(height: 32)
+                                .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.studioBorder(scheme)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isLiveRunning)
+                        Button { showBeanSheet = true } label: {
+                            Text("选豆").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.studioInk(scheme))
+                                .frame(maxWidth: .infinity).frame(height: 32)
+                                .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.studioBorder(scheme)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isLiveRunning)
+                        Button { showManualSheet = true } label: {
+                            Text("手控").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.studioInk(scheme))
+                                .frame(maxWidth: .infinity).frame(height: 32)
+                                .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 8))
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.studioBorder(scheme)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("预设槽位快捷切换").font(.system(size: 11, weight: .medium)).foregroundColor(Theme.studioMuted(scheme))
+                        ForEach(1...4, id: \.self) { s in presetQuickCard(slot: s, compact: true) }
+                    }
+
+                    Spacer(minLength: 0)
+                }
+                .frame(width: 248)
+            }
+            .frame(maxHeight: .infinity, alignment: .top)
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, embeddedInHome ? 2 : 8)
+        .padding(.bottom, 10)
+    }
+
+    /// iPad 右栏全宽主按钮（与 actionButtonsRow 同一逻辑、同一标识，独占一行保证文字不挤）
+    private var ipadPrimaryActionButton: some View {
+        Group {
+            if isLiveRunning || stopping || stopUnconfirmed {
+                Button { stopBrewNow() } label: {
+                    HStack(spacing: 6) {
+                        if stopping { ProgressView().tint(Color.white).scaleEffect(0.8) }
+                        Text(stopping ? "停止中…" : (stopUnconfirmed ? "再点停止" : "立即停止")).font(.system(size: 14, weight: .bold)).lineLimit(1)
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity).frame(height: 44)
+                    .background(Theme.stopRed)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("workbenchStopBtn")
+            } else if freehandModePref {
+                Button {
+                    if let blocker = freeHandStartBlocker {
+                        model.showToast(blocker)
+                    } else {
+                        startFreeHandBrew()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isStarting { ProgressView().tint(freeHandStartBlocker == nil ? Theme.studioOnPrimary(scheme) : Theme.studioMuted(scheme)).scaleEffect(0.8) }
+                        Image(systemName: "hand.draw.fill").font(.system(size: 12))
+                        Text(isStarting ? (startStageText.isEmpty ? "准备中…" : startStageText) : (finished ? "再来一杯自由手滑" : "开始自由手滑"))
+                            .font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                    }
+                    .foregroundColor(freeHandStartBlocker == nil ? Theme.studioOnPrimary(scheme) : Theme.studioMuted(scheme))
+                    .frame(maxWidth: .infinity).frame(height: 44)
+                    .background(freeHandStartBlocker == nil ? Theme.studioPrimary(scheme) : Theme.actionIdleBg(scheme))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(isStarting)
+                .accessibilityIdentifier("workbenchFreehandStartBtn")
+            } else {
+                Button { if canStartNow || isStarting { startBrew() } else { model.showToast(startBlockerReason) } } label: {
+                    HStack(spacing: 6) {
+                        if isStarting { ProgressView().tint(Theme.studioOnPrimary(scheme)).scaleEffect(0.8) }
+                        Text(isStarting ? "准备中…" : (finished ? "再来一杯" : "开始萃取")).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                    }
+                    .foregroundColor(Theme.studioOnPrimary(scheme))
+                    .frame(maxWidth: .infinity).frame(height: 44)
+                    .background(canStartNow || isStarting ? Theme.studioPrimary(scheme) : Theme.actionIdleBg(scheme))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(isStarting)
+                .accessibilityIdentifier("workbenchStartBtn")
+            }
+        }
+    }
+
     private func landscapeBench(elapsed: Double) -> some View {
         VStack(spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
@@ -888,7 +1031,7 @@ struct ExtractionRunningView: View {
                     }
                     Spacer(minLength: 0)
                 }
-                .frame(width: (machine.runStatus == .freeVariable || machine.isFreeModeTransitioning) ? 268 : 232)
+                .frame(width: 248)
             }
             .frame(maxHeight: .infinity)
 
@@ -1619,6 +1762,13 @@ struct ExtractionRunningView: View {
             return
         }
         fhActionBusy = true
+        dimensionSwitchInFlight = true
+        freeSessionLocked = true
+        sessionWasFreeHand = true
+        finished = false
+        sawRunning = true
+        startError = nil
+        startStageText = ""
         fhSwitchMode = newMode
         pendingSwitchTargetMode = newMode
         // 平滑衔接当前工况：切向某维度时优先以当前实测值为起步目标，避免沿用陈旧预设值导致水压/流速猛冲或憋停
@@ -1627,7 +1777,16 @@ struct ExtractionRunningView: View {
             : FreehandLiveLogic.clampTarget(mode: .flow, value: machine.telemetry.flowMlS > 0.3 ? machine.telemetry.flowMlS : (machine.freeTargetFlow > 0 ? machine.freeTargetFlow : 3.5))
         pendingSwitchTarget = target
         Task { @MainActor in
-            defer { fhActionBusy = false; pendingSwitchTargetMode = nil; pendingSwitchTarget = 0 }
+            defer {
+                fhActionBusy = false
+                dimensionSwitchInFlight = false
+                pendingSwitchTargetMode = nil
+                pendingSwitchTarget = 0
+                // 若切换未完成且机器确实已停在待机，再释放会话锁（用户正常点击切换路径绝不到此分支）
+                if machine.runStatus != .freeVariable && !machine.isFreeModeTransitioning && !userStopRequested {
+                    freeSessionLocked = false
+                }
+            }
             do {
                 try await machine.switchOrTakeOverToFreeSession(mode: newMode, target: target, userMaxPressureBar: model.settings.maxAutoPressure)
                 freeSessionLocked = true
@@ -1850,6 +2009,8 @@ struct ExtractionRunningView: View {
         stopping = true
         userStopRequested = true
         stopUnconfirmed = false
+        dimensionSwitchInFlight = false
+        freeSessionLocked = false
         fhDragValue = nil
         let dur = max(1, Date().timeIntervalSince(startedAt))
         Task { @MainActor in
