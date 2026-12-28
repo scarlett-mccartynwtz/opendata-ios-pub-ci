@@ -596,10 +596,9 @@ public enum SupvanLZMA1 {
     public static func compressAlone(_ input: [UInt8]) -> [UInt8]? {
         guard let rawPayload = encodeVerifiedRawPayload(input) else { return nil }
         var out: [UInt8] = [0x5D]
-        var dictLE = dictSizeBytes.littleEndian
-        var sizeLE = UInt64(input.count).littleEndian
-        withUnsafeBytes(of: &dictLE) { out.append(contentsOf: $0) }
-        withUnsafeBytes(of: &sizeLE) { out.append(contentsOf: $0) }
+        for i in 0..<4 { out.append(UInt8((dictSizeBytes >> (i * 8)) & 0xFF)) }
+        let sizeVal = UInt64(input.count)
+        for i in 0..<8 { out.append(UInt8((sizeVal >> (i * 8)) & 0xFF)) }
         out.append(contentsOf: rawPayload)
         return out
     }

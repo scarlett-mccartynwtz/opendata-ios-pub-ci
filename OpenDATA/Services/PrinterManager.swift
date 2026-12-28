@@ -221,18 +221,24 @@ enum CupLabelRenderer {
 
     /// 把 UIImage 转成 [UInt32] 的 0xAARRGGBB 像素数组（背景已是不透明白底，字节序精确无预乘偏差）。
     static func argbPixels(from image: UIImage, widthDots: Int, heightDots: Int) -> [UInt32] {
-        var pixels = [UInt32](repeating: 0xFFFFFFFF, count: widthDots * heightDots)
-        guard let ctx = CGContext(data: &pixels, width: widthDots, height: heightDots,
+        let count = max(1, widthDots * heightDots)
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: count * 4, alignment: 4)
+        defer { raw.deallocate() }
+        memset(raw, 0xFF, count * 4)
+        guard let ctx = CGContext(data: raw, width: widthDots, height: heightDots,
                                   bitsPerComponent: 8, bytesPerRow: widthDots * 4,
                                   space: CGColorSpaceCreateDeviceRGB(),
                                   bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Big.rawValue) else {
-            return pixels
+            return [UInt32](repeating: 0xFFFFFFFF, count: count)
         }
         ctx.interpolationQuality = .high
+        ctx.setFillColor(UIColor.white.cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: widthDots, height: heightDots))
         UIGraphicsPushContext(ctx)
         image.draw(in: CGRect(x: 0, y: 0, width: widthDots, height: heightDots))
         UIGraphicsPopContext()
-        return pixels
+        let typed = raw.bindMemory(to: UInt32.self, capacity: count)
+        return Array(UnsafeBufferPointer(start: typed, count: count))
     }
 
     /// ESC/POS 杯贴完整字节块：58mm -> 384 dots 宽，80mm -> 576 dots 宽，竖版直接沿走纸方向输出贴杯。
@@ -257,6 +263,7 @@ enum CupLabelRenderer {
 
 // MARK: - CoreBluetooth 打印传输（独立于咖啡机/秤/磨豆机，绝不在萃取时抢链路）
 
+@MainActor
 private final class PrinterBLETransport: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     var onDiscover: ((PrinterCandidate) -> Void)?
     var onReady: ((Bool) -> Void)? // true = 已连接就绪
