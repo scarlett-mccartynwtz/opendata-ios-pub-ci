@@ -59,15 +59,9 @@ public enum DialInAdvisor {
         let hasAstringent = joined.contains("涩") || joined.contains("刮")
         let hasWeak = joined.contains("淡") || joined.contains("水感") || joined.contains("薄")
         let hasStrong = joined.contains("浓")
-        let hasJustRight = (tags.contains("刚好") || tags.contains("均衡好喝") || tags.contains("好喝")) && !hasSour && !hasBitter && !hasAstringent && !hasWeak && !hasStrong
         let rawTemp = baseTempC ?? shot?.profileSnapshot.brewTempC ?? 93
 
-        if hasJustRight {
-            let summary = shot.map { String(format: "上杯 %.1fg · %.0fs", $0.measuredYieldG, $0.durationS) } ?? "上杯表现稳定"
-            return DialInAdvice(title: "上杯反馈「刚好」，建议保持基准",
-                                bullets: ["保留当前曲线段数、压力/流量节奏与研磨刻度不变。", "若想突出甜感，可在 \(rawTemp)°C 基础上 ±0.5~1°C 微调水温对比。"],
-                                suggestedTempDeltaC: 0, sourceTags: tags, sourceShotSummary: summary)
-        }
+        // 「刚好 / 均衡好喝 / 好喝」代表本杯满意：不弹下杯调参提醒，保持原曲线基准即可
         guard hasSour || hasBitter || hasAstringent || hasWeak || hasStrong else { return nil }
 
         var titleParts: [String] = []
