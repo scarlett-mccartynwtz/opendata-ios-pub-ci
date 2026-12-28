@@ -309,6 +309,10 @@ struct ExtractionRunningView: View {
         .onAppear {
             startedAt = Date()
             if machine.isBrewingLikeState { sawRunning = true }
+            ensurePressureOnlySelectionForSinglePump()
+        }
+        .onChange(of: machine.capabilities.supportsFlowControl) { _ in
+            ensurePressureOnlySelectionForSinglePump()
         }
         .task {
             while !Task.isCancelled {
@@ -364,6 +368,23 @@ struct ExtractionRunningView: View {
     }
 
     private var samples: [BrewSample] { model.liveCurveSamples }
+
+    /// 连接/切换为单泵机型（LITA BR）时，工作台当前若停留在变流曲线则自动切到纯压力预设曲线，保证曲线区只留变压。
+    private func ensurePressureOnlySelectionForSinglePump() {
+        guard !machine.capabilities.supportsFlowControl else { return }
+        if let op = overrideProfile, !SinglePumpVisibilityPolicy.isPressureOnlyProfile(op) {
+            overrideProfile = nil
+        }
+        if !SinglePumpVisibilityPolicy.isPressureOnlyProfile(model.selectedProfile) {
+            if let fallback = BrewProfile.presets.first(where: { SinglePumpVisibilityPolicy.isPressureOnlyProfile($0) }) {
+                model.selectedProfileID = fallback.id
+            }
+        }
+        if fhSwitchMode == .flow { fhSwitchMode = .pressure }
+        if focusMetric == .flow, machine.runStatus != .profile, !isLiveRunning {
+            focusMetric = .pressure
+        }
+    }
 
     private func resetPreviewAfterSwitch(clearSamples: Bool) {
         finished = false
@@ -1253,7 +1274,8 @@ struct ExtractionRunningView: View {
 
     private var chartDisplayProfile: BrewProfile {
         if isFreeHandChartContext {
-            let mode: StagePriority = pendingSwitchTargetMode ?? ((benchRunStatus == .freeVariable || machine.isFreeModeTransitioning) ? machine.freeSessionMode : fhSwitchMode)
+            let rawFreeMode = pendingSwitchTargetMode ?? ((benchRunStatus == .freeVariable || machine.isFreeModeTransitioning) ? machine.freeSessionMode : fhSwitchMode)
+            let mode: StagePriority = machine.capabilities.supportsFlowControl ? rawFreeMode : .pressure
             let target: Double
             if pendingSwitchTargetMode != nil {
                 target = pendingSwitchTarget
@@ -1428,7 +1450,7 @@ struct ExtractionRunningView: View {
                     : String(format: "限压保护中（上限 %.1f bar）：正常推滑控制流量，超压才自动收流。", machine.freePressureLimitBar)
             }
             return isHandActive
-                ? "按住滑轨拖动实时变压/变流，松手保持当前设定目标。"
+                ? (machine.capabilities.supportsFlowControl ? "按住滑轨拖动实时变压/变流，松手保持当前设定目标。" : "按住滑轨拖动实时变压，松手保持当前设定压力。")
                 : (isCurveRunning ? "按住滑轨推动即可实时接管，压力随手位置线性变化。" : "从 0 向右推滑轨压力随手实时线性上升，左推降压，停在哪保持哪。")
         }()
 
@@ -1461,8 +1483,9 @@ struct ExtractionRunningView: View {
                         .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(isTrans || (mode == .pressure && !machine.capabilities.supportsFlowControl))
-                .opacity((!isTrans && mode == .pressure && !machine.capabilities.supportsFlowControl) ? 0.4 : 1.0)
+                .disabled(isTrans || !machine.capabilities.supportsFlowControl)
+                .opacity(machine.capabilities.supportsFlowControl ? 1.0 : 0.0)
+                .allowsHitTesting(machine.capabilities.supportsFlowControl)
                 .accessibilityIdentifier("freehandSwitchModeBtn")
             }
 
@@ -1535,7 +1558,8 @@ struct ExtractionRunningView: View {
             .disabled(isTrans)
             .opacity(1.0)
 
-            // 5.5 手滑限幅行（常驻固定高度，所有状态行数与行高完全一致；定压限流或定流限压跟随当前滑轨维度）
+            // 5.5 手滑限幅行（常驻固定高度，所有状态行数与行高完全一致；单泵机型不显示限流设定但保留行高占位）
+            if machine.capabilities.supportsFlowControl {
             HStack(spacing: compact ? 5 : 8) {
                 Button {
                     machine.freeLimitEnabled.toggle()
@@ -1580,6 +1604,7 @@ struct ExtractionRunningView: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                 }
+            }
             }
             .frame(height: compact ? 30 : 34)
             .disabled(isTrans)
@@ -2343,7 +2368,7 @@ struct ExtractionToolsMenuSheet: View {
                         Label("绑定当前曲线到机身物理按键", systemImage: "button.programmable")
                     }
                     Text(machine.machineModel.isLita
-                         ? "当前 \(machine.machineModel.displayName)：固定经典曲线格式。\(machine.capabilities.supportsFlowControl ? "支持变压与变流曲线绑定。" : "单泵仅支持压力优先曲线绑定，流量优先曲线不可下发。")"
+                         ? "当前 \(machine.machineModel.displayName)：固定经典曲线格式。\(machine.capabilities.supportsFlowControl ? "支持变压与变流曲线绑定。" : "单泵仅支持压力曲线绑定。")"
                          : "官方 DATA-S 支持把任意曲线绑定到机身冲煮头按键，绑好后在机器上按一下即可直接运行。")
                         .font(.caption).foregroundColor(.secondary)
                 }
@@ -2449,13 +2474,14 @@ struct DoseTuneSheet: View {
 struct PresetSlotEditSheet: View {
     let slot: Int
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var machine: MachineManager
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationView {
             List {
                 Section("选择绑定到预设 \(model.slotLabel(slot)) 的曲线") {
-                    ForEach(model.allProfiles) { p in
+                    ForEach(SinglePumpVisibilityPolicy.visibleProfiles(model.allProfiles, supportsFlowControl: machine.capabilities.supportsFlowControl)) { p in
                         Button {
                             model.bindSlot(slot, profile: p)
                             dismiss()
@@ -2614,7 +2640,8 @@ struct ManualControlSheet: View {
     private var freePanel: some View {
         VStack(spacing: 14) {
             VStack(spacing: 16) {
-                Text("自由变压 / 变流").font(.headline).foregroundColor(ink)
+                Text(machine.capabilities.supportsFlowControl ? "自由变压 / 变流" : "自由变压").font(.headline).foregroundColor(ink)
+                if machine.capabilities.supportsFlowControl {
                 Picker("控制维度", selection: $freeMode) {
                     Text("压力优先 (bar)").tag(StagePriority.pressure)
                     Text("流量优先 (ml/s)").tag(StagePriority.flow)
@@ -2660,6 +2687,8 @@ struct ManualControlSheet: View {
                         }
                     }
                 }
+}
+
                 VStack(alignment: .leading, spacing: 6) {
                     Text("目标值：\(String(format: "%.2f", freeTarget)) \(freeMode == .pressure ? "bar" : "ml/s")")
                         .font(.subheadline.bold()).foregroundColor(ink)
@@ -2779,6 +2808,12 @@ struct ManualControlSheet: View {
             .padding(16)
             .studioCardStyle(scheme: scheme, radius: 14)
         }
+        .onAppear {
+            if !machine.capabilities.supportsFlowControl { freeMode = .pressure }
+        }
+        .onChange(of: machine.capabilities.supportsFlowControl) { ok in
+            if !ok { freeMode = .pressure }
+        }
     }
 
     private var freeLower: Double { 0.0 }
@@ -2883,7 +2918,7 @@ struct ManualControlSheet: View {
             VStack(spacing: 14) {
                 Picker("模式", selection: $tab) {
                     Text("定压萃取").tag(0)
-                    Text("自由变压/流").tag(1)
+                    Text(machine.capabilities.supportsFlowControl ? "自由变压/流" : "自由变压").tag(1)
                     Text("磨豆机").tag(2)
                 }
                 .pickerStyle(.segmented)

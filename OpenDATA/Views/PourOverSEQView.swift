@@ -47,7 +47,9 @@ private struct PourOverSEQContentView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("冲煮模式").font(.system(size: 15, weight: .bold)).foregroundColor(Theme.ink)
                     Picker("模式", selection: $mode) {
-                        Text("机器变流自动手冲").tag("machine")
+                        if model.machine.capabilities.supportsFlowControl {
+                            Text("机器变流自动手冲").tag("machine")
+                        }
                         Text("手动壶冲 App 引导").tag("guide")
                     }
                     .pickerStyle(.segmented)
@@ -65,6 +67,9 @@ private struct PourOverSEQContentView: View {
                             mode = "guide"
                             model.showToast("\(model.machine.machineModel.displayName) 为单泵机型，不支持机器变流自动手冲，已切换为手动壶冲引导")
                         }
+                    }
+                    .onChange(of: model.machine.capabilities.supportsFlowControl) { ok in
+                        if !ok && mode == "machine" { mode = "guide" }
                     }
 
                     Text(mode == "machine"
@@ -312,7 +317,7 @@ private struct PourOverSEQContentView: View {
         }
         .sheet(isPresented: $showHistoryPicker) {
             NavigationStack {
-                List(model.allProfiles) { p in
+                List(SinglePumpVisibilityPolicy.visibleProfiles(model.allProfiles, supportsFlowControl: model.machine.capabilities.supportsFlowControl)) { p in
                     Button {
                         copyWaterFromProfile(p)
                         showHistoryPicker = false

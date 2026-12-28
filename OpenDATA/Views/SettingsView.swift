@@ -746,7 +746,7 @@ struct BrewSafetyCheckSettingsView: View {
                         get: { model.selectedProfileID },
                         set: { model.selectedProfileID = $0 }
                     )) {
-                        ForEach(model.allProfiles) { p in
+                        ForEach(SinglePumpVisibilityPolicy.visibleProfiles(model.allProfiles, supportsFlowControl: machine.capabilities.supportsFlowControl)) { p in
                             Text(p.name).tag(p.id)
                         }
                     }

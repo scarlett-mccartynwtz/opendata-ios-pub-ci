@@ -494,10 +494,14 @@ struct TodayBeanBarView: View {
         dismiss()
         let target: BrewProfile = {
             if let cidStr = b.defaultCurveIdString, let cid = UUID(uuidString: cidStr),
-               let p = model.allProfiles.first(where: { $0.id == cid }) {
+               let p = model.allProfiles.first(where: { $0.id == cid }),
+               model.machine.capabilities.profileBlocker(p) == nil {
                 return p
             }
-            return model.selectedProfile
+            if model.machine.capabilities.profileBlocker(model.selectedProfile) == nil {
+                return model.selectedProfile
+            }
+            return BrewProfile.presets.first(where: { model.machine.capabilities.profileBlocker($0) == nil }) ?? model.selectedProfile
         }()
         // 进入萃取工作台准备页（openExtraction 只切 UI 不自动开泵；若已有下杯调参浮层，先弹建议）
         if model.pendingDialInPrompt != nil { return }
@@ -555,7 +559,7 @@ struct DefaultCurveBindingSheet: View {
     @ViewBuilder
     private var curvePickSection: some View {
         Section("选择默认曲线") {
-            ForEach(model.allProfiles) { p in
+            ForEach(SinglePumpVisibilityPolicy.visibleProfiles(model.allProfiles, supportsFlowControl: model.machine.capabilities.supportsFlowControl)) { p in
                 curveRow(p)
             }
         }

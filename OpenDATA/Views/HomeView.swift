@@ -311,19 +311,29 @@ struct HomeView: View {
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            // Capsule segmented control (CurveEditorSegments STUDIO compact): 变压 / 变流
+            // Capsule segmented control: 双泵显示 变压/变流；单泵仅显示选中态「变压」，外框 116x30 不变
             ZStack(alignment: .leading) {
                 Capsule().fill(Theme.studioPage(scheme))
-                GeometryReader { geo in
+                if machine.capabilities.supportsFlowControl {
+                    GeometryReader { geo in
+                        Capsule()
+                            .fill(Theme.studioPrimary(scheme))
+                            .frame(width: max(0, geo.size.width / 2 - 2.5), height: max(0, geo.size.height - 5))
+                            .offset(x: freeVarMode == .flow ? geo.size.width / 2 + 0.5 : 2, y: 2.5)
+                            .animation(.easeOut(duration: 0.17), value: freeVarMode)
+                    }
+                    HStack(spacing: 0) {
+                        modeOptionButton("变压", value: .pressure)
+                        modeOptionButton("变流", value: .flow)
+                    }
+                } else {
                     Capsule()
                         .fill(Theme.studioPrimary(scheme))
-                        .frame(width: max(0, geo.size.width / 2 - 2.5), height: max(0, geo.size.height - 5))
-                        .offset(x: freeVarMode == .flow ? geo.size.width / 2 + 0.5 : 2, y: 2.5)
-                        .animation(.easeOut(duration: 0.17), value: freeVarMode)
-                }
-                HStack(spacing: 0) {
-                    modeOptionButton("变压", value: .pressure)
-                    modeOptionButton("变流", value: .flow)
+                        .padding(EdgeInsets(top: 2.5, leading: 2, bottom: 2.5, trailing: 2.5))
+                    Text("变压")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(Theme.studioOnPrimary(scheme))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 }
             }
             .frame(width: 116, height: 30)
@@ -798,6 +808,7 @@ struct TodayBeanMenuSheet: View {
 struct SlotManagerSheet: View {
     var initialSlot: Int = 1
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var machine: MachineManager
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
 
@@ -817,7 +828,7 @@ struct SlotManagerSheet: View {
                             }
                         )) {
                             Text("空槽").tag("empty")
-                            ForEach(model.allProfiles) { p in Text(p.name).tag(p.id.uuidString) }
+                            ForEach(SinglePumpVisibilityPolicy.visibleProfiles(model.allProfiles, supportsFlowControl: machine.capabilities.supportsFlowControl)) { p in Text(p.name).tag(p.id.uuidString) }
                         }
                     }
                 }
