@@ -94,7 +94,7 @@ struct HomeView: View {
             // 避免自由手滑推压跨过 1 bar 时底部 72pt 红条反复插拔把内嵌工作台与超宽滑轨顶移位。
             if machine.isBrewingLikeState && homeViewMode != "curves" {
                 Button {
-                    Task { @MainActor in try? await machine.stopBrewing() }
+                    Task { @MainActor in do { try await machine.stopBrewing() } catch { model.notifyStopFailure("停止未确认：\(error.localizedDescription)，请再点一次或按机身停止键！") } }
                 } label: {
                     Text("立即停止萃取")
                         .font(.system(size: 18, weight: .medium))
@@ -334,7 +334,11 @@ struct HomeView: View {
                 } else {
                     let startMode: StagePriority = machine.capabilities.supportsFlowControl ? freeVarMode : .pressure
                     let target = startMode == .pressure ? 6.0 : 3.0
-                    model.runAsyncAction("自由模式启动") { try await machine.startFreeVariable(mode: startMode, target: target) }
+                    if !machine.supportsLiveFreeSession {
+                        model.showToast(LITAControlPolicy.freehandUnsupportedMessage)
+                    } else {
+                        model.runAsyncAction("自由模式启动") { try await machine.startFreeVariable(mode: startMode, target: target) }
+                    }
                 }
             } label: {
                 Text(running ? "停止" : "启动")

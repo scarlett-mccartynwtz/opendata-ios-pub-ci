@@ -60,14 +60,23 @@ struct RootView: View {
             .overlay(Capsule().stroke(Color.blue.opacity(0.6), lineWidth: 1))
             .shadow(color: Color.black.opacity(0.15), radius: 8, x: 0, y: 3)
             .allowsHitTesting(false)
-        } else if isBrewRunning, !model.isExtractionVisible, !embeddedBenchOpen {
+        } else if (isBrewRunning || model.pourOverRunner.isRunning), !model.isExtractionVisible, !embeddedBenchOpen {
             Button {
-                model.isExtractionVisible = true
+                if model.pourOverRunner.isRunning, let rp = model.pourOverRunner.profile {
+                    model.pourOverLaunchProfile = rp
+                } else {
+                    model.isExtractionVisible = true
+                }
             } label: {
                 HStack(spacing: 8) {
                     Circle().fill(Theme.readyGreen).frame(width: 8, height: 8)
-                    Text("萃取进行中 · \(String(format: "%.1f", machine.telemetry.pressureBar)) bar · \(Int(max(0, machine.telemetry.weightG).rounded()))g · 点按返回大屏")
-                        .font(.caption.weight(.semibold)).foregroundColor(Theme.studioInk(scheme))
+                    if model.pourOverRunner.isRunning {
+                        Text("手冲 SEQ 进行中 · \(Int(max(0, model.pourOverRunner.totalDeliveredMl).rounded())) ml · 点按查看")
+                            .font(.caption.weight(.semibold)).foregroundColor(Theme.studioInk(scheme))
+                    } else {
+                        Text("萃取进行中 · \(String(format: "%.1f", machine.telemetry.pressureBar)) bar · \(Int(max(0, machine.telemetry.weightG).rounded()))g · 点按返回大屏")
+                            .font(.caption.weight(.semibold)).foregroundColor(Theme.studioInk(scheme))
+                    }
                 }
                 .padding(.horizontal, 14).padding(.vertical, 10)
                 .background(Theme.studioCard(scheme).opacity(0.98))
@@ -169,6 +178,7 @@ struct RootView: View {
         .sheet(isPresented: $model.isQuickConnectPresented) { MachineConnectSheet() }
         .sheet(isPresented: $model.isMaintenancePresented) { MaintenanceView() }
         .sheet(isPresented: $model.isManualControlPresented) { ManualControlSheet() }
+        .sheet(item: $model.pourOverLaunchProfile) { launch in NavigationStack { PourOverSEQView(initialProfile: launch) }.environmentObject(model) }
         .fullScreenCover(isPresented: $showOnboarding) {
             OnboardingView {
                 UserDefaults.standard.set(true, forKey: "opendata.oh.onboarded")

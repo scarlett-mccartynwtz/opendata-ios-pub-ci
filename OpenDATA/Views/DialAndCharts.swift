@@ -432,6 +432,8 @@ struct CurveChartView: View {
     var overlayProfile: BrewProfile? = nil
     var showFlow: Bool = false
     var showTemp: Bool = false
+    var compareSamples: [BrewSample] = []
+    var compareCursorTime: Double? = nil
 
     private var effectiveProfile: BrewProfile? { overlayProfile ?? profile }
 
@@ -448,13 +450,16 @@ struct CurveChartView: View {
                 let ph = max(10, h - topPad - bottomPad)
 
                 let maxTime: Double = {
-                    let sampleMax = samples.last?.time ?? 0
+                    let sampleMax = max(samples.last?.time ?? 0, compareSamples.last?.time ?? 0)
                     let profMax = (showTargets ? (effectiveProfile?.totalDuration ?? 0) : 0)
                     return max(10, max(sampleMax, profMax) * 1.04)
                 }()
-                let maxWeight: Double = max(20, (samples.map { $0.weight }.max() ?? 36) * 1.2)
-                let maxFlow: Double = max(6, samples.map { $0.flow }.max() ?? 6)
-                let maxTemp: Double = max(100, samples.map { $0.temp }.max() ?? 95)
+                let allWeights = samples.map { $0.weight } + compareSamples.map { $0.weight }
+                let allFlows = samples.map { $0.flow } + compareSamples.map { $0.flow }
+                let allTemps = samples.map { $0.temp } + compareSamples.map { $0.temp }
+                let maxWeight: Double = max(20, (allWeights.max() ?? 36) * 1.2)
+                let maxFlow: Double = max(6, allFlows.max() ?? 6)
+                let maxTemp: Double = max(100, allTemps.max() ?? 95)
 
                 func xOf(_ t: Double) -> CGFloat { leftPad + pw * CGFloat(min(1, max(0, t / maxTime))) }
                 func yBar(_ v: Double) -> CGFloat { topPad + ph * (1 - CGFloat(min(1, max(0, v / 12.0)))) }
@@ -504,16 +509,17 @@ struct CurveChartView: View {
                     ctx.stroke(targetLine, with: .color(Theme.flowTeal.opacity(0.85)), style: StrokeStyle(lineWidth: compact ? 1.5 : 2, lineCap: .round, lineJoin: .round))
                 }
 
-                guard !samples.isEmpty else { return }
+                guard !samples.isEmpty || !compareSamples.isEmpty else { return }
 
-                func seriesPath(_ valueFn: (BrewSample) -> CGFloat) -> Path {
+                func seriesPath(_ arr: [BrewSample], _ valueFn: (BrewSample) -> CGFloat) -> Path {
                     var p = Path()
-                    for (idx, s) in samples.enumerated() {
+                    for (idx, s) in arr.enumerated() {
                         let pt = CGPoint(x: xOf(s.time), y: valueFn(s))
                         if idx == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
                     }
                     return p
                 }
+                func seriesPath(_ valueFn: (BrewSample) -> CGFloat) -> Path { seriesPath(samples, valueFn) }
 
                 if showTemp {
                     let tp = seriesPath { s in topPad + ph * (1 - CGFloat((s.temp - 80) / (maxTemp - 80 > 0 ? maxTemp - 80 : 20))) }
@@ -527,11 +533,27 @@ struct CurveChartView: View {
                     let wp = seriesPath { s in topPad + ph * (1 - CGFloat(s.weight / maxWeight)) }
                     ctx.stroke(wp, with: .color(Theme.waterGreen), style: StrokeStyle(lineWidth: 2))
                 }
-                // Pressure main series last (on top)
+                if !compareSamples.isEmpty {
+                    if showWeight {
+                        let bw = seriesPath(compareSamples) { s in topPad + ph * (1 - CGFloat(s.weight / maxWeight)) }
+                        ctx.stroke(bw, with: .color(Theme.weightOrange.opacity(0.85)), style: StrokeStyle(lineWidth: 1.6, dash: [4, 3]))
+                    }
+                    if showFlow {
+                        let bf = seriesPath(compareSamples) { s in topPad + ph * (1 - CGFloat(s.flow / maxFlow)) }
+                        ctx.stroke(bf, with: .color(Theme.flowTeal.opacity(0.55)), style: StrokeStyle(lineWidth: 1.4))
+                    }
+                    let bp = seriesPath(compareSamples) { s in yBar(s.pressure) }
+                    ctx.stroke(bp, with: .color(Color.orange), style: StrokeStyle(lineWidth: compact ? 2 : 2.4, lineCap: .round, lineJoin: .round))
+                }
                 let pp = seriesPath { s in yBar(s.pressure) }
                 ctx.stroke(pp, with: .color(Theme.pressureBlue), style: StrokeStyle(lineWidth: compact ? 2 : 2.4, lineCap: .round, lineJoin: .round))
 
-                if !compact, let last = samples.last {
+                if let ct = compareCursorTime {
+                    var cline = Path()
+                    cline.move(to: CGPoint(x: xOf(ct), y: topPad))
+                    cline.addLine(to: CGPoint(x: xOf(ct), y: topPad + ph))
+                    ctx.stroke(cline, with: .color(Theme.ink.opacity(0.75)), style: StrokeStyle(lineWidth: 1.4, dash: [3, 2]))
+                } else if !compact, let last = samples.last {
                     // Current time cursor line & label
                     var cursor = Path()
                     cursor.move(to: CGPoint(x: xOf(last.time), y: topPad))

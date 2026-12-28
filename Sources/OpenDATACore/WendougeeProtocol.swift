@@ -290,6 +290,11 @@ public enum ModbusCodec {
         let b = try coilBytes(frame)
         let b0 = Int(b[0])
         let b1 = b.count > 1 ? Int(b[1]) : 0
+        return parseRunStatusBytes(b0: b0, b1: b1)
+    }
+
+    /// 按 GeeFlow/官方 182 起始位布局解析首二字节（byte0=线圈182..189，byte1=线圈190..197，其中 bit 0x08 对应 coil 193 自由会话位）。
+    public static func parseRunStatusBytes(b0: Int, b1: Int = 0) -> MachineRunStatus {
         if b1 & 0x08 != 0 { return .freeVariable }
         if b0 & 0x0F != 0 { return .profile }
         if b0 & 0x10 != 0 { return .manual }

@@ -70,6 +70,8 @@ final class ClosedLoopController: ObservableObject {
     private var sawBrewActivity = false
     private var idleTicks = 0
     private var stopRequested = false
+    private var nextStopRetryAllowedAt: Date = .distantPast
+    private var closedLoopStopTaskActive = false
     private var abortBatchOnFinish = false
     private var highPressureStrikes = 0
     private var shotInitialVolume = 0.0
@@ -139,6 +141,7 @@ final class ClosedLoopController: ObservableObject {
         uploadedCandidate = nil
         candidate = nil
         stopRequested = false
+        nextStopRetryAllowedAt = .distantPast
         abortBatchOnFinish = false
         runToken = token
 
@@ -291,6 +294,7 @@ final class ClosedLoopController: ObservableObject {
         sawBrewActivity = false
         idleTicks = 0
         stopRequested = false
+        nextStopRetryAllowedAt = .distantPast
         stopInFlight = false
         abortBatchOnFinish = false
         highPressureStrikes = 0
@@ -361,8 +365,12 @@ final class ClosedLoopController: ObservableObject {
             try await app.machine.stopBrewing()
             statusMessage = "已请求停萃，正在确认机器回到待机并保存记录…"
         } catch {
-            statusMessage = "停萃指令发送失败：\(error.localizedDescription)。请立即按咖啡机机身的停止按键！"
+            stopRequested = false
+            nextStopRetryAllowedAt = Date().addingTimeInterval(1.5)
+            statusMessage = "停萃指令未确认：\(error.localizedDescription)。正在自动重试，请立即按咖啡机机身的停止按键！"
             AudioServicesPlaySystemSound(1005)
+            app.showToast(statusMessage)
+            app.requestSafetyAutoStop(reason: "闭环缺水紧急停萃未确认，全局兜底")
         }
         stopInFlight = false
     }
@@ -381,11 +389,42 @@ final class ClosedLoopController: ObservableObject {
         statusMessage = "请确认候选曲线与门禁状态，准备好后启动。"
     }
 
+    /// 保护性/目标停机统一走带确认与失败自动重试的通道；绝不空 catch 或 try? 吞掉停泵失败。
+    private func launchConfirmedClosedLoopStop(reason: String) {
+        guard !closedLoopStopTaskActive, let app else { return }
+        closedLoopStopTaskActive = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.closedLoopStopTaskActive = false }
+            do {
+                try await app.machine.stopBrewing()
+                self.statusMessage = "\(reason) · 已确认停泵"
+                app.machine.log("闭环停泵已确认：\(reason)")
+            } catch {
+                // 关键：清回 stopRequested 允许下一轮重试，避免旧逻辑失败后永久锁死不再停泵
+                self.stopRequested = false
+                self.nextStopRetryAllowedAt = Date().addingTimeInterval(1.5)
+                self.statusMessage = "\(reason)停泵未确认！正在自动重试，请立即准备按机身停止键"
+                AudioServicesPlaySystemSound(1005)
+                app.showToast("停泵未确认（\(error.localizedDescription)），1.5s 后自动重试！若持续出水请立即按机身停止键！")
+                app.requestSafetyAutoStop(reason: "\(reason)停泵未确认，全局安全停泵兜底")
+            }
+        }
+    }
+
     func endClosedLoop() async {
         runToken = UUID()
         if phase == .extracting || app?.machine.isBrewingLikeState == true {
             abortBatchOnFinish = true
-            try? await app?.machine.stopBrewing()
+            do {
+                try await app?.machine.stopBrewing()
+            } catch {
+                let msg = "结束闭环停泵未确认：\(error.localizedDescription)。泵可能仍在出水，请立即按机身停止键或重试！"
+                statusMessage = msg
+                AudioServicesPlaySystemSound(1005)
+                app?.showToast(msg)
+                return
+            }
         } else {
             phase = .idle
             statusMessage = "闭环已结束"
@@ -511,7 +550,7 @@ final class ClosedLoopController: ObservableObject {
             sawBrewActivity = true
         }
 
-        if !stopRequested {
+        if !stopRequested, Date() >= nextStopRetryAllowedAt {
             let targetReached = profileAtShot?.finishKind == .weight && scale.hasFresh && yield >= (targetFinishG - app.settings.preDripCompensation)
             let ceilingReached = uploadUsedVolumeCeiling && t.volumeMl >= app.settings.volumeCeilingMl * 0.98
             let timeCap = elapsed >= hardMaxShotSeconds
@@ -522,14 +561,12 @@ final class ClosedLoopController: ObservableObject {
                 Task { await self.stopBrewEmergency() }
             } else if targetReached {
                 stopRequested = true
-                Task { [weak self] in
-                    guard let self else { return }
-                    do { try await self.app?.machine.stopBrewing() } catch { }
-                }
+                statusMessage = "达到目标液重，正在停萃…"
+                launchConfirmedClosedLoopStop(reason: "按液重到量")
             } else if timeCap || ceilingReached {
                 stopRequested = true
                 statusMessage = timeCap ? "达到最大萃取时间保护上限，正在停萃…" : "达到流量安全上限，正在停萃…"
-                Task { [weak self] in try? await self?.app?.machine.stopBrewing() }
+                launchConfirmedClosedLoopStop(reason: timeCap ? "最大萃取时长保护" : "流量安全上限保护")
             }
 
             if t.pressureBar > 13.0 { highPressureStrikes += 1 } else { highPressureStrikes = 0 }
@@ -538,7 +575,7 @@ final class ClosedLoopController: ObservableObject {
                 abortBatchOnFinish = true
                 statusMessage = "压力异常飙升保护触发，正在停萃…"
                 AudioServicesPlaySystemSound(1005)
-                Task { [weak self] in try? await self?.app?.machine.stopBrewing() }
+                launchConfirmedClosedLoopStop(reason: "压力飙升保护")
             }
         }
 
@@ -582,6 +619,7 @@ final class ClosedLoopController: ObservableObject {
         lastCompletedShotID = shot.id
         completedInBatch += 1
         stopRequested = false
+        nextStopRetryAllowedAt = .distantPast
         stopInFlight = false
 
         if abortBatchOnFinish {

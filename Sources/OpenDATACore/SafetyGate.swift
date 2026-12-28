@@ -41,7 +41,7 @@ public enum SafetyGate {
     public static func evaluate(snapshot: SafetySnapshot, profile: BrewProfile, autonomy: AutonomyLevel,
                                 requireReadback: Bool = true, maxPressureCap: Double = 10.5,
                                 brewTempToleranceC: Double = 2.5) -> [SafetyCheck] {
-        let curveErrors = ProfileCompiler.validationErrors(profile, maxPressure: maxPressureCap, maxFlow: 8.0)
+        let curveErrors = ProfileCompiler.validationErrors(profile, maxPressure: maxPressureCap, maxFlow: ProfileCompiler.defaultMaxFlowMlS)
         let needsScale = autonomy != .l1Suggest || profile.finishKind == .weight
         let tempDiff = abs(snapshot.brewTempC - Double(snapshot.targetBrewTempC))
 
@@ -72,7 +72,7 @@ public enum SafetyGate {
                                  detail: String(format: "当前压力 %.2f bar（需 ≤0.8）", snapshot.pressureBar), passed: pressureOK))
 
         items.append(SafetyCheck(id: "curveBounds", title: "曲线满足自动闭环硬边界",
-                                 detail: curveErrors.isEmpty ? "压力 ≤ \(String(format: "%.1f", maxPressureCap)) bar、流量 ≤ 8 ml/s、段数与时长合规" : curveErrors.joined(separator: "；"),
+                                 detail: curveErrors.isEmpty ? "压力 ≤ \(String(format: "%.1f", maxPressureCap)) bar、流量 ≤ \(Int(ProfileCompiler.defaultMaxFlowMlS)) ml/s、段数与时长合规" : curveErrors.joined(separator: "；"),
                                  passed: curveErrors.isEmpty))
 
         let scaleOK = !needsScale || (snapshot.hasFreshScale && snapshot.scaleAgeS <= 1.5)

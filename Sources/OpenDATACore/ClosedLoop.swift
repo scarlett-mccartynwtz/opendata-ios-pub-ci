@@ -151,7 +151,7 @@ public enum ClosedLoopTuner {
 
     public static func next(current: BrewProfile, lastShot: ShotRecord?, input: BeanProfileInput,
                             feedback: TasteFeedback, historyCount: Int,
-                            maxPressureCap: Double = 10.5, maxFlowCap: Double = 7.0,
+                            maxPressureCap: Double = 10.5, maxFlowCap: Double = ProfileCompiler.defaultMaxFlowMlS,
                             minTemp: Int = 87, maxTemp: Int = 96) -> TuningAdjustment {
         guard let shot = lastShot else { return initial(input: input) }
         var p = current
@@ -318,7 +318,7 @@ public enum ClosedLoopTuner {
 }
 
 public enum ProfileSanitizer {
-    public static func sanitize(_ profile: BrewProfile, maxPressure: Double = 12, maxFlow: Double = 8.0) -> (profile: BrewProfile, warnings: [String]) {
+    public static func sanitize(_ profile: BrewProfile, maxPressure: Double = 12, maxFlow: Double = ProfileCompiler.defaultMaxFlowMlS) -> (profile: BrewProfile, warnings: [String]) {
         var p = profile
         var warnings: [String] = []
         if p.stages.count > 12 {

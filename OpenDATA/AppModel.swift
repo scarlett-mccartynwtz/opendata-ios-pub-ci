@@ -30,7 +30,7 @@ final class AppModel: ObservableObject {
         didSet { LocalStore.save(userProfiles, file: "user_profiles.json") }
     }
     @Published var shots: [ShotRecord] {
-        didSet { LocalStore.save(shots, file: "shots.json") }
+        didSet { LocalStore.saveAsync(shots, file: "shots.json") }
     }
     @Published var proposals: [ProposedProfile] {
         didSet { LocalStore.save(proposals, file: "proposals.json") }
@@ -51,6 +51,10 @@ final class AppModel: ObservableObject {
     @Published var isExtractionVisible = false
     @Published var extractionSessionID: UUID = UUID()
     @Published var brewPrepProfile: BrewProfile? = nil
+    /// 曲线库/历史/豆单等点击「用它冲」命中手冲 SEQ 时，拉起专用 SEQ 执行页而非定温意式工作台。
+    @Published var pourOverLaunchProfile: BrewProfile? = nil
+    /// 全局唯一手冲 SEQ 执行器：不绑定具体弹窗生命周期，关闭弹窗后机器手冲靠安全熔断继续执行，重进页可查看与停止。
+    let pourOverRunner = PourOverSEQRunner()
     @Published var editorLaunch: EditorLaunch? = nil
     @Published var beanFormDraft: BeanBatch? = nil
     @Published var reviewDraftLaunch: ReviewDraftLaunch? = nil
@@ -91,6 +95,8 @@ final class AppModel: ObservableObject {
     private var autoFlushTask: Task<Void, Never>? = nil
     private var trackerStopInFlight = false
     private var trackerLastAutoStopAt = Date.distantPast
+    private var reviewInFlightIDs: Set<UUID> = []
+    private var autoReviewAttemptedIDs: Set<UUID> = []
     private var trackerScaleLossTicks = 0
     private var trackerLastSampleDate: Date? = nil
     private var trackerWasInBrewMode = false
@@ -134,6 +140,10 @@ final class AppModel: ObservableObject {
         wireCallbacks()
         applySettingsToChildren()
         wireUnionModelCallbacks()
+        pourOverRunner.onStopFailure = { [weak self] msg in
+            self?.notifyStopFailure(msg)
+            self?.requestSafetyAutoStop(reason: msg)
+        }
         startGlobalShotTracker()
     }
 
@@ -277,6 +287,13 @@ final class AppModel: ObservableObject {
 
 
     func openExtraction(profile: BrewProfile) {
+        if BrewSafetyPolicy.shouldRouteToPourOverSEQ(profile) {
+            selectedProfileID = profile.id
+            touchRecentProfile(profile.id)
+            brewPrepProfile = nil
+            pourOverLaunchProfile = profile
+            return
+        }
         selectedProfileID = profile.id
         touchRecentProfile(profile.id)
         brewPrepProfile = nil
@@ -389,14 +406,13 @@ final class AppModel: ObservableObject {
     // MARK: - 历史记录
 
     func addShot(_ shot: ShotRecord) {
-        shots.insert(shot, at: 0)
+        var next = [shot] + shots.filter { $0.id != shot.id }
+        if next.count > 400 { next = Array(next.prefix(400)) }
+        shots = next
         postShotBrewIntelligence(shot)
-        if shots.count > 400 { shots = Array(shots.prefix(400)) }
-        if settings.autoReviewAfterShot && ai.hasAPIKey {
-            Task { [weak self] in
-                guard let self else { return }
-                if let text = try? await self.ai.reviewShot(shot) { self.updateShotReview(id: shot.id, text: text) }
-            }
+        // 自动复盘唯一入口：统一检查开关、Key、mock/采样数与单杯去重，避免多入口并发重复扣费
+        Task { [weak self] in
+            _ = await self?.requestAutoReviewIfNeeded(for: shot)
         }
     }
 
@@ -891,17 +907,17 @@ final class AppModel: ObservableObject {
         }
         addShot(shot)
         recordEvent(finishSuffix == nil ? "shot.completed" : "shot.interrupted", "\(shot.profileName) · \(String(format: "%.1f", shot.measuredYieldG))g")
-        if finishSuffix == nil && settings.autoReviewAfterShot && !shot.isMock && shot.samples.count >= 10 {
-            let sid = shot.id
-            Task { [weak self] in
-                guard let self, let text = await self.requestAIReview(for: shot) else { return }
-                self.updateShotReview(id: sid, text: text)
-            }
-        }
         trackerSamples.removeAll()
     }
 
-    private func requestSafetyAutoStop(reason: String) {
+    /// 停泵失败显著反馈：报警音 + Toast + 日志，任何 UI/服务层都不允许静默吞掉停机失败。
+    func notifyStopFailure(_ message: String) {
+        AudioServicesPlaySystemSound(1005)
+        machine.log("停泵告警：\(message)")
+        showToast(message)
+    }
+
+    func requestSafetyAutoStop(reason: String) {
         if trackerStopInFlight { return }
         if Date().timeIntervalSince(trackerLastAutoStopAt) < 3.0 { return }
         trackerStopInFlight = true
@@ -909,12 +925,26 @@ final class AppModel: ObservableObject {
         showToast(reason)
         Task { @MainActor [weak self] in
             guard let self else { return }
-            do {
-                try await self.machine.stopBrewing()
+            var stopped = false
+            var lastErr = ""
+            for attempt in 0..<3 {
+                do {
+                    try await self.machine.stopBrewing()
+                    stopped = true
+                    break
+                } catch {
+                    lastErr = error.localizedDescription
+                    AudioServicesPlaySystemSound(1005)
+                    self.showToast("自动停泵指令未确认（第 \(attempt + 1) 次），正在重试！请准备按机身停止键！")
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                }
+            }
+            if stopped {
                 self.machine.log("安全自动停泵已确认：\(reason)")
-            } catch {
+            } else {
                 AudioServicesPlaySystemSound(1005)
-                self.showToast("自动停泵指令未确认完成：\(error.localizedDescription)。请按机身停止键！")
+                self.showToast("自动停泵连续 3 次未确认：\(lastErr)。请立即按咖啡机机身停止键！")
+                self.machine.log("自动停泵连续 3 次失败：\(reason) · \(lastErr)")
             }
             self.trackerStopInFlight = false
         }
@@ -1128,6 +1158,41 @@ final class AppModel: ObservableObject {
     func requestAIReview(for shot: ShotRecord) async -> String? {
         do { return try await ai.reviewShot(shot) }
         catch { showToast("AI 复盘失败：\(error.localizedDescription)"); return nil }
+    }
+
+    /// 自动复盘唯一收敛点：尊重「萃取后自动复盘」开关，同一杯严格去重且跳过 mock/短样本，失败不写脏 aiReview。
+    @discardableResult
+    func requestAutoReviewIfNeeded(for shot: ShotRecord) async -> String? {
+        guard settings.autoReviewAfterShot, ai.hasAPIKey, !shot.isMock, shot.samples.count >= 10 else { return nil }
+        guard shot.aiReview.isEmpty else { return nil }
+        guard !autoReviewAttemptedIDs.contains(shot.id), !reviewInFlightIDs.contains(shot.id) else { return nil }
+        autoReviewAttemptedIDs.insert(shot.id)
+        reviewInFlightIDs.insert(shot.id)
+        defer { reviewInFlightIDs.remove(shot.id) }
+        do {
+            let text = try await ai.reviewShot(shot)
+            guard !text.isEmpty else { return nil }
+            updateShotReview(id: shot.id, text: text)
+            return text
+        } catch {
+            machine.log("自动 AI 复盘失败（未自动重复扣费重试，可手动点复盘）：\(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    /// 手动点击复盘：显式用户动作允许重新生成，但仍通过 in-flight 去重拦截双击/多入口并发重复请求。
+    @discardableResult
+    func requestManualAIReview(for shot: ShotRecord) async -> String? {
+        guard ai.hasAPIKey else { showToast("请先在设置中配置 AI API Key"); return nil }
+        guard !reviewInFlightIDs.contains(shot.id) else { return nil }
+        reviewInFlightIDs.insert(shot.id)
+        defer { reviewInFlightIDs.remove(shot.id) }
+        if let text = await requestAIReview(for: shot), !text.isEmpty {
+            updateShotReview(id: shot.id, text: text)
+            autoReviewAttemptedIDs.insert(shot.id)
+            return text
+        }
+        return nil
     }
 
     private func r1(_ v: Double) -> Double { (v * 10).rounded() / 10 }

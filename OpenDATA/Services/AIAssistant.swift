@@ -344,7 +344,7 @@ final class AIAssistant: ObservableObject {
         let system = """
         你是温豆季 DATA-S 变压/变流意式曲线设计器。只输出严格 JSON（不要 Markdown 代码块），结构：
         {"name":"…","brewTempC":92,"finishKind":"weight","finishValue":36,"roastTag":"…","notes":"…","changeSummary":"本轮相对上轮的改动","reason":"为什么这样调","grindAdvice":"给用户的研磨建议","stages":[{"label":"预浸","duration":6,"priority":"pressure","pressure":3.0,"flow":0,"waitAfter":6},{"label":"主萃","duration":14,"priority":"flow","pressure":0,"flow":2.8,"waitAfter":0}]}
-        机器约束：1–12 段，每段 duration 为 1–60 秒整数；waitAfter 为 0–30 秒整数（最后一段系统自动写 0）；priority 只能是 pressure 或 flow；pressure 单位 bar 范围 0–\(maxP)，flow 单位 ml/s 范围 0–7.0；brewTempC 为 87–96 的整数（机型寄存器只接收整数水温）；目标液重 finishValue 一般 20–70g（不要超 120g）。
+        机器约束：1–12 段，每段 duration 为 1–60 秒整数；waitAfter 为 0–30 秒整数（最后一段系统自动写 0）；priority 只能是 pressure 或 flow；pressure 单位 bar 范围 0–\(maxP)，flow 单位 ml/s 范围 0–\(Int(ProfileCompiler.defaultMaxFlowMlS))；brewTempC 为 87–96 的整数（机型寄存器只接收整数水温）；目标液重 finishValue 一般 20–70g（不要超 120g）。
         设计原则：按豆子烘焙度、处理法、口味反馈个性化设计，不要机械套用固定三段模板；压力优先段的 flow 字段写 0，流量优先段的 pressure 字段写 0；浅烘水洗可更高水温与流控穿透，深烘与厌氧发酵宜低扰动并早收尾。单轮调整要克制（小步迭代防震荡），若上一把已好不要大改。这是两条互斥执行轴（pressure / flow）的原生定时阶段，不是手冲注水段数。
         \(app.machine.machineModel.isSinglePump ? "特别硬约束：当前连接 \(app.machine.machineModel.displayName) 为单泵机型，仅支持变压！所有 stages 的 priority 必须全部是 \"pressure\" 且 flow 写 0，严禁输出 priority=flow。" : "")
         """
@@ -362,8 +362,8 @@ final class AIAssistant: ObservableObject {
         let cleanData = extracted.data(using: .utf8) ?? data
         let json = try JSONValue.parse(cleanData)
         let rawProfile = try ProfileShareCodec.profile(from: json)
-        let sanitized = ProfileSanitizer.sanitize(rawProfile, maxPressure: maxP, maxFlow: 7.0).profile
-        let issues = ProfileCompiler.validationErrors(sanitized, maxPressure: maxP, maxFlow: 7.0)
+        let sanitized = ProfileSanitizer.sanitize(rawProfile, maxPressure: maxP, maxFlow: ProfileCompiler.defaultMaxFlowMlS).profile
+        let issues = ProfileCompiler.validationErrors(sanitized, maxPressure: maxP, maxFlow: ProfileCompiler.defaultMaxFlowMlS)
         guard issues.isEmpty else { throw DeepSeekError.badPayload("AI 曲线校验未过：\(issues.joined(separator: "；"))") }
         if let blocker = app.machine.capabilities.profileBlocker(sanitized) {
             throw DeepSeekError.badPayload("AI 曲线不适合当前机型：\(blocker)")

@@ -50,6 +50,12 @@ final class MachineManager: ObservableObject {
         WendougeeModelCapabilities(model: machineModel, firmwareVersion: firmwareVersion)
     }
 
+    private var lastLITAModeWord: Int = 2
+    private var usesLITAStageProtocol: Bool { machineModel.isLita && !isMockMode }
+    var supportsLiveFreeSession: Bool {
+        LITAControlPolicy.supportsLiveFreeSession(isLita: machineModel.isLita, isMock: isMockMode)
+    }
+
     func resolvedModel(for dev: DiscoveredMachine) -> (model: WendougeeMachineModel, isUncertain: Bool) {
         let uuidKey = "uuid:" + dev.id.uuidString
         let devKey = WendougeeMachineMemory.deviceKey(peripheralID: dev.id.uuidString, name: dev.name)
@@ -115,6 +121,10 @@ final class MachineManager: ObservableObject {
             let s = WendougeeMachineModel.suggested(peripheralID: peripheralID.uuidString, name: name, rememberedRaw: nil)
             model = s.model
             uncertain = s.isUncertain
+            if uncertain {
+                let last = WendougeeMachineMemory.lastModel()
+                if last.isLita { model = last }
+            }
         }
         applyActiveModel(model, uncertain: uncertain)
         currentConnectedDeviceKey = devKey
@@ -166,9 +176,9 @@ final class MachineManager: ObservableObject {
     var preDripCompensationProvider: (() -> Double)?
     var userMaxPressureProvider: (() -> Double)?
 
-    private var flowEstimator = PumpFlowEstimator(windowSec: 1.2, minSpanSec: 0.35)
+    private var flowEstimator = PumpFlowEstimator(windowSec: 0.7, minSpanSec: 0.25)
     private var manualLimitTask: Task<Void, Never>?
-    private var manualLimitController = DualLimitController(mode: .pressure, maxPressureBar: 10, maxFlowMlS: 8)
+    private var manualLimitController = DualLimitController(mode: .pressure, maxPressureBar: 10, maxFlowMlS: ProfileCompiler.defaultMaxFlowMlS)
     private var manualLimitLastSentVals: [Int]?
     private var manualLimitConsecutiveFails: Int = 0
     private var hostCurveTask: Task<Void, Never>?
@@ -412,6 +422,8 @@ final class MachineManager: ObservableObject {
         isReady = false
         isScanning = false
         errorBanner = nil
+        statusCoilReadMode = 0
+        lastLoggedStatusCoilMode = -1
         log("正在连接 \(peripheralID.uuidString.prefix(8))…")
         ble.connect(id: peripheralID)
     }
@@ -711,13 +723,69 @@ final class MachineManager: ObservableObject {
         return t
     }
 
+    private var statusCoilReadMode: Int = 0
+    private var lastLoggedStatusCoilMode: Int = -1
+
     @discardableResult
     func refreshStatusNow(isBackgroundPoll: Bool = false) async throws -> MachineRunStatus {
-        let req = try ModbusCodec.readCoils(address: WDG.statusCoilBase, count: WDG.statusCoilCount)
-        let resp = try await runModbus(req, expectedFC: 0x01, timeout: 0.45, allowRetry: false, label: "状态线圈 182", isBackgroundPoll: isBackgroundPoll)
-        let s = try ModbusCodec.parseRunStatus(resp)
+        let s = try await readRunStatusWithFallback(isBackgroundPoll: isBackgroundPoll)
         runStatus = s
         return s
+    }
+
+    /// 状态线圈多路自适应读取：182+24 在部分 LITA 固件上可能跨越未映射线圈报异常；
+    /// 依次回退 182+16（完整覆盖 byte0 与 coil 193 所在的 byte1 0x08 位）与官方夹具 182+7 / 193+8 两段读法。
+    private func readRunStatusWithFallback(isBackgroundPoll: Bool) async throws -> MachineRunStatus {
+        var order = [statusCoilReadMode, 0, 1, 2]
+        var seen = Set<Int>()
+        order = order.filter { seen.insert($0).inserted }
+        var lastError: Error = ModbusProtocolError.timeout("状态线圈读取超时")
+        for m in order {
+            do {
+                let s = try await readStatusWithMode(m, isBackgroundPoll: isBackgroundPoll)
+                statusCoilReadMode = m
+                if lastLoggedStatusCoilMode != m {
+                    lastLoggedStatusCoilMode = m
+                    if m != 0 {
+                        let desc = m == 1 ? "182+16 精简整段" : "官方夹具 182+7 / 193+8 分段读取"
+                        log("状态线圈自适应通道生效：\(desc)")
+                    }
+                }
+                return s
+            } catch {
+                lastError = error
+                continue
+            }
+        }
+        if statusCoilReadMode != 0 { statusCoilReadMode = 0 }
+        throw lastError
+    }
+
+    private func readStatusWithMode(_ mode: Int, isBackgroundPoll: Bool) async throws -> MachineRunStatus {
+        switch mode {
+        case 0:
+            let req = try ModbusCodec.readCoils(address: WDG.statusCoilBase, count: WDG.statusCoilCount)
+            let resp = try await runModbus(req, expectedFC: 0x01, timeout: 0.45, allowRetry: false, label: "状态线圈 182+24", isBackgroundPoll: isBackgroundPoll)
+            return try ModbusCodec.parseRunStatus(resp)
+        case 1:
+            let req = try ModbusCodec.readCoils(address: WDG.statusCoilBase, count: 16)
+            let resp = try await runModbus(req, expectedFC: 0x01, timeout: 0.45, allowRetry: false, label: "状态线圈 182+16", isBackgroundPoll: isBackgroundPoll)
+            let b = try ModbusCodec.coilBytes(resp)
+            guard b.count >= 2 else { throw ModbusProtocolError.invalidLength("182+16 线圈字节不足 \(b.count)") }
+            return ModbusCodec.parseRunStatusBytes(b0: Int(b[0]), b1: Int(b[1]))
+        default:
+            let reqA = try ModbusCodec.readCoils(address: 182, count: 7)
+            let respA = try await runModbus(reqA, expectedFC: 0x01, timeout: 0.45, allowRetry: false, label: "状态线圈 182+7", isBackgroundPoll: isBackgroundPoll)
+            let bytesA = try ModbusCodec.coilBytes(respA)
+            let reqB = try ModbusCodec.readCoils(address: 193, count: 8)
+            let respB = try await runModbus(reqB, expectedFC: 0x01, timeout: 0.45, allowRetry: false, label: "状态线圈 193+8", isBackgroundPoll: isBackgroundPoll)
+            let bytesB = try ModbusCodec.coilBytes(respB)
+            guard let b0 = bytesA.first, let c193 = bytesB.first else {
+                throw ModbusProtocolError.invalidLength("官方分段线圈字节为空")
+            }
+            let b1 = (Int(c193) & 0x01) << 3
+            return ModbusCodec.parseRunStatusBytes(b0: Int(b0), b1: b1)
+        }
     }
 
     @discardableResult
@@ -924,6 +992,58 @@ final class MachineManager: ObservableObject {
         log("写入冲泡目标温度 \(tempC)°C")
     }
 
+    /// 萃取前锅炉预热与温度达标硬门禁：
+    /// 1. 非 mock 下冲泡锅炉未开启直接抛错（绝不绕过锅炉检查开泵冷萃）；
+    /// 2. autoSetTemp（allowSetTarget）开启时严格写入目标水温 reg 9（写入失败直接抛错，不吞错）；
+    /// 3. 主动轮询遥测，直到实测冲泡水温新鲜且落在目标容差带内才返回（设定值相同也绝不跳过热平衡检查）；
+    /// 4. 超时或 Task 取消（用户点停止/离开页面）抛错，调用方在取消路径绝不继续开泵。
+    func ensureBrewTemperatureReady(targetC: Int,
+                                    toleranceC: Double,
+                                    allowSetTarget: Bool,
+                                    timeoutSec: Double = 180,
+                                    onProgress: (@MainActor (Double) -> Void)? = nil) async throws {
+        guard (75...105).contains(targetC) else {
+            throw ModbusProtocolError.invalidArgument("目标冲泡水温 \(targetC)°C 超出安全范围 75–105°C")
+        }
+        if isMockMode {
+            if allowSetTarget { config.brewTempTarget = targetC }
+            onProgress?(Double(targetC))
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            return
+        }
+        _ = try? await refreshConfig()
+        guard config.brewBoilerEnabled else {
+            throw ModbusProtocolError.deviceNotReady("冲泡锅炉未开启，已阻止冷萃；请先开启冲泡锅炉并等待水温升至 \(targetC)°C")
+        }
+        if allowSetTarget, config.brewTempTarget != targetC {
+            try await setBrewTemperature(targetC)
+        }
+        let tol = max(0.8, toleranceC)
+        let deadline = Date().addingTimeInterval(timeoutSec)
+        var consecutiveFailures = 0
+        while Date() < deadline {
+            try Task.checkCancellation()
+            do {
+                let t = try await readTelemetryNow()
+                consecutiveFailures = 0
+                onProgress?(t.brewTempC)
+                if t.brewTempC > 40, abs(t.brewTempC - Double(targetC)) <= tol {
+                    return
+                }
+                // 若水温远高于目标（如从高水温曲线切到低水温曲线，超温 3°C 以上），同样需回落到目标容差带
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                consecutiveFailures += 1
+                if consecutiveFailures >= 6 {
+                    throw ModbusProtocolError.deviceNotReady("预热过程中连续读取水温失败（蓝牙通信异常），已阻止开泵；请检查连接后重试")
+                }
+            }
+            try await Task.sleep(nanoseconds: 850_000_000)
+        }
+        throw ModbusProtocolError.deviceNotReady("等待水温达标超时（目标 \(targetC)°C ±\(String(format: "%.1f", tol))°C，当前 \(String(format: "%.1f", telemetry.brewTempC))°C），已阻止开泵")
+    }
+
     func setSteamTemperature(_ tempC: Int) async throws {
         guard (105...140).contains(tempC) else { throw ModbusProtocolError.invalidArgument("蒸汽温度范围 105–140°C") }
         if isMockMode { config.steamTempTarget = tempC; return }
@@ -1018,6 +1138,16 @@ final class MachineManager: ObservableObject {
                                 finishValue: 200, stages: [BrewStage(label: "手动", duration: Int(timeS.rounded()), priority: .pressure, pressure: pressureBar)])
             mockStartBrew(with: p, finishOverride: (.volume, max(80, pressureBar * 2 * timeS)))
             runStatus = .manual
+            return
+        }
+        if usesLITAStageProtocol {
+            let cur = try await refreshStatusNow()
+            guard cur == .idle else { throw ModbusProtocolError.deviceNotReady("机器当前为 \(cur.label)，不能启动手动萃取") }
+            try ensureBrewAllowedNow()
+            let tempC = config.brewTempTarget > 30 ? config.brewTempTarget : 93
+            let p = LITAControlPolicy.manualPressureProfile(timeS: timeS, pressureBar: pressureBar, brewTempC: tempC)
+            try await startProfileBrew(p)
+            log("LITA 手动定压已启动（原生曲线，coil 150 可控停止）")
             return
         }
         _ = try await refreshStatusNow()
@@ -1124,6 +1254,9 @@ final class MachineManager: ObservableObject {
     }
 
     func startFreeVariable(mode: StagePriority, target: Double, expectedStopGen: Int? = nil) async throws {
+        if usesLITAStageProtocol {
+            throw ModbusProtocolError.deviceNotReady(LITAControlPolicy.freehandUnsupportedMessage)
+        }
         if mode == .flow && !capabilities.supportsFlowControl {
             throw ModbusProtocolError.invalidArgument("\(machineModel.displayName) 为单泵机型，不支持变流手滑")
         }
@@ -1181,6 +1314,7 @@ final class MachineManager: ObservableObject {
     }
 
     func updateFreeVariableTarget(mode: StagePriority, target: Double) async throws {
+        if usesLITAStageProtocol { return }
         if mode == .flow && !capabilities.supportsFlowControl {
             throw ModbusProtocolError.invalidArgument("\(machineModel.displayName) 为单泵机型，不支持变流目标写入")
         }
@@ -1202,6 +1336,7 @@ final class MachineManager: ObservableObject {
 
     /// 非阻塞、可高频调用的实时滑杆入口（latest-wins 合并不积压 BLE 队列）
     func setFreeTargetLive(mode: StagePriority, target: Double, userMaxPressureBar: Double = 12.0, immediate: Bool = false) {
+        if usesLITAStageProtocol { return }
         if mode == .flow && !capabilities.supportsFlowControl {
             return
         }
@@ -1291,6 +1426,9 @@ final class MachineManager: ObservableObject {
 
     /// 一键平滑进入/接管/切换自由手滑会话（支持 idle 新启、freeVariable 换维度、profile/manual 曲线运行中手滑接管）
     func switchOrTakeOverToFreeSession(mode: StagePriority, target: Double, userMaxPressureBar: Double = 12.0) async throws {
+        if usesLITAStageProtocol {
+            throw ModbusProtocolError.deviceNotReady(LITAControlPolicy.freehandUnsupportedMessage)
+        }
         // 必须在改状态或停泵之前拦截：单泵机型任何变流接管请求直接拒绝，绝不停现有泵或发流量写帧
         if mode == .flow && !capabilities.supportsFlowControl {
             throw ModbusProtocolError.invalidArgument("\(machineModel.displayName) 为单泵机型，不支持切换/接管到变流")
@@ -1413,7 +1551,7 @@ final class MachineManager: ObservableObject {
         try await startFreeVariable(mode: mode, target: clamped, expectedStopGen: startStopGen)
 
         if freeTransitionToken != token || startStopGen != stopGeneration {
-            try? await stopBrewing()
+            await stopBrewingWithEscalation()
             throw ModbusProtocolError.cancelled("手滑接管已取消")
         }
         // 确认机身固件已切入自由模式（最多轮询约 1.0s），避免启动后立即滑杆被 idle 状态拦截
@@ -1423,7 +1561,7 @@ final class MachineManager: ObservableObject {
                 try? await Task.sleep(nanoseconds: 150_000_000)
             }
             if freeTransitionToken != token || startStopGen != stopGeneration {
-                try? await stopBrewing()
+                await stopBrewingWithEscalation()
                 throw ModbusProtocolError.cancelled("手滑接管已取消")
             }
             confirmed = ((try? await refreshStatusNow()) ?? .idle) == .freeVariable
@@ -1449,6 +1587,17 @@ final class MachineManager: ObservableObject {
     private func ensureBrewAllowedNow() throws {
         if effectiveErrorCode != 0 {
             throw ModbusProtocolError.deviceNotReady("存在缺水或故障报警（码 \(effectiveErrorCode)），已禁止启动水泵，请先处理报警")
+        }
+    }
+
+    /// 内部取消/安全回滚专用：停泵失败不再静默吞掉，升级回调到 AppModel 全局安全自动停泵重试并写日志。
+    private func stopBrewingWithEscalation() async {
+        do {
+            try await stopBrewing()
+        } catch {
+            let msg = "内部回滚停泵未确认：\(error.localizedDescription)，已升级全局安全停泵"
+            log(msg)
+            if let cb = onDualLimitSafetyStop { cb(msg) }
         }
     }
 
@@ -1491,12 +1640,59 @@ final class MachineManager: ObservableObject {
         throw ModbusProtocolError.deviceNotReady("停止后确认状态读取失败（蓝牙通信异常）；请立即观察机身，若仍在出水请按机身停止键")
     }
 
+    private func isLITAPumpActive() async throws -> Bool {
+        for _ in 0..<2 {
+            if let st = try? await refreshStatusNow() {
+                return st == .profile || st == .freeVariable || st == .manual
+            }
+        }
+        throw ModbusProtocolError.deviceNotReady("停止后确认状态读取失败（蓝牙通信异常）；请立即观察机身，若仍在出水请按机身停止键")
+    }
+
+    private func stopLITAWithCoil150() async throws {
+        var s: MachineRunStatus = .unknown
+        for _ in 0..<2 {
+            if let st = try? await refreshStatusNow() { s = st; break }
+        }
+        guard s != .unknown else {
+            log("LITA 停止请求：连续读取机身实时状态失败，为防误启动泵未发送 toggle 脉冲")
+            throw ModbusProtocolError.deviceNotReady("无法确认机身当前状态（蓝牙无响应），为防止误开泵未发送停止信号；请立即按咖啡机机身停止键！")
+        }
+        switch s {
+        case .profile, .freeVariable, .manual:
+            try await pulseCoil(WDG.coilProfileToggle)
+            if try await isLITAPumpActive() {
+                try await Task.sleep(nanoseconds: 200_000_000)
+                if try await isLITAPumpActive() {
+                    try await pulseCoil(WDG.coilProfileToggle)
+                    if try await isLITAPumpActive() {
+                        throw ModbusProtocolError.deviceNotReady("LITA 停止脉冲已发送但机身仍在运行，请立即按机身停止键！")
+                    }
+                }
+            }
+            log("LITA 停泵已确认（coil 150 退出，已实时读取确认）")
+        case .cleaning:
+            try await pulseCoil(WDG.coilCleaningToggle)
+            _ = try? await refreshStatusNow()
+            log("已发送 LITA 清洁停止脉冲（155）")
+        case .idle:
+            log("LITA 停止请求到达时已是待机，未发送脉冲（防误开泵）")
+        default:
+            log("LITA 停止请求：机身处于「\(s.label)」，未盲目发送 toggle 脉冲")
+            throw ModbusProtocolError.deviceNotReady("机身当前处于「\(s.label)」状态，请按咖啡机机身上的出水/停止按键停止水流")
+        }
+    }
+
     private func stopBrewingInternal() async throws {
         if isMockMode {
             if mockBrewStart != nil { finishMockBrew() }
             else if runStatus == .cleaning { runStatus = .idle }
             else { runStatus = .idle; mockPressure = 0 }
             log("演示：执行停止萃取")
+            return
+        }
+        if usesLITAStageProtocol {
+            try await stopLITAWithCoil150()
             return
         }
         // 关键安全点：停止开关全部是 toggle 线圈。绝不能在状态读取失败时凭旧缓存发脉冲（会把已停的泵启动）。
@@ -1573,13 +1769,13 @@ final class MachineManager: ObservableObject {
 
     func uploadProfile(_ profile: BrewProfile, isBinding: Bool = false,
                        finishOverride: (kind: FinishKind, value: Double)? = nil) async throws -> Bool {
-        if isBinding, DualCurveRouter.plan(for: profile, supportsFlowControl: capabilities.supportsFlowControl).usesHostExecution {
+        if isBinding, DualCurveRouter.plan(for: profile, supportsFlowControl: capabilities.supportsFlowControl, supportsLiveFreeSession: supportsLiveFreeSession).usesHostExecution {
             throw ModbusProtocolError.invalidArgument("含限幅的托管曲线需由 App 实时执行，不能绑定到机身按键离线运行（机身按键只执行机身寄存器段表，不含 App 限幅）。如需绑定按键，请把各段非主控值设为 0 另存为纯单目标曲线。")
         }
         if let blocker = capabilities.profileBlocker(profile) {
             throw ModbusProtocolError.invalidArgument(blocker)
         }
-        let issues = ProfileCompiler.validationErrors(profile, maxPressure: 12, maxFlow: 10)
+        let issues = ProfileCompiler.validationErrors(profile, maxPressure: 12, maxFlow: ProfileCompiler.defaultMaxFlowMlS)
         guard issues.isEmpty else { throw ModbusProtocolError.invalidArgument(issues.joined(separator: "；")) }
 
         if isMockMode {
@@ -1598,7 +1794,12 @@ final class MachineManager: ObservableObject {
         guard runStatus == .idle else { throw ModbusProtocolError.deviceNotReady("机器正在 \(runStatus.label)，请先停止再写入曲线") }
 
         let plan = try ProfileCompiler.buildPlan(profile: profile, isBinding: isBinding,
-                                                 format: effectiveFormat, finishOverride: finishOverride)
+                                                 format: effectiveFormat, finishOverride: finishOverride,
+                                                 isLita: usesLITAStageProtocol)
+        if usesLITAStageProtocol {
+            let wKind = finishOverride?.kind ?? profile.finishKind
+            lastLITAModeWord = LITAControlPolicy.stageRealMode(isWeight: wKind == .weight, isLita: true)
+        }
         lastUploadVerified = false
         lastUploadSummary = "正在写入 \(plan.format.label)…"
         log("下发曲线「\(profile.name)」到基址 \(plan.base)，格式 \(plan.format.rawValue)")
@@ -1650,51 +1851,44 @@ final class MachineManager: ObservableObject {
     /// 工作槽已上传后的启动点动。只发送一次脉冲，绝不因超时盲目重发开关。
     @discardableResult
     func triggerUploadedProfileStart() async throws -> Bool {
-        guard let readyProfile = uploadedWorkingProfile else {
-            throw ModbusProtocolError.deviceNotReady("尚未下发曲线到工作槽")
+        if usesLITAStageProtocol {
+            // 严格对齐 LitaLite 在 LITA-BA 实测的官方激活序列：先 FC06 写 reg 87 ← real_mode，紧接 coil 150 按放
+            try await writeSingle(WDG.profileModeRegister, value: lastLITAModeWord)
+            try await Task.sleep(nanoseconds: 40_000_000)
         }
-        if let blocker = capabilities.profileBlocker(readyProfile) {
-            throw ModbusProtocolError.invalidArgument(blocker)
-        }
-        if isMockMode {
-            guard let p = uploadedWorkingProfile else { return false }
-            try ensureIdleForAction()
-            mockStartBrew(with: p, finishOverride: mockFinishOverride)
-            return true
-        }
-        _ = try await refreshStatusNow()
-        guard runStatus == .idle else {
-            throw ModbusProtocolError.deviceNotReady("启动前状态变为 \(runStatus.label)，已取消本次启动")
-        }
-        try ensureBrewAllowedNow()
         try await pulseCoil(WDG.coilProfileToggle)
-        log("已发送曲线启动点动脉冲（150），等待机器进入萃取…")
-
-        for _ in 0..<11 {
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            if let st = try? await refreshStatusNow(), st == .profile || st == .freeVariable {
-                log("已确认进入萃取（状态 \(runStatus.label)，压力 \(String(format: "%.1f", telemetry.pressureBar)) bar）")
-                return true
+        let maxTicks = usesLITAStageProtocol ? 32 : 11
+        for i in 0..<maxTicks {
+            if i > 0 { try? await Task.sleep(nanoseconds: 150_000_000) }
+            if let st = try? await refreshStatusNow(), st == .profile || st == .freeVariable { return true }
+            if usesLITAStageProtocol {
+                if let t = try? await readTelemetryNow(), t.pressureBar >= 0.5 || t.volumeMl >= 3 { return true }
             }
         }
-        log("启动脉冲已发，但 3.3s 内未读到 Profile 状态位；未重复点动，请观察机器实际状态")
         return false
     }
 
     func startProfileBrew(_ profile: BrewProfile) async throws {
-        let plan = DualCurveRouter.plan(for: profile, supportsFlowControl: capabilities.supportsFlowControl)
+        if !isMockMode, !config.brewBoilerEnabled {
+            throw ModbusProtocolError.deviceNotReady("冲泡锅炉未开启，已阻止开泵冷萃；请先开启冲泡锅炉并等待水温达标")
+        }
+        let plan = DualCurveRouter.plan(for: profile, supportsFlowControl: capabilities.supportsFlowControl, supportsLiveFreeSession: supportsLiveFreeSession)
         if case .hostLimited(let primary) = plan {
             let maxP = userMaxPressureProvider?() ?? 12.0
             try await startHostedCurveBrew(profile: profile, primaryMode: primary, userMaxPressureBar: maxP)
             return
         }
         if case .nativeMixedLimitsIgnored = plan {
-            log("「\(profile.name)」主控方向混排：走机身原生分段交替执行（段间机身自动切压力/流量优先），限幅值不参与运行")
+            if supportsLiveFreeSession {
+                log("「\(profile.name)」主控方向混排：走机身原生分段交替执行（段间机身自动切压力/流量优先），限幅值不参与运行")
+            } else {
+                log("「\(profile.name)」LITA 原生分段执行：机身按段表目标自动运行（LITA 不使用 App 实时限幅外环）")
+            }
         }
         _ = try await uploadProfile(profile, isBinding: false)
         let confirmed = try await triggerUploadedProfileStart()
         if !confirmed {
-            throw ModbusProtocolError.deviceNotReady("启动脉冲已发送但 3.3 秒内未读到萃取状态；为防止误触开关未重复点动，请确认机身状态（若正在出水请立即按停止）")
+            throw ModbusProtocolError.deviceNotReady("启动脉冲已发送但在确认窗口内未读到萃取状态；为防止误触开关未重复点动，请确认机身状态（若正在出水请立即按停止）")
         }
     }
 
@@ -1708,6 +1902,15 @@ final class MachineManager: ObservableObject {
             }
         }
         if !isMockMode {
+            if usesLITAStageProtocol {
+                // LITA 工作/按键槽位直接写入对应槽基址（2048/2560），不使用 DATA-S 的 reg 30 绑定标志；回读槽头确认已落槽
+                let expectedW0 = (profile.finishKind == .weight) ? 0 : 1
+                if let v = try? await readSingleRegister(WDG.profileBoundBase) {
+                    guard v == expectedW0 else { throw ModbusProtocolError.verificationFailed("LITA 绑定槽头读回异常：\(v)") }
+                }
+                log("LITA 曲线已写入按键槽基址 \(WDG.profileBoundBase)（开机启动请按对应实体键或在 App 内启动）")
+                return
+            }
             // 写入后读回绑定寄存器确认
             if let v = try? await readSingleRegister(WDG.bindProfileRegister) {
                 guard v == 1 else { throw ModbusProtocolError.verificationFailed("绑定寄存器 \(WDG.bindProfileRegister) 读回 \(v)") }
@@ -1934,7 +2137,7 @@ final class MachineManager: ObservableObject {
         if let cb = onDualLimitSafetyStop {
             cb(reason)
         } else {
-            Task { @MainActor [weak self] in try? await self?.stopBrewing() }
+            Task { @MainActor [weak self] in await self?.stopBrewingWithEscalation() }
         }
     }
 
@@ -1966,7 +2169,7 @@ final class MachineManager: ObservableObject {
         manualLimitConsecutiveFails = 0
         let userMaxP = userMaxPressureProvider?() ?? 12.0
         let initialCap = freeSessionMode == .pressure ? telemetry.pressureBar : max(telemetry.pressureBar > 0 ? telemetry.pressureBar : 0.5, 0.5)
-        manualLimitController = DualLimitController(mode: freeSessionMode, maxPressureBar: userMaxP, maxFlowMlS: 8.0)
+        manualLimitController = DualLimitController(mode: freeSessionMode, maxPressureBar: userMaxP, maxFlowMlS: ProfileCompiler.defaultMaxFlowMlS)
         manualLimitController.reset(initialCap: manualLimitController.mode == .pressure ? initialCap : max(1.0, freeTargetFlow * 0.4))
         isManualLimitRunning = true
 
@@ -1992,7 +2195,7 @@ final class MachineManager: ObservableObject {
                 let mode = self.freeSessionMode
                 let userTarget = mode == .pressure ? self.freeTargetPressure : self.freeTargetFlow
                 // 定压限流上限为流量上限(ml/s)；定流限压上限为压力上限(bar)
-                let appliedLimit = mode == .pressure ? min(8.0, max(0.3, self.freeFlowLimitMlS)) : min(userMaxP, max(2.0, self.freePressureLimitBar))
+                let appliedLimit = mode == .pressure ? min(ProfileCompiler.defaultMaxFlowMlS, max(0.3, self.freeFlowLimitMlS)) : min(userMaxP, max(2.0, self.freePressureLimitBar))
                 let cmd = self.manualLimitController.tick(mainTarget: userTarget, limitTarget: appliedLimit,
                                                           measuredPressureBar: self.telemetry.pressureBar,
                                                           measuredFlowMlS: self.estimatedFlowMlS,
@@ -2041,13 +2244,16 @@ final class MachineManager: ObservableObject {
     // MARK: 托管曲线启动与执行循环
 
     private func startHostedCurveBrew(profile: BrewProfile, primaryMode: StagePriority, userMaxPressureBar: Double) async throws {
+        guard supportsLiveFreeSession else {
+            throw ModbusProtocolError.deviceNotReady(LITAControlPolicy.freehandUnsupportedMessage)
+        }
         if let blocker = capabilities.profileBlocker(profile) {
             throw ModbusProtocolError.invalidArgument(blocker)
         }
         if primaryMode == .flow && !capabilities.supportsFlowControl {
             throw ModbusProtocolError.invalidArgument("\(machineModel.displayName) 为单泵机型，不支持流量主控托管曲线")
         }
-        let issues = ProfileCompiler.validationErrors(profile, maxPressure: userMaxPressureBar, maxFlow: 8.0)
+        let issues = ProfileCompiler.validationErrors(profile, maxPressure: userMaxPressureBar, maxFlow: ProfileCompiler.defaultMaxFlowMlS)
         guard issues.isEmpty else { throw ModbusProtocolError.invalidArgument(issues.joined(separator: "；")) }
 
         // 先清理上一轮托管/手滑状态并确保停止完成
@@ -2056,7 +2262,7 @@ final class MachineManager: ObservableObject {
         manualLimitTask?.cancel()
         manualLimitTask = nil
         if runStatus != .idle {
-            try? await stopBrewing()
+            await stopBrewingWithEscalation()
         }
         _ = try? await refreshStatusNow()
         guard runStatus == .idle else {
@@ -2074,11 +2280,11 @@ final class MachineManager: ObservableObject {
             confirmed = ((try? await refreshStatusNow()) ?? .idle) == .freeVariable
         }
         guard confirmed else {
-            try? await stopBrewing()
+            await stopBrewingWithEscalation()
             throw ModbusProtocolError.deviceNotReady("进入自由模式未确认成功（当前 \(runStatus.label)），已取消托管曲线启动")
         }
         guard startGen == stopGeneration else {
-            try? await stopBrewing()
+            await stopBrewingWithEscalation()
             throw ModbusProtocolError.cancelled("托管曲线启动已被停止请求取消")
         }
 
@@ -2117,7 +2323,7 @@ final class MachineManager: ObservableObject {
                                     userMaxPressureBar: Double,
                                     generation gen: Int,
                                     startedAt: Date) async {
-        var limiter = DualLimitController(mode: primaryMode, maxPressureBar: userMaxPressureBar, maxFlowMlS: 8.0)
+        var limiter = DualLimitController(mode: primaryMode, maxPressureBar: userMaxPressureBar, maxFlowMlS: ProfileCompiler.defaultMaxFlowMlS)
         limiter.reset(initialCap: primaryMode == .pressure ? telemetry.pressureBar : 0.5)
 
         var lastSentVals: [Int]? = nil

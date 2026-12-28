@@ -8,6 +8,7 @@ import Foundation
 public struct PumpFlowEstimator {
     public var windowSec: TimeInterval
     public var minSpanSec: TimeInterval
+    private let emaTauSec: Double
     public private(set) var latestEstimateMlS: Double = 0
 
     private var points: [(t: TimeInterval, v: Double)] = []
@@ -17,9 +18,13 @@ public struct PumpFlowEstimator {
     private var hasEstimate: Bool = false
     private var unwrappedBase: Double = 0
 
-    public init(windowSec: TimeInterval = 1.2, minSpanSec: TimeInterval = 0.35) {
-        self.windowSec = max(0.6, windowSec)
-        self.minSpanSec = max(0.2, minSpanSec)
+    public init(windowSec: TimeInterval = 0.7, minSpanSec: TimeInterval = 0.25) {
+        let w = max(0.6, windowSec)
+        self.windowSec = w
+        self.minSpanSec = min(max(0.15, minSpanSec), w)
+        // OLS 窗口群延迟约为 windowSec/2；EMA 时间常数随窗口自适应（默认 0.7s 窗口对应 0.154s），
+        // 将流量信号链理论滤波滞后从约 0.88s 降到约 0.5s，避免限流外环用过期流量做补偿。
+        self.emaTauSec = min(0.28, max(0.13, w * 0.22))
     }
 
     public mutating func reset() {
@@ -85,7 +90,7 @@ public struct PumpFlowEstimator {
             hasEstimate = true
         } else {
             let dtEst = max(0.01, min(0.5, last.t - (lastEstimateTime ?? (last.t - 0.1))))
-            let alpha = 1.0 - exp(-dtEst / 0.28)
+            let alpha = 1.0 - exp(-dtEst / emaTauSec)
             latestEstimateMlS = alpha * rawSlope + (1.0 - alpha) * latestEstimateMlS
         }
         lastEstimateTime = last.t
@@ -122,7 +127,7 @@ public struct DualLimitController: Equatable {
     public private(set) var pressureEma: Double? = nil
     private var lastTickAt: TimeInterval? = nil
 
-    public init(mode: StagePriority, maxPressureBar: Double = 12.0, maxFlowMlS: Double = 8.0) {
+    public init(mode: StagePriority, maxPressureBar: Double = 12.0, maxFlowMlS: Double = ProfileCompiler.defaultMaxFlowMlS) {
         self.mode = mode
         self.maxPressureBar = FreehandLiveLogic.maxPressureLimit(userMaxPressureBar: maxPressureBar)
         self.maxFlowMlS = FreehandLiveLogic.maxFlowLimit(userMaxFlowMlS: maxFlowMlS)
@@ -249,10 +254,12 @@ public enum DualCurveRouter {
         limitValue(for: stage) >= minimumLimitValue
     }
 
-    public static func plan(for profile: BrewProfile, supportsFlowControl: Bool = true) -> CurveExecutionPlan {
+    public static func plan(for profile: BrewProfile, supportsFlowControl: Bool = true, supportsLiveFreeSession: Bool = true) -> CurveExecutionPlan {
         guard isNormalStageProfile(profile) else { return .nativeSingle }
         let hasLimit = profile.stages.contains { stageHasLimit($0) }
         guard hasLimit else { return .nativeSingle }
+        // LITA 不支持 1419 实时自由会话外环：限幅不启动 App 托管，回落为机身原生分段执行。
+        guard supportsLiveFreeSession else { return .nativeMixedLimitsIgnored }
 
         let priorities = Set(profile.stages.map { $0.priority })
         guard priorities.count == 1, let primary = profile.stages.first?.priority else {
@@ -265,7 +272,8 @@ public enum DualCurveRouter {
     }
 
     /// 短标签（用于曲线库卡片角标/详情顶部横幅）
-    public static func executionBadge(_ plan: CurveExecutionPlan) -> (text: String, detail: String)? {
+    public static func executionBadge(_ plan: CurveExecutionPlan, supportsLiveFreeSession: Bool = true) -> (text: String, detail: String)? {
+        if !supportsLiveFreeSession, case .nativeMixedLimitsIgnored = plan { return nil }
         switch plan {
         case .nativeSingle:
             return nil

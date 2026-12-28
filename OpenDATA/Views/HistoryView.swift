@@ -171,7 +171,7 @@ struct ShotDetailView: View {
                                 Spacer()
                                 Button(s.aiReview.isEmpty ? "生成复盘" : "重新生成") {
                                     aiBusy = true
-                                    Task { _ = await model.requestAIReview(for: s); aiBusy = false }
+                                    Task { _ = await model.requestManualAIReview(for: s); aiBusy = false }
                                 }.font(.caption.bold()).disabled(aiBusy || !model.ai.hasAPIKey)
                             }
                             if aiBusy { ProgressView() }
@@ -361,6 +361,9 @@ struct ShotCompareSheet: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
 
+    @State private var cursorTime: Double? = nil
+    @State private var plotWidth: CGFloat = 320
+
     private var a: ShotRecord? { model.shots.first(where: { $0.id == shotIDA }) }
     private var b: ShotRecord? { model.shots.first(where: { $0.id == shotIDB }) }
 
@@ -377,7 +380,37 @@ struct ShotCompareSheet: View {
                         }
                     }
                     if let a, let b {
-                        CurveChartView(profile: a.profileSnapshot, samples: a.samples, showTargets: false, showWeight: true, compact: false, height: 220, overlayProfile: b.profileSnapshot)
+                        CurveChartView(profile: a.profileSnapshot, samples: a.samples, showTargets: false, showWeight: true, compact: false, height: 220, compareSamples: b.samples, compareCursorTime: cursorTime)
+                            .background(GeometryReader { geo in
+                                Color.clear
+                                    .onAppear { plotWidth = geo.size.width }
+                                    .onChange(of: geo.size.width) { plotWidth = $0 }
+                            })
+                            .contentShape(Rectangle())
+                            .gesture(DragGesture(minimumDistance: 0).onChanged { g in
+                                let maxT = max(a.samples.last?.time ?? 0, b.samples.last?.time ?? 0, 10) * 1.04
+                                let frac = Double((g.location.x - 26) / max(20, plotWidth - 50))
+                                cursorTime = min(maxT, max(0, frac * maxT))
+                            })
+                        Text("蓝线＝杯 A 压力 · 橙实线＝杯 B 压力 · 绿线＝A 液重 · 橙虚线＝B 液重（按住拖动对齐同一秒）")
+                            .font(.caption2).foregroundStyle(Theme.adaptiveMuted)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if let ct = cursorTime {
+                            compareCursorCard(a: a, b: b, t: ct)
+                        }
+                        let d = ShotDeltaSummary.between(a, b)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("差值汇总（B − A）").font(.subheadline.bold())
+                            HStack(spacing: 10) {
+                                deltaBox("Δ 液重", String(format: "%+.1f g", d.deltaYieldG))
+                                deltaBox("Δ 时长", String(format: "%+.1f s", d.deltaDurationS))
+                            }
+                            HStack(spacing: 10) {
+                                deltaBox("Δ 峰值压力", String(format: "%+.2f bar", d.deltaPeakPressure))
+                                deltaBox("Δ 平均压力", String(format: "%+.2f bar", d.deltaAvgPressure))
+                            }
+                        }
+                        .padding(12).frame(maxWidth: .infinity, alignment: .leading).cardStyle()
                         HStack(spacing: 12) {
                             compareCol("杯 A", a)
                             compareCol("杯 B", b)
@@ -394,6 +427,49 @@ struct ShotCompareSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("关闭") { dismiss() } } }
         }
+    }
+
+    private func sampleAt(_ t: Double, in arr: [BrewSample]) -> BrewSample? {
+        guard let first = arr.first, let last = arr.last else { return nil }
+        if t <= first.time { return first }
+        if t >= last.time { return last }
+        for i in 1..<arr.count where arr[i].time >= t {
+            let s0 = arr[i - 1], s1 = arr[i]
+            let span = s1.time - s0.time
+            if span <= 0.0001 { return s1 }
+            let r = (t - s0.time) / span
+            var out = s0
+            out.time = t
+            out.pressure = s0.pressure + (s1.pressure - s0.pressure) * r
+            out.flow = s0.flow + (s1.flow - s0.flow) * r
+            out.weight = s0.weight + (s1.weight - s0.weight) * r
+            out.temp = s0.temp + (s1.temp - s0.temp) * r
+            out.volume = s0.volume + (s1.volume - s0.volume) * r
+            return out
+        }
+        return last
+    }
+
+    private func compareCursorCard(a: ShotRecord, b: ShotRecord, t: Double) -> some View {
+        let sa = sampleAt(t, in: a.samples)
+        let sb = sampleAt(t, in: b.samples)
+        let pa = sa?.pressure ?? 0, pb = sb?.pressure ?? 0
+        let wa = sa?.weight ?? 0, wb = sb?.weight ?? 0
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(String(format: "游标对齐 t = %.1fs（松手保留，重新拖动更新）", t)).font(.caption.bold())
+            Text(String(format: "A：%.2f bar / %.1f g    B：%.2f bar / %.1f g", pa, wa, pb, wb)).font(.caption.monospacedDigit())
+            Text(String(format: "此刻差值：压力 %+.2f bar · 液重 %+.1f g", pb - pa, wb - wa)).font(.caption.monospacedDigit()).foregroundStyle(Theme.adaptiveMuted)
+        }
+        .padding(10).frame(maxWidth: .infinity, alignment: .leading).cardStyle()
+    }
+
+    private func deltaBox(_ title: String, _ val: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption2).foregroundStyle(Theme.adaptiveMuted)
+            Text(val).font(.subheadline.bold().monospacedDigit())
+        }
+        .padding(8).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.softCard).clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     private func compareCol(_ title: String, _ s: ShotRecord) -> some View {

@@ -6,6 +6,8 @@ import OpenDATACore
 /// 安全红线：用户停止或机身停泵后绝不自动重新开泵；流量计长时间无响应自动停泵熔断。
 @MainActor
 final class PourOverSEQRunner: ObservableObject {
+    /// 停泵连续未确认时的外部升级回调（由 AppModel 注入提示与全局兜底停泵）。
+    var onStopFailure: ((String) -> Void)? = nil
     @Published private(set) var isRunning = false
     @Published private(set) var isResting = false
     @Published private(set) var isCompleted = false
@@ -67,8 +69,16 @@ final class PourOverSEQRunner: ObservableObject {
             self.errorText = "机器自动手冲需要先连接咖啡机（也可切换到「手动壶冲引导」使用）"
             return
         }
+        if mode == "machine" && !machine.supportsLiveFreeSession {
+            self.errorText = LITAControlPolicy.seqAutoUnsupportedMessage
+            return
+        }
         if mode == "machine" && !machine.capabilities.supportsFlowControl {
             self.errorText = "\(machine.machineModel.displayName) 为单泵机型，不支持机器变流自动手冲，请切换到「手动壶冲引导」"
+            return
+        }
+        if mode == "machine" && !machine.isMockMode && !machine.config.brewBoilerEnabled {
+            self.errorText = "冲泡锅炉未开启：机器自动手冲需先开启冲泡锅炉并预热（不会开泵冷萃）"
             return
         }
 
@@ -92,13 +102,38 @@ final class PourOverSEQRunner: ObservableObject {
         isResting = false
         if wasActive && !cancelOnly {
             if mode == "machine", let m = machine {
-                Task { @MainActor in
-                    m.setFreeTargetLive(mode: .flow, target: 0, immediate: true)
-                    try? await m.stopBrewing()
+                statusText = "正在确认停泵…"
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    _ = await self.stopMachinePumpConfirmed(m, context: "手动停止 SEQ")
+                    if !self.isRunning && self.errorText == nil {
+                        self.statusText = "已手动停止手冲 SEQ"
+                    }
                 }
+            } else {
+                statusText = "已手动停止手冲 SEQ"
             }
-            statusText = "已手动停止手冲 SEQ"
         }
+    }
+
+    /// 带 3 次确认重试的停泵；全部失败时给出显著错误提示并触发 onStopFailure 全局兜底，绝不静默吞错。
+    @discardableResult
+    private func stopMachinePumpConfirmed(_ m: MachineManager, context: String) async -> Bool {
+        m.setFreeTargetLive(mode: .flow, target: 0, immediate: true)
+        var lastErr: String = ""
+        for _ in 0..<3 {
+            do {
+                try await m.stopBrewing()
+                return true
+            } catch {
+                lastErr = error.localizedDescription
+            }
+        }
+        let msg = "\(context)：停泵指令 3 次未确认（\(lastErr)）！请立即按咖啡机机身停止键或首页红色停止按钮！"
+        errorText = msg
+        statusText = msg
+        onStopFailure?(msg)
+        return false
     }
 
     /// 手动推进：注水阶段提前结束本段进水，浸泡阶段立即结束浸泡进入下一段。
@@ -132,8 +167,40 @@ final class PourOverSEQRunner: ObservableObject {
             let targetMl = Double(step.volumeMl)
             let flow = min(10.0, max(1.0, step.flowMlS))
 
-            // 设水温（机身物理温差已限制 <=5°C）
-            try? await machine.setBrewTemperature(currentTempC)
+            // 设水温并做安全确认：首段必须等锅炉实测水温达标才开泵；后续段写温失败立即安全停泵，绝不吞错继续冲煮。
+            if idx == 0 {
+                do {
+                    try await machine.ensureBrewTemperatureReady(targetC: currentTempC, toleranceC: 2.5, allowSetTarget: true, timeoutSec: 120) { [weak self] cur in
+                        self?.statusText = String(format: "预热锅炉至 %d°C（当前 %.1f°C）…", currentTempC, cur)
+                    }
+                } catch {
+                    isRunning = false
+                    isResting = false
+                    if Task.isCancelled || userRequestedStop { return }
+                    errorText = "预热未达标，已取消开泵：\(error.localizedDescription)"
+                    return
+                }
+            } else {
+                do {
+                    try await machine.setBrewTemperature(currentTempC)
+                } catch {
+                    let ctx = "第 \(idx + 1) 段水温设定失败停泵"
+                    errorText = "设定第 \(idx + 1) 段水温失败：\(error.localizedDescription)"
+                    await stopMachinePumpConfirmed(machine, context: ctx)
+                    isRunning = false
+                    isResting = false
+                    return
+                }
+                if !Task.isCancelled && !userRequestedStop, abs(machine.telemetry.brewTempC - Double(currentTempC)) > 3.0 {
+                    let settleDeadline = Date().addingTimeInterval(15)
+                    while !Task.isCancelled && !userRequestedStop, Date() < settleDeadline {
+                        if BrewSafetyPolicy.heatReady(telemetryTempC: machine.telemetry.brewTempC, targetTempC: Double(currentTempC), toleranceC: 2.5) { break }
+                        statusText = String(format: "等待水温接近 %d°C（当前 %.1f°C）…", currentTempC, machine.telemetry.brewTempC)
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                    }
+                }
+            }
+            if Task.isCancelled || userRequestedStop { return }
 
             // 进入/保持在自由变流模式（绝不在用户已停止的情况下重启泵）
             if machine.runStatus != .freeVariable {
@@ -181,9 +248,9 @@ final class PourOverSEQRunner: ObservableObject {
                 let elapsed = Date().timeIntervalSince(stageStart)
                 // 超时熔断：流量计故障或水路堵塞导致迟迟不达目标水量，立即停泵防超萃/溢出
                 if elapsed > maxStageSeconds && delivered < targetMl * 0.85 {
-                    machine.setFreeTargetLive(mode: .flow, target: 0, immediate: true)
-                    try? await machine.stopBrewing()
-                    errorText = "第 \(idx + 1) 段超过安全时限仍未达到目标水量（可能流量计异常或水箱缺水），已自动停泵保护！"
+                    let fuseMsg = "第 \(idx + 1) 段超过安全时限仍未达到目标水量（可能流量计异常或水箱缺水），已触发自动停泵保护！"
+                    errorText = fuseMsg
+                    _ = await stopMachinePumpConfirmed(machine, context: "超时熔断停泵")
                     isRunning = false
                     isResting = false
                     return
@@ -205,6 +272,12 @@ final class PourOverSEQRunner: ObservableObject {
                 isResting = true
                 skipFlag = false
                 machine.setFreeTargetLive(mode: .flow, target: 0.0, immediate: true)
+                // HOYI 式主动超前升温在 DATA-S 上的正确实现：利用浸泡窗口提前写入下一目标水温 reg 9，让机身自身 PID 在浸泡期升温；
+                // 下一循环段首仍有严格 setBrewTemperature do/catch 与温度逼近检查，写温失败绝不开泵。
+                let nextTempForPreheat = steps[idx + 1].temperatureC
+                if abs(machine.config.brewTempTarget - nextTempForPreheat) >= 1 {
+                    try? await machine.setBrewTemperature(nextTempForPreheat)
+                }
                 let restEnd = Date().addingTimeInterval(Double(rest))
                 remainingRestSeconds = rest
                 statusText = "浸泡中 · 第 \(idx + 1) 段后休息 \(rest)s（下一段 \(steps[idx + 1].temperatureC)°C）"
@@ -222,12 +295,13 @@ final class PourOverSEQRunner: ObservableObject {
         }
 
         guard !Task.isCancelled else { return }
-        machine.setFreeTargetLive(mode: .flow, target: 0, immediate: true)
-        try? await machine.stopBrewing()
+        let ok = await stopMachinePumpConfirmed(machine, context: "手冲 SEQ 结束停泵")
         isRunning = false
         isResting = false
-        isCompleted = true
-        statusText = "手冲 SEQ 已完成 ✓ 共注水约 \(Int(totalDeliveredMl.rounded())) ml"
+        if ok {
+            isCompleted = true
+            statusText = "手冲 SEQ 已完成 ✓ 共注水约 \(Int(totalDeliveredMl.rounded())) ml"
+        }
     }
 
     private func runGuideSequence() async {

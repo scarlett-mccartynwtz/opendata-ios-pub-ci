@@ -41,11 +41,13 @@ struct BrewPreparationSheet: View {
     }
 
     private var blockingErrors: [SafetyCheck] {
-        checks.filter { c in
-            if c.passed || !c.blocking { return false }
-            if autoSetTemp && (c.title.contains("锅炉") || c.title.contains("温度") || c.title.contains("水温")) { return false }
-            return true
-        }
+        BrewSafetyPolicy.blockingIssues(from: checks, autoSetTemp: autoSetTemp,
+                                        boilerEnabled: machine.config.brewBoilerEnabled || machine.isMockMode,
+                                        machineTargetTempC: machine.config.brewTempTarget,
+                                        profileTempC: profile.brewTempC,
+                                        actualTempC: machine.telemetry.brewTempC,
+                                        toleranceC: model.settings.brewTempTolerance,
+                                        machineExecutesNativeStop: machine.machineModel.isLita)
     }
 
     var body: some View {
@@ -143,9 +145,10 @@ struct BrewPreparationSheet: View {
         stageText = "准备中"
         Task { @MainActor in
             do {
-                if autoSetTemp && machine.config.brewTempTarget != profile.brewTempC {
-                    stageText = "设定水温 \(profile.brewTempC)°C"
-                    try await machine.setBrewTemperature(profile.brewTempC)
+                try await machine.ensureBrewTemperatureReady(targetC: profile.brewTempC,
+                                                             toleranceC: model.settings.brewTempTolerance,
+                                                             allowSetTarget: autoSetTemp) { cur in
+                    stageText = String(format: "升温至 %d°C（当前 %.1f°C）", profile.brewTempC, cur)
                 }
                 stageText = "准备电子秤并启动萃取"
                 await model.prepareScaleZeroBeforeBrew()
@@ -290,6 +293,16 @@ struct ExtractionRunningView: View {
             }
         }
         .background(Theme.studioPage(scheme).ignoresSafeArea())
+        .onDisappear {
+            startBrewTask?.cancel()
+            startBrewTask = nil
+        }
+        .onChange(of: model.isExtractionVisible) { vis in
+            if !vis {
+                startBrewTask?.cancel()
+                startBrewTask = nil
+            }
+        }
         .onAppear {
             startedAt = Date()
             if machine.isBrewingLikeState { sawRunning = true }
@@ -462,11 +475,11 @@ struct ExtractionRunningView: View {
         if freeSessionLocked || dimensionSwitchInFlight || machine.runStatus == .freeVariable { return "自由手滑中" }
         if machine.isFreeModeTransitioning {
             let pre = machine.preFreeTransitionStatus
-            if pre == .freeVariable || freehandModePref { return "自由手滑中" }
+            if pre == .freeVariable || effectiveFreehandPref { return "自由手滑中" }
             if pre == .profile || pre == .manual || isLiveRunning { return "萃取中" }
         }
         if benchRunStatus == .freeVariable { return "自由手滑中" }
-        if freehandModePref && !isLiveRunning { return "手滑待开始" }
+        if effectiveFreehandPref && !isLiveRunning { return "手滑待开始" }
         if isLiveRunning { return "萃取中" }
         return "目标曲线预览"
     }
@@ -1032,9 +1045,9 @@ struct ExtractionRunningView: View {
                                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.studioBorder(scheme)))
                             }
                         }
-                        if freehandModePref, let blocker = freeHandStartBlocker {
+                        if effectiveFreehandPref, let blocker = freeHandStartBlocker {
                             Text(blocker).font(.system(size: 10)).foregroundColor(Theme.studioMuted(scheme)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                        } else if !freehandModePref, !canStartNow, !isLiveRunning {
+                        } else if !effectiveFreehandPref, !canStartNow, !isLiveRunning {
                             Text(startBlockerReason).font(.system(size: 10)).foregroundColor(Theme.studioMuted(scheme)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
                         }
                     }
@@ -1103,11 +1116,11 @@ struct ExtractionRunningView: View {
                             .overlay(RoundedRectangle(cornerRadius: 9).stroke(Theme.studioBorder(scheme)))
                     }
                 }
-                if freehandModePref && !isLiveRunning && benchRunStatus == .idle && !machine.isFreeModeTransitioning {
+                if effectiveFreehandPref && !isLiveRunning && benchRunStatus == .idle && !machine.isFreeModeTransitioning {
                     if let blocker = freeHandStartBlocker {
                         Text(blocker).font(.caption2).foregroundColor(Theme.studioMuted(scheme))
                     }
-                } else if !freehandModePref && !canStartNow && !isLiveRunning && !machine.isFreeModeTransitioning {
+                } else if !effectiveFreehandPref && !canStartNow && !isLiveRunning && !machine.isFreeModeTransitioning {
                     HStack(alignment: .top, spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill").font(.caption2).foregroundColor(Theme.studioMuted(scheme))
                         Text(startBlockerReason).font(.caption2).foregroundColor(Theme.studioMuted(scheme))
@@ -1659,7 +1672,17 @@ struct ExtractionRunningView: View {
         .accessibilityIdentifier("freehandPreset_\(label)")
     }
 
+    private var effectiveFreehandPref: Bool { freehandModePref && machine.supportsLiveFreeSession }
+    @State private var lastLitaHandNoticeAt: Date = .distantPast
+    private func notifyLITALiveUnsupported() {
+        let now = Date()
+        guard now.timeIntervalSince(lastLitaHandNoticeAt) > 2.5 else { return }
+        lastLitaHandNoticeAt = now
+        model.showToast(LITAControlPolicy.freehandUnsupportedMessage)
+    }
+
     private func applyFreeTargetOrTakeover(mode: StagePriority, target: Double) {
+        if !machine.supportsLiveFreeSession { notifyLITALiveUnsupported(); return }
         if mode == .flow && !machine.capabilities.supportsFlowControl {
             model.showToast("\(machine.machineModel.displayName) 为单泵机型，仅支持变压")
             return
@@ -1681,6 +1704,7 @@ struct ExtractionRunningView: View {
     }
 
     private func handleTakeoverDrag(value: Double, editing: Bool, modeHint: StagePriority? = nil) {
+        if !machine.supportsLiveFreeSession { notifyLITALiveUnsupported(); return }
         let activeMode = modeHint ?? fhSwitchMode
         if activeMode == .flow && !machine.capabilities.supportsFlowControl { return }
         // 1. 已在自由手滑运行中：推到哪里压力就实时给到哪里（线性跟随手指，松手只是停在当前位置）
@@ -1721,6 +1745,7 @@ struct ExtractionRunningView: View {
     }
 
     private func performTakeover(mode: StagePriority, target: Double, fromDrag: Bool = false) {
+        if !machine.supportsLiveFreeSession { notifyLITALiveUnsupported(); return }
         guard !takeoverInFlight else { return }
         if mode == .flow && !machine.capabilities.supportsFlowControl {
             if !fromDrag { model.showToast("\(machine.machineModel.displayName) 为单泵机型，不支持变流") }
@@ -1762,6 +1787,7 @@ struct ExtractionRunningView: View {
     }
 
     private func switchFreeDimension(to newMode: StagePriority) {
+        if !machine.supportsLiveFreeSession { notifyLITALiveUnsupported(); return }
         guard !fhActionBusy, !machine.isFreeModeTransitioning else { return }
         if newMode == .flow && !machine.capabilities.supportsFlowControl {
             model.showToast("\(machine.machineModel.displayName) 为单泵机型，仅支持变压")
@@ -1815,6 +1841,7 @@ struct ExtractionRunningView: View {
     }
 
     private func startFreeHandBrew() {
+        if !machine.supportsLiveFreeSession { notifyLITALiveUnsupported(); return }
         guard !isStarting, !fhActionBusy else { return }
         if let blocker = freeHandStartBlocker {
             model.showToast(blocker)
@@ -1865,6 +1892,7 @@ struct ExtractionRunningView: View {
 
     /// 待机免点曲线直接开萃手滑：由滑轨松手、预设或微调触发，复用自动去皮归零与手滑会话状态复位，不覆盖卡上的到量停萃开关
     private func startFreeHandDirect(mode: StagePriority, target: Double) {
+        if !machine.supportsLiveFreeSession { notifyLITALiveUnsupported(); return }
         guard !isStarting, !fhActionBusy, !takeoverInFlight, !machine.isFreeModeTransitioning else { return }
         let clamped = FreehandLiveLogic.clampTarget(mode: mode, value: target, maxPressureBar: model.settings.maxAutoPressure)
         if clamped < 0.15 {
@@ -1981,11 +2009,13 @@ struct ExtractionRunningView: View {
     }
 
     private var blockingIssues: [SafetyCheck] {
-        safetyChecks.filter { c in
-            if c.passed || !c.blocking { return false }
-            if autoSetTemp && (c.title.contains("锅炉") || c.title.contains("温度") || c.title.contains("水温")) { return false }
-            return true
-        }
+        BrewSafetyPolicy.blockingIssues(from: safetyChecks, autoSetTemp: autoSetTemp,
+                                        boilerEnabled: machine.config.brewBoilerEnabled || machine.isMockMode,
+                                        machineTargetTempC: machine.config.brewTempTarget,
+                                        profileTempC: profile.brewTempC,
+                                        actualTempC: machine.telemetry.brewTempC,
+                                        toleranceC: model.settings.brewTempTolerance,
+                                        machineExecutesNativeStop: machine.machineModel.isLita)
     }
 
     private var canStartNow: Bool {
@@ -1996,11 +2026,15 @@ struct ExtractionRunningView: View {
         if !hasMachine { return "请先连接咖啡机（或开启演示模式预览）" }
         if let blocker = machine.capabilities.profileBlocker(profile) { return blocker }
         if let first = blockingIssues.first { return "\(first.title)：\(first.detail)" }
-        if isStarting { return "正在下发曲线，请稍候" }
+        if isStarting { return startStageText.isEmpty ? "正在准备萃取（升温/下发曲线）…" : startStageText }
         return "当前状态不可启动萃取"
     }
 
+    @State private var startBrewTask: Task<Void, Never>? = nil
+
     private func resetForNextCup() {
+        startBrewTask?.cancel()
+        startBrewTask = nil
         finished = false
         userStopRequested = false
         stopUnconfirmed = false
@@ -2017,6 +2051,8 @@ struct ExtractionRunningView: View {
 
     private func stopBrewNow() {
         guard !stopping else { return }
+        startBrewTask?.cancel()
+        startBrewTask = nil
         stopping = true
         userStopRequested = true
         stopUnconfirmed = false
@@ -2040,8 +2076,12 @@ struct ExtractionRunningView: View {
                 completedShot = s
                 if let s {
                     reviewText = s.aiReview
-                    if reviewText.isEmpty && model.ai.hasAPIKey {
-                        Task { await triggerReview(for: s) }
+                    if reviewText.isEmpty {
+                        let shot = s
+                        Task { @MainActor in
+                            let t = await model.requestAutoReviewIfNeeded(for: shot)
+                            if !t.isEmpty, reviewText.isEmpty { reviewText = t }
+                        }
                     }
                 }
             } catch {
@@ -2054,7 +2094,11 @@ struct ExtractionRunningView: View {
     }
 
     private func startBrew() {
-        if freehandModePref {
+        if BrewSafetyPolicy.shouldRouteToPourOverSEQ(profile) {
+            model.pourOverLaunchProfile = profile
+            return
+        }
+        if freehandModePref && machine.supportsLiveFreeSession {
             startFreeHandBrew()
             return
         }
@@ -2066,13 +2110,26 @@ struct ExtractionRunningView: View {
         sessionWasFreeHand = false
         isStarting = true
         startError = nil
-        startStageText = ""
-        Task { @MainActor in
+        startStageText = "准备预热检查…"
+        startBrewTask = Task { @MainActor in
             do {
-                if autoSetTemp && machine.config.brewTempTarget != profile.brewTempC {
-                    try await machine.setBrewTemperature(profile.brewTempC)
+                try await machine.ensureBrewTemperatureReady(targetC: profile.brewTempC,
+                                                             toleranceC: model.settings.brewTempTolerance,
+                                                             allowSetTarget: autoSetTemp) { cur in
+                    startStageText = String(format: "升温至 %d°C（当前 %.1f°C）", profile.brewTempC, cur)
                 }
+                if Task.isCancelled || userStopRequested {
+                    isStarting = false
+                    startStageText = ""
+                    return
+                }
+                startStageText = "准备电子秤并下发曲线…"
                 await model.prepareScaleZeroBeforeBrew()
+                if Task.isCancelled || userStopRequested {
+                    isStarting = false
+                    startStageText = ""
+                    return
+                }
                 try await machine.startProfileBrew(profile)
                 model.touchRecentProfile(profile.id)
                 model.recordEvent("brew.started", profile.name)
@@ -2081,6 +2138,11 @@ struct ExtractionRunningView: View {
                 startStageText = ""
                 launchedAt = Date()
             } catch {
+                if Task.isCancelled || userStopRequested {
+                    isStarting = false
+                    startStageText = ""
+                    return
+                }
                 isStarting = false
                 startError = "启动未完成：\(error.localizedDescription)。曲线未确认回执时机器不会自动开泵；若机器已出水请立即点「立即停止」。"
             }
@@ -2097,8 +2159,12 @@ struct ExtractionRunningView: View {
         completedShot = s
         if let s {
             reviewText = s.aiReview
-            if reviewText.isEmpty && model.ai.hasAPIKey {
-                Task { await triggerReview(for: s) }
+            if reviewText.isEmpty {
+                let shot = s
+                Task { @MainActor in
+                    let t = await model.requestAutoReviewIfNeeded(for: shot)
+                    if !t.isEmpty, reviewText.isEmpty { reviewText = t }
+                }
             }
         }
     }
@@ -2107,9 +2173,8 @@ struct ExtractionRunningView: View {
         guard !isReviewLoading else { return }
         isReviewLoading = true
         defer { isReviewLoading = false }
-        if let text = await model.requestAIReview(for: shot) {
+        if let text = await model.requestManualAIReview(for: shot) {
             reviewText = text
-            model.updateShotReview(id: shot.id, text: text)
         }
     }
 
@@ -2553,6 +2618,11 @@ struct ManualControlSheet: View {
                     if !machine.capabilities.supportsFlowControl && freeMode == .flow { freeMode = .pressure }
                 }
                 .onChange(of: freeMode) { m in
+                    if !machine.supportsLiveFreeSession {
+                        freeMode = machine.freeSessionMode
+                        model.showToast(LITAControlPolicy.freehandUnsupportedMessage)
+                        return
+                    }
                     if m == .flow && !machine.capabilities.supportsFlowControl {
                         freeMode = .pressure
                         model.showToast("\(machine.machineModel.displayName) 为单泵机型，仅支持变压")
@@ -2588,6 +2658,7 @@ struct ManualControlSheet: View {
                         .font(.subheadline.bold()).foregroundColor(ink)
                     Slider(value: Binding(get: { freeTarget }, set: { v in
                         freeTarget = v
+                        if !machine.supportsLiveFreeSession { return }
                         let m: StagePriority = (freeMode == .flow && !machine.capabilities.supportsFlowControl) ? .pressure : freeMode
                         if machine.runStatus == .freeVariable {
                             machine.setFreeTargetLive(mode: m, target: v, userMaxPressureBar: model.settings.maxAutoPressure, immediate: false)
@@ -2624,6 +2695,10 @@ struct ManualControlSheet: View {
                     .buttonStyle(.plain)
                 } else {
                     primaryButton(title: "启动自由模式", icon: "play.fill", enabled: !isStartingManual) {
+                        if !machine.supportsLiveFreeSession {
+                            model.showToast(LITAControlPolicy.freehandUnsupportedMessage)
+                            return
+                        }
                         if !machine.isConnected {
                             model.showToast("请先连接咖啡机（首页左下「咖啡机」卡片点连接）")
                             return

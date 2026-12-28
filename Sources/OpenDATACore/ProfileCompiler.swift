@@ -46,12 +46,15 @@ public struct ProfilePlan: Sendable {
 }
 
 public enum ProfileCompiler {
+    /// 全链路统一的曲线目标/限幅流量上限（ml/s），与 MCP schema maximum: 10、原生 uploadProfile、曲线编辑器一致。
+    /// 单泵机型（LITA BR）不支持变流仍由 capabilities.profileBlocker 统一拦截。
+    public static let defaultMaxFlowMlS: Double = 10.0
     public static func format(forFirmware firmware: Int?) -> ProfileFormat {
         guard let f = firmware, f > 0 else { return .legacy }
         return f >= 18706 ? .packed : .legacy
     }
 
-    public static func validationErrors(_ profile: BrewProfile, maxPressure: Double = 12.0, maxFlow: Double = 10.0) -> [String] {
+    public static func validationErrors(_ profile: BrewProfile, maxPressure: Double = 12.0, maxFlow: Double = ProfileCompiler.defaultMaxFlowMlS) -> [String] {
         if profile.usesRecordingCurve, let rec = profile.recording {
             return recordingValidationErrors(rec: rec, brewTempC: profile.brewTempC, finishKind: profile.finishKind, finishValue: profile.finishValue)
         }
@@ -107,7 +110,8 @@ public enum ProfileCompiler {
 
     private static func buildRecordingPlan(profile: BrewProfile, rec: FreeCurveRecording, isBinding: Bool,
                                            format: ProfileFormat,
-                                           finishOverride: (kind: FinishKind, value: Double)?) throws -> ProfilePlan {
+                                           finishOverride: (kind: FinishKind, value: Double)?,
+                                           isLita: Bool = false) throws -> ProfilePlan {
         let effKind = finishOverride?.kind ?? profile.finishKind
         let effValue = finishOverride?.value ?? profile.finishValue
         let issues = recordingValidationErrors(rec: rec, brewTempC: profile.brewTempC, finishKind: effKind, finishValue: effValue)
@@ -173,7 +177,8 @@ public enum ProfileCompiler {
         }
 
         let bindExtra = isBinding ? RegisterWrite(address: WDG.bindProfileRegister, values: [1], usesSingleFunction: false) : nil
-        let commitCoil = isBinding ? WDG.coilProfileCommitBound : WDG.coilProfileCommitWorking
+        // LITA 官方自由变压激活序列直接 reg 87 + coil 150，不发送 DATA-S 的提交线圈脉冲（158/159 在 LITA 未证实）。
+        let commitCoil = isLita ? nil : (isBinding ? WDG.coilProfileCommitBound : WDG.coilProfileCommitWorking)
         return ProfilePlan(base: isBinding ? WDG.profileBoundBase : WDG.profileWorkingBase,
                            format: format, writes: writes, readback: readback,
                            bindExtraWrite: bindExtra, commitCoil: commitCoil, usesRecordingTable: true)
@@ -181,15 +186,28 @@ public enum ProfileCompiler {
 
     public static func buildPlan(profile: BrewProfile, isBinding: Bool = false,
                                  format: ProfileFormat,
-                                 finishOverride: (kind: FinishKind, value: Double)? = nil) throws -> ProfilePlan {
+                                 finishOverride: (kind: FinishKind, value: Double)? = nil,
+                                 isLita: Bool = false) throws -> ProfilePlan {
+        let format: ProfileFormat = isLita ? .legacy : format
+        if isLita, profile.usesRecordingCurve, let rec = profile.recording {
+            // LITA 不使用 DATA-S 的 bank/356 录制表地址，转写为机身原生 Legacy 分段曲线
+            var conv = profile
+            conv.recording = nil
+            conv.stages = LITAControlPolicy.legacyStages(from: rec)
+            let fv = finishOverride?.value ?? profile.finishValue
+            let effKind = finishOverride?.kind ?? profile.finishKind
+            conv.finishKind = effKind
+            conv.finishValue = effKind == .weight ? min(200.0, max(5.0, fv)) : min(250.0, max(20.0, fv))
+            return try buildPlan(profile: conv, isBinding: isBinding, format: .legacy, finishOverride: nil, isLita: true)
+        }
         if profile.usesRecordingCurve, let rec = profile.recording {
-            return try buildRecordingPlan(profile: profile, rec: rec, isBinding: isBinding, format: format, finishOverride: finishOverride)
+            return try buildRecordingPlan(profile: profile, rec: rec, isBinding: isBinding, format: format, finishOverride: finishOverride, isLita: isLita)
         }
         let issues = validationErrors(profile)
         guard issues.isEmpty else { throw ModbusProtocolError.invalidArgument(issues.joined(separator: "；")) }
 
         let base = isBinding ? WDG.profileBoundBase : WDG.profileWorkingBase
-        let modeAddress = isBinding ? WDG.boundProfileModeRegister : WDG.profileModeRegister
+        let modeAddress = isLita ? WDG.profileModeRegister : (isBinding ? WDG.boundProfileModeRegister : WDG.profileModeRegister)
         let isWeight = (finishOverride?.kind ?? profile.finishKind) == .weight
         let finishValue = finishOverride?.value ?? profile.finishValue
         let targetInt = Int(finishValue.rounded())
@@ -236,12 +254,18 @@ public enum ProfileCompiler {
             readback.append(ReadbackBlock(address: address, expected: values))
         }
 
-        // DATA-S 原生定时阶段模式 real_mode = 2（GeeFlow DATA-S 实测路径）。
-        writes.append(RegisterWrite(address: modeAddress, values: [2], usesSingleFunction: true))
-        readback.append(ReadbackBlock(address: modeAddress, expected: [2]))
+        // DATA-S 原生定时阶段模式 real_mode = 2（GeeFlow DATA-S 实测路径）；
+        // LITA 按目标类型严格区分：水量目标 2（流量变压）、液重目标 3（称重变压）。
+        let modeWord = LITAControlPolicy.stageRealMode(isWeight: isWeight, isLita: isLita)
+        writes.append(RegisterWrite(address: modeAddress, values: [modeWord], usesSingleFunction: true))
+        // LITA 的 reg 87 写入已由 FC06 回显确认，且激活瞬间紧贴 coil 150 前再写一次；部分固件对 87 的 FC03 读回行为未证实，故 LITA 不对 87 做 FC03 强校验。
+        if !isLita {
+            readback.append(ReadbackBlock(address: modeAddress, expected: [modeWord]))
+        }
 
         var bindExtra: RegisterWrite? = nil
-        if isBinding {
+        if isBinding && !isLita {
+            // reg 30 为 DATA-S 一键绑定标志，LITA 上语义未证实，禁止写入 LITA
             bindExtra = RegisterWrite(address: WDG.bindProfileRegister, values: [1], usesSingleFunction: false)
         }
         return ProfilePlan(base: base, format: format, writes: writes, readback: readback, bindExtraWrite: bindExtra)

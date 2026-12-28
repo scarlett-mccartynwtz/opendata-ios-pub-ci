@@ -522,7 +522,7 @@ struct CurveDetailView: View {
                     }
 
                     // 执行方式标识（原生分段 / App 托管限幅 / 原生混合忽略限幅）
-                    if let badge = DualCurveRouter.executionBadge(DualCurveRouter.plan(for: p, supportsFlowControl: machine.capabilities.supportsFlowControl)) {
+                    if let badge = DualCurveRouter.executionBadge(DualCurveRouter.plan(for: p, supportsFlowControl: machine.capabilities.supportsFlowControl, supportsLiveFreeSession: machine.supportsLiveFreeSession), supportsLiveFreeSession: machine.supportsLiveFreeSession) {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "slider.horizontal.3").font(.system(size: 14, weight: .semibold))
                                 .foregroundColor(badgeColor(for: badge.text))
@@ -561,7 +561,7 @@ struct CurveDetailView: View {
                         .padding(.horizontal, 16).padding(.top, 8)
                 }
                 HStack(spacing: 10) {
-                    let bindBlockedByLimit = DualCurveRouter.plan(for: p, supportsFlowControl: machine.capabilities.supportsFlowControl).usesHostExecution
+                    let bindBlockedByLimit = DualCurveRouter.plan(for: p, supportsFlowControl: machine.capabilities.supportsFlowControl, supportsLiveFreeSession: machine.supportsLiveFreeSession).usesHostExecution
                     Button {
                         if bindBlockedByLimit {
                             model.showToast("含限幅曲线需 App 实时托管控制，不能离线绑定机身按键（机身按键只执行机身段表、不含限幅）。请点「使用此曲线」由 App 启动，或将各段限幅值清零后再绑键。")
@@ -692,11 +692,12 @@ struct CurveDetailView: View {
     }
 
     private func profileFootnote(_ p: BrewProfile) -> String {
-        let plan = DualCurveRouter.plan(for: p, supportsFlowControl: machine.capabilities.supportsFlowControl)
+        let plan = DualCurveRouter.plan(for: p, supportsFlowControl: machine.capabilities.supportsFlowControl, supportsLiveFreeSession: machine.supportsLiveFreeSession)
         switch plan {
         case .hostLimited:
             return "点线为限幅上限，长虚线为主目标。含限幅曲线由 App 实时托管（需保持蓝牙连接、不切调节器连续控制），请点下方「使用此曲线」启动；不能离线绑定机身物理按键。"
         case .nativeMixedLimitsIgnored:
+            if !machine.supportsLiveFreeSession { return "LITA 按机身原生分段曲线目标自动执行（压力段与流量段由机身固件逐段切换），App 实时限幅不介入。" }
             return "当前各段主控方向混杂（既有压力主控又有流量主控），点线限幅不会参与运行：机身原生按段自动切换压力/流量调节器，非主控段忽略非主控数值。若想全杯限幅生效，请把各段主控方向统一。"
         case .nativeSingle:
             return "机身原生按泵水量（mL）到达目标自动停泵；按液重模式需连电子秤由 App 辅助保护。实线为开泵后的真实采样，虚线为目标。"
@@ -770,7 +771,7 @@ struct ProfileEditorView: View {
     private var draftHasRecording: Bool { draft.usesRecordingCurve }
 
     private var draftExecPlan: CurveExecutionPlan {
-        DualCurveRouter.plan(for: draft, supportsFlowControl: machine.capabilities.supportsFlowControl)
+        DualCurveRouter.plan(for: draft, supportsFlowControl: machine.capabilities.supportsFlowControl, supportsLiveFreeSession: machine.supportsLiveFreeSession)
     }
 
     private var editorCurvePreview: some View {
@@ -893,7 +894,7 @@ struct ProfileEditorView: View {
                     }
                     HStack(spacing: 8) {
                         Text("限流").font(.caption.bold()).frame(width: 26, alignment: .leading)
-                        Slider(value: $batchFlowLimit, in: 0...8.0, step: 0.1).tint(Theme.pressureBlue)
+                        Slider(value: $batchFlowLimit, in: 0...ProfileCompiler.defaultMaxFlowMlS, step: 0.1).tint(Theme.pressureBlue)
                         Text(String(format: "%.1f", batchFlowLimit)).font(.caption.monospacedDigit()).frame(width: 26)
                         Button("到压力段") {
                             for i in draft.stages.indices where draft.stages[i].priority == .pressure {
@@ -1104,7 +1105,7 @@ private struct StageEditorCard: View {
                         .font(.subheadline.bold())
                         .foregroundStyle(stage.priority == .flow ? accent.accent : (stage.flow > 0.05 ? Color.orange : Theme.adaptiveMuted))
                 }.font(.caption)
-                Slider(value: $stage.flow, in: 0...8.0, step: 0.1)
+                Slider(value: $stage.flow, in: 0...ProfileCompiler.defaultMaxFlowMlS, step: 0.1)
                     .tint(stage.priority == .flow ? accent.accent : Color.orange)
             }
 

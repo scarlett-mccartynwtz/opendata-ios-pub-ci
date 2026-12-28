@@ -3,10 +3,27 @@ import OpenDATACore
 
 /// 手冲 SEQ（≤10 段变温变流）编排 + xBloom 分享链接导入 + 双模式执行页。
 /// 入口位于曲线库管理弹窗与设置二级菜单，不改动任何既有详情页样式。
+/// 外包装壳：统一复用 AppModel 级共享执行器，使「关弹窗后台继续跑」与「跨页胶囊点回弹窗」在所有 3 个入口行为一致。
 struct PourOverSEQView: View {
+    var initialProfile: BrewProfile? = nil
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        PourOverSEQContentView(initialProfile: initialProfile, runner: model.pourOverRunner)
+            .environmentObject(model)
+    }
+}
+
+private struct PourOverSEQContentView: View {
+    var initialProfile: BrewProfile? = nil
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var runner = PourOverSEQRunner()
+    @ObservedObject var runner: PourOverSEQRunner
+
+    init(initialProfile: BrewProfile?, runner: PourOverSEQRunner) {
+        self.initialProfile = initialProfile
+        self._runner = ObservedObject(wrappedValue: runner)
+    }
 
     @State private var mode: String = "machine" // "machine" | "guide"
     @State private var doseG: Double = 15
@@ -36,10 +53,15 @@ struct PourOverSEQView: View {
                     .pickerStyle(.segmented)
                     .disabled(runner.isRunning)
                     .onAppear {
-                        if !model.machine.capabilities.supportsFlowControl && mode == "machine" { mode = "guide" }
+                        if !model.machine.supportsLiveFreeSession || !model.machine.capabilities.supportsFlowControl {
+                            if mode == "machine" { mode = "guide" }
+                        }
                     }
                     .onChange(of: mode) { m in
-                        if m == "machine" && !model.machine.capabilities.supportsFlowControl {
+                        if m == "machine" && !model.machine.supportsLiveFreeSession {
+                            mode = "guide"
+                            model.showToast(LITAControlPolicy.seqAutoUnsupportedMessage)
+                        } else if m == "machine" && !model.machine.capabilities.supportsFlowControl {
                             mode = "guide"
                             model.showToast("\(model.machine.machineModel.displayName) 为单泵机型，不支持机器变流自动手冲，已切换为手动壶冲引导")
                         }
@@ -249,7 +271,15 @@ struct PourOverSEQView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             if steps.isEmpty {
-                if let p = PourOverSEQLogic.starterProfiles.first {
+                if let launch = initialProfile, !PourOverSEQLogic.steps(from: launch).isEmpty {
+                    loadProfileIntoEditor(launch, setName: true)
+                    if !model.machine.supportsLiveFreeSession { mode = "guide" }
+                    else if let m = launch.pourOverMode { mode = m }
+                } else if runner.isRunning, let rp = runner.profile {
+                    loadProfileIntoEditor(rp, setName: true)
+                    mode = runner.mode
+                    doseG = runner.doseG
+                } else if let p = PourOverSEQLogic.starterProfiles.first {
                     loadProfileIntoEditor(p, setName: true)
                 } else {
                     steps = [
@@ -259,11 +289,18 @@ struct PourOverSEQView: View {
                     ]
                     seqName = "浅烘三段手冲"
                 }
-                doseG = model.preparedBean?.doseGrams ?? model.settings.beanInput.doseG
+                if runner.isRunning {
+                    doseG = runner.doseG
+                } else if initialProfile == nil {
+                    doseG = model.preparedBean?.doseGrams ?? model.settings.beanInput.doseG
+                }
             }
+            if !model.machine.supportsLiveFreeSession, mode == "machine" { mode = "guide" }
         }
         .onDisappear {
-            if runner.isRunning {
+            // 机器自动 SEQ（"machine"）由共享 runner 托管在后台继续执行（带 480s 超时熔断、锅炉门禁与失败确认停泵），
+            // 关闭弹窗不再停水；手动壶冲引导（"guide"）依赖本页计时提醒，关窗即收尾。
+            if runner.isRunning, mode != "machine" {
                 runner.stop(cancelOnly: false)
                 model.pourOverLogContext?.endedAt = Date()
             }
@@ -534,6 +571,11 @@ struct PourOverSEQView: View {
 
     private func startSEQ() {
         savedToast = nil
+        if mode == "machine" && !model.machine.supportsLiveFreeSession {
+            mode = "guide"
+            model.showToast(LITAControlPolicy.seqAutoUnsupportedMessage)
+            return
+        }
         let p = currentProfileForRun()
         if !model.userProfiles.contains(where: { $0.id == p.id }) {
             model.saveUserProfile(p, select: false)

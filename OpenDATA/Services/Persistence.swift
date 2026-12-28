@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import Security
 import OpenDATACore
 
@@ -60,6 +61,87 @@ enum LocalStore {
         guard let data = try? encoder.encode(value) else { return }
         let url = documents.appendingPathComponent(file)
         try? data.write(to: url, options: .atomic)
+    }
+
+    // MARK: - 大数组后台合并落盘（避免主线程每次同步全量编码写盘）
+
+    private final class AsyncWriteState: @unchecked Sendable {
+        let lock = NSLock()
+        var latestGen: [String: Int] = [:]
+        var writtenGen: [String: Int] = [:]
+        var pending: [String: () -> Data?] = [:]
+        var installedLifecycleFlush = false
+    }
+
+    private static let asyncState = AsyncWriteState()
+    private static let asyncQueue = DispatchQueue(label: "io.opendata.localstore.asyncwrite", qos: .utility)
+
+    /// 后台合并写：主线程只做值快照捕获与闭包投递，JSON 编码与原子写盘全部在串行后台队列执行。
+    /// 高频连续修改会合并为最新一代落盘；带递增代数号，旧快照绝不会晚写覆盖新快照。
+    static func saveAsync<T: Encodable>(_ value: T, file: String) {
+        installLifecycleFlushIfNeeded()
+        asyncState.lock.lock()
+        let gen = (asyncState.latestGen[file] ?? 0) + 1
+        asyncState.latestGen[file] = gen
+        asyncState.pending[file] = {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.sortedKeys]
+            return try? encoder.encode(value)
+        }
+        asyncState.lock.unlock()
+        asyncQueue.async { drainPendingAsync(file, forceAll: false) }
+    }
+
+    /// App 即将退后台/失活时同步刷净所有未落盘修改，防止 iOS 挂起进程导致丢最近打分/标签/记录。
+    static func flushPendingWritesSync() {
+        asyncState.lock.lock()
+        let files = Array(asyncState.latestGen.keys)
+        asyncState.lock.unlock()
+        for file in files {
+            asyncQueue.sync { drainPendingAsync(file, forceAll: true) }
+        }
+    }
+
+    private static func drainPendingAsync(_ file: String, forceAll: Bool) {
+        while true {
+            asyncState.lock.lock()
+            guard let gen = asyncState.latestGen[file],
+                  gen > (asyncState.writtenGen[file] ?? 0),
+                  let makeData = asyncState.pending[file] else {
+                asyncState.lock.unlock()
+                return
+            }
+            asyncState.pending.removeValue(forKey: file)
+            asyncState.lock.unlock()
+
+            guard let data = makeData() else {
+                asyncState.lock.lock()
+                asyncState.writtenGen[file] = max(asyncState.writtenGen[file] ?? 0, gen)
+                asyncState.lock.unlock()
+                continue
+            }
+            let url = documents.appendingPathComponent(file)
+            try? data.write(to: url, options: .atomic)
+            asyncState.lock.lock()
+            asyncState.writtenGen[file] = max(asyncState.writtenGen[file] ?? 0, gen)
+            asyncState.lock.unlock()
+            if !forceAll { return }
+        }
+    }
+
+    private static func installLifecycleFlushIfNeeded() {
+        asyncState.lock.lock()
+        if asyncState.installedLifecycleFlush {
+            asyncState.lock.unlock()
+            return
+        }
+        asyncState.installedLifecycleFlush = true
+        asyncState.lock.unlock()
+        // 通知在调用方（主线程）同步派发；asyncQueue 从不反向同步主线程，无死锁风险。
+        NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: nil) { _ in
+            LocalStore.flushPendingWritesSync()
+        }
     }
 
     static func writeTemp(_ data: Data, filename: String) throws -> URL {

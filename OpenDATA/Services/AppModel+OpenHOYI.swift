@@ -200,8 +200,8 @@ extension AppModel {
         if let idStr = root["id"] as? String, let uuid = UUID(uuidString: idStr), userProfiles.contains(where: { $0.id == uuid }) {
             p.id = uuid
         }
-        p = ProfileSanitizer.sanitize(p, maxPressure: settings.maxAutoPressure, maxFlow: 7.5).profile
-        let issues = ProfileCompiler.validationErrors(p, maxPressure: settings.maxAutoPressure, maxFlow: 7.5)
+        p = ProfileSanitizer.sanitize(p, maxPressure: settings.maxAutoPressure, maxFlow: ProfileCompiler.defaultMaxFlowMlS).profile
+        let issues = ProfileCompiler.validationErrors(p, maxPressure: settings.maxAutoPressure, maxFlow: ProfileCompiler.defaultMaxFlowMlS)
         guard issues.isEmpty else {
             throw ModbusProtocolError.invalidArgument("曲线安全校验未通过：" + issues.joined(separator: "；"))
         }
