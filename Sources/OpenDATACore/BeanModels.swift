@@ -19,12 +19,15 @@ public struct BeanBatch: Codable, Hashable, Identifiable, Sendable {
     public var grindNote: String
     public var isPinned: Bool
     public var createdAt: Date
+    /// 豆子绑定的默认曲线 UUID 字符串（选豆后自动带出该曲线，nil 表示未绑定）。
+    public var defaultCurveIdString: String?
 
     public init(id: UUID = UUID(), name: String, roaster: String = "", origin: String = "", process: String = "",
                 variety: String = "", roastLevel: String = "浅烘", brewStyle: String = "意式",
                 roastDate: Date? = nil, purchaseDate: Date? = nil, restTargetDays: Int = 7,
                 remainingGrams: Double = 200, doseGrams: Double = 18, price: Double? = nil,
-                flavorNotes: String = "", grindNote: String = "", isPinned: Bool = false, createdAt: Date = Date()) {
+                flavorNotes: String = "", grindNote: String = "", isPinned: Bool = false, createdAt: Date = Date(),
+                defaultCurveIdString: String? = nil) {
         self.id = id
         self.name = name
         self.roaster = roaster
@@ -43,6 +46,7 @@ public struct BeanBatch: Codable, Hashable, Identifiable, Sendable {
         self.grindNote = grindNote
         self.isPinned = isPinned
         self.createdAt = createdAt
+        self.defaultCurveIdString = defaultCurveIdString
     }
 
     public func restDays(now: Date = Date()) -> Int? {

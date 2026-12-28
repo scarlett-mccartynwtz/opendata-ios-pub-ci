@@ -70,9 +70,14 @@ public struct BrewStage: Codable, Hashable, Identifiable, Sendable {
     public var pressure: Double
     public var flow: Double
     public var waitAfter: Int
+    /// 手冲 SEQ 专用：本段目标水温（°C）。nil 表示沿用曲线水温（旧曲线 JSON 解码为 nil，完全向后兼容）。
+    public var tempC: Double?
+    /// 手冲 SEQ 专用：本段目标注水量（mL）。nil 表示普通定时压力/流量段。
+    public var targetWaterMl: Double?
 
     public init(id: UUID = UUID(), label: String, duration: Int, priority: StagePriority,
-                pressure: Double = 0, flow: Double = 0, waitAfter: Int = 0) {
+                pressure: Double = 0, flow: Double = 0, waitAfter: Int = 0,
+                tempC: Double? = nil, targetWaterMl: Double? = nil) {
         self.id = id
         self.label = label
         self.duration = duration
@@ -80,6 +85,8 @@ public struct BrewStage: Codable, Hashable, Identifiable, Sendable {
         self.pressure = pressure
         self.flow = flow
         self.waitAfter = waitAfter
+        self.tempC = tempC
+        self.targetWaterMl = targetWaterMl
     }
 
     public var activeTargetText: String {
@@ -102,11 +109,15 @@ public struct BrewProfile: Codable, Hashable, Identifiable, Sendable {
     public var isAI: Bool
     public var updatedAt: Date
     public var recording: FreeCurveRecording?
+    /// 是否手冲 SEQ 编排配方（最多 10 段，每段按目标水量与水温执行）。
+    public var isPourOverSeq: Bool?
+    /// 手冲 SEQ 执行方式："machine" 机器变流自动手冲 / "guide" 手动壶冲 App 引导。
+    public var pourOverMode: String?
 
     public init(id: UUID = UUID(), name: String, notes: String = "", roastTag: String = "通用",
                 brewTempC: Int = 93, finishKind: FinishKind = .weight, finishValue: Double = 36,
                 autoLink: Bool = false, stages: [BrewStage], isAI: Bool = false, updatedAt: Date = Date(),
-                recording: FreeCurveRecording? = nil) {
+                recording: FreeCurveRecording? = nil, isPourOverSeq: Bool? = nil, pourOverMode: String? = nil) {
         self.id = id
         self.name = name
         self.notes = notes
@@ -119,6 +130,8 @@ public struct BrewProfile: Codable, Hashable, Identifiable, Sendable {
         self.isAI = isAI
         self.updatedAt = updatedAt
         self.recording = recording
+        self.isPourOverSeq = isPourOverSeq
+        self.pourOverMode = pourOverMode
     }
 
     public var usesRecordingCurve: Bool {

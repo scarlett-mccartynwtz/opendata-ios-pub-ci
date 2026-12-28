@@ -125,6 +125,7 @@ struct ShotDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var aiBusy = false
     @State private var confirmDelete = false
+    @State private var showCupLabel = false
 
     private var shot: ShotRecord? { model.shots.first(where: { $0.id == shotID }) }
     private var accent: OHThemeKey { OHThemeKey.fromStored(model.settings.accentName) }
@@ -235,6 +236,13 @@ struct ShotDetailView: View {
                                 .buttonStyle(.bordered)
                                 .tint(.red)
                             }
+                            Button {
+                                showCupLabel = true
+                            } label: {
+                                Label("生成曲线杯贴 / 蓝牙打印（小票机 · 硕方 T50）", systemImage: "tag")
+                                    .font(.caption.weight(.semibold)).frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
                         }.cardStyle()
                     }.padding(14)
                 }
@@ -242,6 +250,9 @@ struct ShotDetailView: View {
         }
         .background(Theme.adaptivePageBg)
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showCupLabel) {
+            if let s = shot { CupLabelSheet(shot: s).environmentObject(model) }
+        }
         .alert("删除这条萃取记录？", isPresented: $confirmDelete) {
             Button("取消", role: .cancel) {}
             Button("删除", role: .destructive) {

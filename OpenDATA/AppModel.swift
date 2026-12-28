@@ -97,6 +97,16 @@ final class AppModel: ObservableObject {
     private var trackerNonBrewTicks = 0
     private var scaleZeroPresetAt: Date = .distantPast
     @Published private(set) var brewDisplayScaleOffsetG: Double = 0
+    // MARK: - v0.8.0 新功能状态
+    @Published var pendingDialInPrompt: DialInPromptItem? = nil
+    @Published var activeBeanBarVisible = false
+    @Published var structuredEvents: [BrewLifecycleEvent] = []
+    @Published private(set) var lastCompletedUnratedShotID: UUID? = nil
+    var bleRecoveryWindowUntil: Date = .distantPast
+    private var scaleJumpHistory: [(date: Date, weight: Double)] = []
+    private var lastAutoCupTareAt: Date = .distantPast
+    struct PourOverLogContext { var profile: BrewProfile; var doseG: Double; var startedAt: Date; var endedAt: Date? }
+    var pourOverLogContext: PourOverLogContext? = nil
 
     init() {
         let loadedSettings = LocalStore.load(AppSettings.self, file: "settings.json", default: AppSettings())
@@ -113,6 +123,7 @@ final class AppModel: ObservableObject {
         self.closedLoop = ClosedLoopController()
         self.beanBatches = LocalStore.load([BeanBatch].self, file: "beans.json", default: [])
         self.beanLedger = LocalStore.load([BeanLedgerEntry].self, file: "bean_ledger.json", default: [])
+        self.structuredEvents = LocalStore.load([BrewLifecycleEvent].self, file: "lifecycle_events.json", default: [])
         self.inboxProposals = LocalStore.load([InboxProposal].self, file: "inbox_proposals.json", default: [])
 
         ai.app = self
@@ -133,6 +144,12 @@ final class AppModel: ObservableObject {
         machine.onPreferenceChange = { [weak self] in
             guard let self else { return }
             self.settings.isMockMode = self.machine.isMockMode
+        }
+
+        machine.onLinkRecoveryWindowChanged = { [weak self] secs in
+            Task { @MainActor in
+                self?.handleLinkRecoveryWindowChanged(secs)
+            }
         }
 
         grinder.onToast = { [weak self] text in
@@ -352,6 +369,7 @@ final class AppModel: ObservableObject {
 
     func addShot(_ shot: ShotRecord) {
         shots.insert(shot, at: 0)
+        postShotBrewIntelligence(shot)
         if shots.count > 400 { shots = Array(shots.prefix(400)) }
         if settings.autoReviewAfterShot && ai.hasAPIKey {
             Task { [weak self] in
@@ -416,15 +434,170 @@ final class AppModel: ObservableObject {
         return (false, 999, 0, false)
     }
 
+    @discardableResult
     func tareCurrentScale() async -> Bool {
-        guard scale.isConnected else {
-            showToast("秤去皮需要连接蓝牙电子秤（机身桥接秤请在机身秤面操作）")
+        if scale.isConnected {
+            let ok = await scale.tare()
+            if ok {
+                let raw = currentScaleSnapshot().weight
+                applySoftwareZeroOffset(raw)
+                showToast("电子秤已去皮归零")
+                return true
+            }
+            let snap = currentScaleSnapshot()
+            if snap.hasFresh || snap.weight != 0 || scale.sampleAgeSeconds < 3 {
+                applySoftwareZeroOffset(snap.weight)
+                showToast("硬件去皮未响应，已自动软件归零")
+                return true
+            }
+            showToast("秤去皮指令未成功，请重试")
             return false
         }
-        let ok = await scale.tare()
-        showToast(ok ? "电子秤已去皮归零" : "秤去皮指令未成功，请重试")
-        return ok
+        let snap = currentScaleSnapshot()
+        if snap.hasFresh {
+            applySoftwareZeroOffset(snap.weight)
+            showToast("已按当前秤重软件归零")
+            return true
+        }
+        showToast("秤去皮需要连接蓝牙电子秤（机身桥接秤请在机身秤面操作）")
+        return false
     }
+
+    // MARK: - v0.8.0 类内核心辅助
+
+    func applySoftwareZeroOffset(_ newOffset: Double) {
+        let delta = newOffset - brewDisplayScaleOffsetG
+        brewDisplayScaleOffsetG = newOffset
+        scaleZeroPresetAt = Date()
+        guard trackerActive else { return }
+        trackerBaselineWeight = newOffset
+        trackerSamples = trackerSamples.map { s in
+            var c = s
+            c.weight = max(0.0, s.weight - delta)
+            return c
+        }
+        liveCurveSamples = trackerSamples
+    }
+
+    func handleLinkRecoveryWindowChanged(_ windowSeconds: TimeInterval?) {
+        if let secs = windowSeconds, secs > 0 {
+            bleRecoveryWindowUntil = max(bleRecoveryWindowUntil, Date().addingTimeInterval(secs))
+        } else {
+            bleRecoveryWindowUntil = .distantPast
+        }
+    }
+
+    @discardableResult
+    func appendStructuredEvent(type: String, summary: String, shotId: String? = nil,
+                               beanBatchId: String? = nil, detail: [String: String] = [:]) -> BrewLifecycleEvent {
+        let lastID = UserDefaults.standard.integer(forKey: "opendata.lifecycleEventSeq")
+        let nextID = lastID + 1
+        UserDefaults.standard.set(nextID, forKey: "opendata.lifecycleEventSeq")
+        let ev = BrewLifecycleEvent(id: nextID, type: type, date: Date(), summary: summary,
+                                    shotId: shotId, beanBatchId: beanBatchId, detail: detail)
+        structuredEvents.insert(ev, at: 0)
+        if structuredEvents.count > 200 { structuredEvents = Array(structuredEvents.prefix(200)) }
+        LocalStore.save(structuredEvents, file: "lifecycle_events.json")
+        return ev
+    }
+
+    func appendStructuredEventFromKind(_ kind: String, _ text: String) {
+        var mapped = kind
+        var shotID: String? = nil
+        var beanID: String? = nil
+        switch kind {
+        case "shot.completed":
+            mapped = "extraction.completed"
+            shotID = shots.first?.id.uuidString
+        case "shot.interrupted":
+            mapped = "extraction.interrupted"
+            shotID = shots.first?.id.uuidString
+        case "bean.prepared":
+            mapped = "bean.prepared"
+            beanID = preparedBean?.id.uuidString
+        case "bean.saved":
+            mapped = "bean.saved"
+            beanID = beanBatches.first(where: { text.hasPrefix($0.name) })?.id.uuidString
+        default:
+            break
+        }
+        if mapped == "extraction.completed" || mapped == "extraction.interrupted" {
+            if let first = structuredEvents.first, first.type == mapped,
+               Date().timeIntervalSince(first.date) < 1.5 {
+                return
+            }
+        }
+        _ = appendStructuredEvent(type: mapped, summary: text, shotId: shotID, beanBatchId: beanID)
+    }
+
+    private func postShotBrewIntelligence(_ shot: ShotRecord) {
+        let interrupted = shot.profileName.contains("中断")
+        _ = appendStructuredEvent(
+            type: interrupted ? "extraction.interrupted" : "extraction.completed",
+            summary: "\(shot.profileName) · 出液 \(Int(shot.measuredYieldG.rounded()))g · \(Int(shot.durationS.rounded()))s",
+            shotId: shot.id.uuidString,
+            detail: ["beanName": shot.beanName, "doseG": "\(shot.doseG)", "yieldG": "\(shot.measuredYieldG)", "durationS": "\(shot.durationS)"]
+        )
+        if !shot.isMock {
+            lastCompletedUnratedShotID = shot.id
+        }
+
+        guard BrewConsumptionLogic.shouldDeduct(shot: shot) else { return }
+        let dedupKey = shot.id.uuidString
+        var keys = UserDefaults.standard.stringArray(forKey: "opendata.autoConsumedShotIDs") ?? []
+        guard !keys.contains(dedupKey) else { return }
+        keys.insert(dedupKey, at: 0)
+        if keys.count > 300 { keys = Array(keys.prefix(300)) }
+        UserDefaults.standard.set(keys, forKey: "opendata.autoConsumedShotIDs")
+
+        var target: BeanBatch? = nil
+        if let pb = preparedBean, (shot.beanName.isEmpty || pb.name == shot.beanName) {
+            target = pb
+        } else if !shot.beanName.isEmpty {
+            target = beanBatches.first(where: { $0.name == shot.beanName })
+        }
+        guard let bean = target, let idx = beanBatches.firstIndex(where: { $0.id == bean.id }) else { return }
+
+        let grams = BrewConsumptionLogic.doseToDeduct(shot: shot)
+        let updated = beanBatches[idx].consuming(grams)
+        beanBatches[idx] = updated
+        beanLedger.insert(BeanLedgerEntry(batchId: updated.id, batchName: updated.name, kind: "CONSUME",
+                                          deltaGrams: -grams, note: "出杯自动扣豆（\(shot.profileName)）"), at: 0)
+        if beanLedger.count > 300 { beanLedger = Array(beanLedger.prefix(300)) }
+        LocalStore.save(beanBatches, file: "beans.json")
+        LocalStore.save(beanLedger, file: "bean_ledger.json")
+        recordEvent("bean.auto_consumed", "\(updated.name) -\(Int(grams.rounded()))g（自动扣豆）")
+        showToast("自动扣豆 \(Int(grams.rounded()))g · \(updated.name) 余 \(Int(updated.remainingGrams))g")
+    }
+
+    func applyBeanSelectionIntelligence(_ b: BeanBatch) {
+        var chosenCurve: BrewProfile = selectedProfile
+        if let cidStr = b.defaultCurveIdString, let cid = UUID(uuidString: cidStr),
+           let bound = allProfiles.first(where: { $0.id == cid }) {
+            selectedProfileID = bound.id
+            chosenCurve = bound
+        }
+        let candidates = shots.filter { !$0.isMock && $0.beanName == b.name }
+        for shot in candidates.prefix(6) {
+            if let advice = DialInAdvisor.advice(tags: shot.tasteTags, notes: shot.notes, shot: shot, baseTempC: chosenCurve.brewTempC) {
+                pendingDialInPrompt = DialInPromptItem(beanID: b.id, beanName: b.name, advice: advice,
+                                                       baseTempC: Double(chosenCurve.brewTempC), targetProfileID: chosenCurve.id)
+                return
+            }
+        }
+    }
+
+    func acceptDialInPrompt(_ prompt: DialInPromptItem) {
+        pendingDialInPrompt = nil
+        let base = allProfiles.first(where: { $0.id == prompt.targetProfileID }) ?? selectedProfile
+        let adj = DialInAdvisor.adjustedProfile(base: base, advice: prompt.advice)
+        if !userProfiles.contains(where: { $0.id == adj.id }) {
+            userProfiles.insert(adj, at: 0)
+        }
+        selectedProfileID = adj.id
+        openExtraction(profile: adj)
+    }
+
 
     /// 萃取工作台「秤读数 g」显示的克重：本杯净液重（已扣本杯自动归零点）。
     /// 刚停萃时保留本杯成绩不抹零，下一次开始萃取时自动归零。
@@ -477,6 +650,13 @@ final class AppModel: ObservableObject {
         }
 
         guard machine.isConnected, machine.isReady else {
+            if Date() < bleRecoveryWindowUntil {
+                if trackerActive {
+                    trackerStart = trackerStart.addingTimeInterval(0.2)
+                    trackerLastSampleDate = Date()
+                }
+                return
+            }
             if trackerActive {
                 // 萃取途中断连：保留半截历史 + 声光告警提醒立即按机身键，绝不静默丢弃假装没事
                 if trackerSamples.count >= 10 {
@@ -563,6 +743,21 @@ final class AppModel: ObservableObject {
         let elapsed = Date().timeIntervalSince(trackerStart)
         let scaleSnap = currentScaleSnapshot()
         // 基线只在秤有新鲜读数时扣除；无秤时净重恒为 0，绝不拿机身恒 0 冒充秤读数触发逻辑
+        if scaleSnap.hasFresh, elapsed <= 15.0 {
+            let nowD = Date()
+            let prev = scaleJumpHistory.last
+            scaleJumpHistory.append((nowD, scaleSnap.weight))
+            if scaleJumpHistory.count > 12 { scaleJumpHistory.removeFirst(scaleJumpHistory.count - 12) }
+            if nowD.timeIntervalSince(lastAutoCupTareAt) > 2.0, let p = prev,
+               ScaleAutoTareLogic.shouldAutoZeroForCupPlacement(prevWeight: p.weight, prevAt: p.date, currentWeight: scaleSnap.weight, currentAt: nowD, brewStartAt: trackerStart) {
+                let preJumpNet = p.weight - trackerBaselineWeight
+                if preJumpNet < 12.0 {
+                    lastAutoCupTareAt = nowD
+                    applySoftwareZeroOffset(scaleSnap.weight)
+                    showToast("检测到刚放置杯子，已自动补去皮归零")
+                }
+            }
+        }
         let w = scaleSnap.hasFresh ? max(0, scaleSnap.weight - trackerBaselineWeight) : 0.0
         let vc = FreehandLiveLogic.volumeCompensation(rawVolume: t.volumeMl, previousRawVolume: trackerLastRawVolumeMl, currentOffset: trackerVolumeOffsetMl)
         trackerVolumeOffsetMl = vc.offset
@@ -647,13 +842,25 @@ final class AppModel: ObservableObject {
             }
         }
         if let suffix = finishSuffix { name += suffix }
-        let shot = ShotRecord(startedAt: trackerStart, endedAt: Date(), profileId: snapshot.id, profileName: name,
+        var shot = ShotRecord(startedAt: trackerStart, endedAt: Date(), profileId: snapshot.id, profileName: name,
                               profileSnapshot: snapshot, beanName: preparedBean?.name ?? settings.beanInput.beanName,
                               doseG: preparedBean != nil ? settings.preparedDoseG : settings.beanInput.doseG,
                               targetYieldG: snapshot.finishKind == .weight ? snapshot.finishValue : 0,
                               measuredYieldG: yield, durationS: max(0.1, duration), peakPressure: trackerPeakP,
                               avgPressure: avgP, peakFlow: trackerSamples.map { $0.flow }.max() ?? 0,
                               samples: trackerSamples, isMock: machine.isMockMode)
+        if let ctx = pourOverLogContext {
+            let ctxEnd = ctx.endedAt
+            let withinTime = (ctxEnd == nil || Date().timeIntervalSince(ctxEnd!) < 6.0) && trackerStart >= ctx.startedAt.addingTimeInterval(-5)
+            if withinTime {
+                shot.profileName = ctx.profile.name
+                shot.profileId = ctx.profile.id
+                shot.profileSnapshot = ctx.profile
+                shot.doseG = ctx.doseG
+                shot.targetYieldG = Double(ctx.profile.stages.reduce(0.0) { $0 + ($1.targetWaterMl ?? 0) })
+                if ctxEnd != nil { pourOverLogContext = nil }
+            }
+        }
         addShot(shot)
         recordEvent(finishSuffix == nil ? "shot.completed" : "shot.interrupted", "\(shot.profileName) · \(String(format: "%.1f", shot.measuredYieldG))g")
         if finishSuffix == nil && settings.autoReviewAfterShot && !shot.isMock && shot.samples.count >= 10 {

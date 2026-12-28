@@ -42,6 +42,55 @@ struct RootView: View {
     @State private var showOnboarding = false
     @State private var showMachineConnect = false
     @State private var showQuickDeviceSheet = false
+    @AppStorage("opendata.home.viewMode") private var homeViewMode = "machine"
+
+    @ViewBuilder
+    private var crossPageActivityPills: some View {
+        let isBrewRunning = machine.runStatus == .profile || machine.runStatus == .manual || machine.runStatus == .freeVariable || machine.isFreeModeTransitioning || machine.isBrewingLikeState
+        let embeddedBenchOpen = (destination == .home && homeViewMode == "curves")
+        if machine.linkRecoveryStage > 0 {
+            HStack(spacing: 8) {
+                Image(systemName: "antenna.radiowaves.left.and.right").foregroundColor(.blue).font(.caption)
+                Text("蓝牙链路自恢复中（Stage \(machine.linkRecoveryStage)/3）· 萃取保持不归档")
+                    .font(.caption.weight(.semibold)).foregroundColor(Theme.studioInk(scheme))
+            }
+            .padding(.horizontal, 14).padding(.vertical, 9)
+            .background(Theme.studioCard(scheme).opacity(0.97))
+            .clipShape(Capsule())
+            .overlay(Capsule().stroke(Color.blue.opacity(0.6), lineWidth: 1))
+            .shadow(color: Color.black.opacity(0.15), radius: 8, x: 0, y: 3)
+            .allowsHitTesting(false)
+        } else if isBrewRunning, !model.isExtractionVisible, !embeddedBenchOpen {
+            Button {
+                model.isExtractionVisible = true
+            } label: {
+                HStack(spacing: 8) {
+                    Circle().fill(Theme.readyGreen).frame(width: 8, height: 8)
+                    Text("萃取进行中 · \(String(format: "%.1f", machine.telemetry.pressureBar)) bar · \(Int(max(0, machine.telemetry.weightG).rounded()))g · 点按返回大屏")
+                        .font(.caption.weight(.semibold)).foregroundColor(Theme.studioInk(scheme))
+                }
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(Theme.studioCard(scheme).opacity(0.98))
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(Theme.readyGreen.opacity(0.75), lineWidth: 1))
+                .shadow(color: Color.black.opacity(0.16), radius: 8, x: 0, y: 3)
+            }
+            .buttonStyle(.plain)
+        } else if machine.isConnected, !isBrewRunning, machine.config.brewBoilerEnabled,
+                  machine.telemetry.brewTempC > 30, abs(machine.telemetry.brewTempC - Double(machine.config.brewTempTarget)) > 2.5,
+                  !model.isExtractionVisible, !embeddedBenchOpen {
+            HStack(spacing: 8) {
+                Circle().fill(Color.orange).frame(width: 8, height: 8)
+                Text("锅炉预热中 \(Int(machine.telemetry.brewTempC.rounded()))°C → 目标 \(machine.config.brewTempTarget)°C")
+                    .font(.caption.weight(.semibold)).foregroundColor(Theme.studioInk(scheme))
+            }
+            .padding(.horizontal, 14).padding(.vertical, 9)
+            .background(Theme.studioCard(scheme).opacity(0.96))
+            .clipShape(Capsule())
+            .overlay(Capsule().stroke(Color.orange.opacity(0.55), lineWidth: 1))
+            .allowsHitTesting(false)
+        }
+    }
 
     private var visibleDests: [OHDest] {
         var list: [OHDest] = [.home, .curves, .history]
@@ -79,6 +128,7 @@ struct RootView: View {
         .background(Theme.shellBg(scheme))
         .overlay(alignment: .top) {
             VStack(spacing: 8) {
+                crossPageActivityPills
                 if let secs = model.autoFlushCountdownRemaining {
                     Button {
                         model.cancelAutoFlushCountdown()
@@ -123,6 +173,25 @@ struct RootView: View {
             OnboardingView {
                 UserDefaults.standard.set(true, forKey: "opendata.oh.onboarded")
                 showOnboarding = false
+            }
+        }
+        .fullScreenCover(isPresented: $model.activeBeanBarVisible) {
+            TodayBeanBarView(onOpenBeanInventory: { destination = .beans })
+                .environmentObject(model)
+        }
+        .overlay(alignment: .bottom) {
+            if let prompt = model.pendingDialInPrompt, !model.activeBeanBarVisible, !model.isExtractionVisible {
+                ZStack {
+                    Color.black.opacity(0.22)
+                        .ignoresSafeArea()
+                        .onTapGesture { model.pendingDialInPrompt = nil }
+                    VStack {
+                        Spacer()
+                        DialInPromptCardView(prompt: prompt)
+                            .environmentObject(model)
+                    }
+                }
+                .transition(.opacity)
             }
         }
         .onAppear {

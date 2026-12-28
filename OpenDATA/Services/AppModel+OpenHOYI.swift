@@ -10,6 +10,7 @@ extension AppModel {
         let line = "\(fmt.string(from: Date())) \(kind) \(detail)"
         eventLog.insert(line, at: 0)
         if eventLog.count > 80 { eventLog = Array(eventLog.prefix(80)) }
+        appendStructuredEventFromKind(kind, detail)
     }
 
     // MARK: A–D preset slots (OpenHOYI PresetSlots.userFacing = 1...4, label 'A'..'D')
@@ -67,6 +68,8 @@ extension AppModel {
             beanLedger.insert(BeanLedgerEntry(batchId: b.id, batchName: b.name, kind: "ADD", deltaGrams: b.remainingGrams, note: "录入豆仓"), at: 0)
         }
         if beanLedger.count > 300 { beanLedger = Array(beanLedger.prefix(300)) }
+        LocalStore.save(beanBatches, file: "beans.json")
+        LocalStore.save(beanLedger, file: "bean_ledger.json")
         recordEvent("bean.saved", b.name)
         showToast("已保存豆子「\(b.name)」")
     }
@@ -74,6 +77,8 @@ extension AppModel {
     func deleteBeanBatch(id: UUID) {
         beanBatches.removeAll { $0.id == id }
         if settings.activeBeanIDString == id.uuidString { settings.activeBeanIDString = "" }
+        LocalStore.save(beanBatches, file: "beans.json")
+        LocalStore.save(beanLedger, file: "bean_ledger.json")
     }
 
     func adjustBeanStock(id: UUID, delta: Double, note: String = "手动扣减/补充") {
@@ -82,6 +87,8 @@ extension AppModel {
         b.remainingGrams = max(0, b.remainingGrams + delta)
         beanBatches[idx] = b
         beanLedger.insert(BeanLedgerEntry(batchId: id, batchName: b.name, kind: delta >= 0 ? "ADD" : "CONSUME", deltaGrams: delta, note: note), at: 0)
+        LocalStore.save(beanBatches, file: "beans.json")
+        LocalStore.save(beanLedger, file: "bean_ledger.json")
         showToast("\(b.name) 余量 \(Int(b.remainingGrams))g")
     }
 
@@ -92,6 +99,7 @@ extension AppModel {
         settings.beanInput.doseG = settings.preparedDoseG
         if let b { settings.beanInput.beanName = b.name }
         recordEvent("bean.prepared", "\(b?.name ?? "清除") · \(settings.preparedDoseG)g")
+        if let b { applyBeanSelectionIntelligence(b) }
     }
 
     /// Consume one prepared dose from inventory (called after a brew is logged or explicitly by user).

@@ -197,6 +197,31 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Button {
+                        model.activeBeanBarVisible = true
+                    } label: {
+                        Label("今日豆单 / DATA BAR（莫兰迪豆卡与下杯提醒）", systemImage: "cup.and.saucer")
+                            .font(.subheadline)
+                    }
+                    NavigationLink {
+                        PourOverSEQView().environmentObject(model)
+                    } label: {
+                        Label("手冲 SEQ 编排与 xBloom 配方导入", systemImage: "drop.triangle")
+                            .font(.subheadline)
+                    }
+                    NavigationLink {
+                        PrinterSettingsView().environmentObject(model)
+                    } label: {
+                        Label("曲线杯贴打印机（小票机 / 硕方 T50）", systemImage: "printer")
+                            .font(.subheadline)
+                    }
+                } header: {
+                    Label("豆单、手冲与杯贴", systemImage: "sparkles")
+                } footer: {
+                    Text("有效出杯自动扣豆（冲洗/极短记录不误扣）；选豆自动带出默认曲线，并可依据上次口感给出下杯调参提醒。")
+                }
+
+                Section {
                     // 1. 选择服务商（2 列网格一屏看全，绿点表示已保存 Key）
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {

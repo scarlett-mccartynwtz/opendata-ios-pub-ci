@@ -66,7 +66,7 @@ struct BeansView: View {
                         }
                     }
                 } header: {
-                    HStack { Text("咖啡豆批次 (\(model.beanBatches.count))"); Spacer(); Button("＋ 新增") { model.beanFormDraft = BeanBatch(name: "") } }
+                    HStack { Text("咖啡豆批次 (\(model.beanBatches.count))"); Spacer(); Button("今日豆单") { model.activeBeanBarVisible = true }.font(.caption.weight(.semibold)); Button("＋ 新增") { model.beanFormDraft = BeanBatch(name: "") } }
                 }
             }
             .navigationTitle("豆子库存")

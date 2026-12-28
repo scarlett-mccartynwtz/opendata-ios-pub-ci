@@ -82,6 +82,12 @@ final class MachineManager: ObservableObject {
     private let ble = WendougeeBLETransport()
     private var userInitiatedDisconnect = false
     private var lastPeripheralID: UUID?
+    // MARK: - #363 BLE 下行卡死 3 步自恢复
+    var onLinkRecoveryWindowChanged: ((TimeInterval?) -> Void)?
+    @Published private(set) var linkRecoveryStage: Int = 0
+    private var consecutiveCommFailures: Int = 0
+    private var linkRecoveryTask: Task<Void, Never>? = nil
+
     private var modbusStream = ModbusStreamReassembler()
     private var controlStream = ControlFrameStream()
     private var pollTask: Task<Void, Never>?
@@ -293,6 +299,7 @@ final class MachineManager: ObservableObject {
     }
 
     func disconnect() {
+        cancelLinkSelfRecovery()
         userInitiatedDisconnect = true
         freeTransitionToken = UUID()
         isFreeModeTransitioning = false
@@ -590,6 +597,131 @@ final class MachineManager: ObservableObject {
         return c
     }
 
+    // MARK: - #363 BLE 下行卡死自恢复实现（Stage1 主动探测 -> Stage2 直连重连 -> Stage3 扫描找回退避）
+
+    private func checkLinkStallAndRecoverIfNeeded() {
+        guard isConnected, isReady, !userInitiatedDisconnect, !isMockMode else { return }
+        guard linkRecoveryTask == nil else { return }
+        // 连续至少 8 次遥测读取全部超时（约 8~10 秒无一条下行回包）且非萃取命令高峰，确认下行卡死
+        guard consecutiveCommFailures >= 8 else { return }
+        guard runStatus != .profile || activeCommand == nil else { return }
+        startLinkSelfRecovery()
+    }
+
+    func cancelLinkSelfRecovery() {
+        linkRecoveryTask?.cancel()
+        linkRecoveryTask = nil
+        consecutiveCommFailures = 0
+        if linkRecoveryStage != 0 {
+            linkRecoveryStage = 0
+            onLinkRecoveryWindowChanged?(nil)
+        }
+    }
+
+    private func startLinkSelfRecovery() {
+        linkRecoveryTask?.cancel()
+        consecutiveCommFailures = 0
+        linkRecoveryStage = 1
+        onLinkRecoveryWindowChanged?(50)
+        log("⚠️ 蓝牙下行连续超时无回包，启动 #363 三步链路自恢复…")
+        linkRecoveryTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.linkRecoveryTask = nil }
+
+            // ---- Stage 1: 主动遥测探测重试 ----
+            for _ in 0..<3 {
+                if Task.isCancelled { return }
+                _ = try? await self.readTelemetryNow()
+                if self.telemetryAgeSeconds < 1.5 {
+                    self.finishLinkSelfRecovery(ok: true, note: "Stage1 主动探测恢复成功")
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 800_000_000)
+            }
+
+            // ---- Stage 2: 干净直连重连（不清用户意图标志，走标准初始化流程）----
+            self.linkRecoveryStage = 2
+            self.onLinkRecoveryWindowChanged?(45)
+            self.log("Stage1 无效，执行 Stage2 直连重连…")
+            let savedID = self.lastPeripheralID
+            let savedName = UserDefaults.standard.string(forKey: "opendata.lastMachineName") ?? ""
+            self.reconnectTask?.cancel()
+            self.ble.stopScan()
+            self.ble.disconnect()
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            if Task.isCancelled { return }
+            if let id = savedID {
+                self.connect(peripheralID: id, keepTargetMatch: true)
+            } else {
+                self.reconnectLast(savedIDString: "")
+            }
+            let s2Deadline = Date().addingTimeInterval(16)
+            while Date() < s2Deadline && !Task.isCancelled {
+                if self.isConnected && self.isReady {
+                    _ = try? await self.readTelemetryNow()
+                    if self.telemetryAgeSeconds < 1.5 {
+                        self.finishLinkSelfRecovery(ok: true, note: "Stage2 直连重连恢复成功")
+                        return
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+
+            // ---- Stage 3: 扫描找回 + 指数退避重试（2 轮）----
+            self.linkRecoveryStage = 3
+            self.onLinkRecoveryWindowChanged?(34)
+            self.log("Stage2 超时，执行 Stage3 扫描找回…")
+            let backoffs: [UInt64] = [2_000_000_000, 4_000_000_000]
+            for (round, bo) in backoffs.enumerated() {
+                if Task.isCancelled { return }
+                try? await Task.sleep(nanoseconds: bo)
+                self.reconnectTask?.cancel()
+                if !savedName.isEmpty { self.pendingScanMatchKey = savedName }
+                self.ble.startScan()
+                self.isScanning = true
+                let scanDeadline = Date().addingTimeInterval(6)
+                while Date() < scanDeadline && !Task.isCancelled {
+                    if self.isConnected && self.isReady { break }
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                }
+                self.ble.stopScan()
+                self.isScanning = false
+                if !self.isConnected, let id = savedID {
+                    self.connect(peripheralID: id, keepTargetMatch: true)
+                    try? await Task.sleep(nanoseconds: 6_000_000_000)
+                }
+                if self.isConnected && self.isReady {
+                    _ = try? await self.readTelemetryNow()
+                    if self.telemetryAgeSeconds < 1.5 {
+                        self.finishLinkSelfRecovery(ok: true, note: "Stage3 第 \(round + 1) 轮扫描找回成功")
+                        return
+                    }
+                }
+            }
+
+            // 三步均未恢复：立即关闭恢复保护窗口，交回原断连中断归档/声光告警与后台 autoReconnect
+            self.linkRecoveryStage = 0
+            self.onLinkRecoveryWindowChanged?(nil)
+            self.consecutiveCommFailures = 0
+            self.log("❌ 三步自恢复均未成功，已退出保护窗口并交回原断连告警与后台重连机制")
+        }
+    }
+
+    private func finishLinkSelfRecovery(ok: Bool, note: String) {
+        linkRecoveryStage = 0
+        onLinkRecoveryWindowChanged?(nil)
+        consecutiveCommFailures = 0
+        if ok {
+            log("✅ 链路自恢复完成：\(note)")
+            // #366 状态核对：恢复瞬间立即强制拉取一次机器运行状态与遥测，防止沿用断链前缓存的 runStatus
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = try? await self.readTelemetryNow()
+                _ = try? await self.refreshStatusNow(isBackgroundPoll: false)
+            }
+        }
+    }
+
     private func startPollingLoop() {
         pollTask?.cancel()
         pollTask = Task { [weak self] in
@@ -605,6 +737,12 @@ final class MachineManager: ObservableObject {
                 let idleQueue = self.activeCommand == nil && self.commandQueue.isEmpty
                 if idleQueue {
                     _ = try? await self.readTelemetryNow()
+                    if self.telemetryAgeSeconds < 1.5 {
+                        self.consecutiveCommFailures = 0
+                    } else {
+                        self.consecutiveCommFailures += 1
+                        self.checkLinkStallAndRecoverIfNeeded()
+                    }
                     _ = try? await self.refreshStatusNow(isBackgroundPoll: true)
                 } else {
                     try? await Task.sleep(nanoseconds: 60_000_000)

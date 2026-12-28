@@ -111,6 +111,7 @@ struct CurvesView: View {
     @State private var showSortDialog = false
     @State private var showImportPicker = false
     @State private var showOrderEditor = false
+    @State private var showPourOverSEQ = false
     @State private var machineReadResult: BrewProfile? = nil
     @State private var isReadingMachineSlot = false
     @State private var listWidth: CGFloat = 0
@@ -209,12 +210,14 @@ struct CurvesView: View {
                 Button("新建本地曲线") { openNewProfile() }
                 Button("调整我的曲线顺序（自定义排序）") { showOrderEditor = true }
                 Button("导入曲线 JSON") { showImportPicker = true }
+                Button("手冲 SEQ 编排与 xBloom 导入") { showPourOverSEQ = true }
                 Button(isReadingMachineSlot ? "正在读取机身曲线…" : "从机身工作槽读取曲线（2048）") { readFromMachineSlot(isBinding: false) }
                 Button("从机身绑定槽读取曲线（2560）") { readFromMachineSlot(isBinding: true) }
                 Button("待确认提案收件箱") { model.inboxSheetPresented = true }
                 Button("取消", role: .cancel) {}
             }
             .sheet(isPresented: $showOrderEditor) { UserProfileOrderSheet() }
+            .sheet(isPresented: $showPourOverSEQ) { PourOverSEQView().environmentObject(model) }
             .confirmationDialog("排序与筛选", isPresented: $showSortDialog, titleVisibility: .visible) {
                 ForEach(StudioCurveSort.allCases, id: \.self) { s in
                     Button(sortMode == s ? "✓ \(s.rawValue)" : s.rawValue) { sortMode = s }

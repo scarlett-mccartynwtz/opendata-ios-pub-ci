@@ -108,7 +108,12 @@ extension AppModel {
             "alarmCode": t.errorCode, "alarmText": t.errorText as Any,
             "directScale": ["connected": scale.isConnected, "name": scale.connectedName, "weightG": ohR1(scale.weightG), "flowG": ohR2(scale.flowMlS), "batteryPercent": scale.batteryPercent as Any],
             "machineScaleName": m.connectedScaleName as Any, "presetsAD": presets,
-            "preparedBean": preparedBean.map { beanBrief($0) } as Any, "preparedDoseG": settings.preparedDoseG
+            "preparedBean": preparedBean.map { beanBrief($0) } as Any, "preparedDoseG": settings.preparedDoseG,
+            "connectionState": m.linkRecoveryStage > 0 ? "recovering" : (m.isConnected ? "connected" : "disconnected"),
+            "linkRecoveryStage": m.linkRecoveryStage,
+            "lifecycle": t.pressureBar > 0.5 || m.isBrewingLikeState ? "brewing" : "standby",
+            "alarms": t.errorCode != 0 ? [t.errorText] : [String](),
+            "latestCompletedShotId": lastCompletedUnratedShotID?.uuidString as Any
         ]
     }
 
@@ -276,6 +281,47 @@ extension AppModel {
                 return OHToolOutcome(text: ohEncode(["error": "shot_not_found"]))
             }
             return OHToolOutcome(text: ohEncode(["shotId": sid, "aiReview": (shot.aiReview.isEmpty ? NSNull() as Any : shot.aiReview as Any)]))
+        case "get_brew_lifecycle_events":
+            let sinceId = ohArgInt(args, "sinceId", 0)
+            let limit = min(max(ohArgInt(args, "limit", 30), 1), 100)
+            let matched = structuredEvents.filter { $0.id > sinceId }.prefix(limit).reversed()
+            let iso = ISO8601DateFormatter()
+            let items: [[String: Any]] = matched.map { ev in
+                var d: [String: Any] = [
+                    "id": ev.id, "type": ev.type, "timestamp": iso.string(from: ev.date),
+                    "summary": ev.summary, "detail": ev.detail
+                ]
+                d["shotId"] = ev.shotId as Any? ?? NSNull()
+                d["beanBatchId"] = ev.beanBatchId as Any? ?? NSNull()
+                return d
+            }
+            var followUp: Any = NSNull()
+            if let cand = shots.first(where: { !$0.isMock && !$0.profileName.contains("中断") && $0.tasteTags.isEmpty && $0.notes.isEmpty }) {
+                followUp = ["shotId": cand.id.uuidString, "beanName": cand.beanName, "profileName": cand.profileName,
+                            "suggestedQuestion": "刚喝完这杯「\(cand.beanName.isEmpty ? cand.profileName : cand.beanName)」口感如何？偏酸、偏苦、偏淡还是有涩感？告诉我就帮你记到复盘并给下杯微调建议。"] as [String: Any]
+            }
+            return OHToolOutcome(text: ohEncode(["events": items, "latestEventId": structuredEvents.first?.id ?? 0, "pendingTasteFollowUp": followUp]))
+        case "bind_bean_default_curve":
+            guard settings.mcpAllowWriteBeans else { return scopeDisabled("write:beans") }
+            guard let bStr = args["batchId"] as? String, let uuid = UUID(uuidString: bStr),
+                  let idx = beanBatches.firstIndex(where: { $0.id == uuid }) else {
+                return OHToolOutcome(text: ohEncode(["error": "bean_not_found"]))
+            }
+            let cStr = (args["curveId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if cStr.isEmpty {
+                var b = beanBatches[idx]
+                b.defaultCurveIdString = nil
+                saveBeanBatch(b)
+                return OHToolOutcome(text: ohEncode(["status": "unbound", "batchId": bStr]))
+            }
+            guard let curveUUID = UUID(uuidString: cStr), let curve = allProfiles.first(where: { $0.id == curveUUID }) else {
+                return OHToolOutcome(text: ohEncode(["error": "curve_not_found"]))
+            }
+            var b = beanBatches[idx]
+            b.defaultCurveIdString = curve.id.uuidString
+            saveBeanBatch(b)
+            return OHToolOutcome(text: ohEncode(["status": "bound", "batchId": bStr, "curveId": curve.id.uuidString, "curveName": curve.name]))
+
         case "list_recent_events":
             let limit = min(max(ohArgInt(args, "limit", 20), 1), 50)
             return OHToolOutcome(text: ohEncode(["events": Array(eventLog.prefix(limit))]))
