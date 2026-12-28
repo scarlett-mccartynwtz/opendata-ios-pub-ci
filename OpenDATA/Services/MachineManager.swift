@@ -130,8 +130,8 @@ final class MachineManager: ObservableObject {
 
     // 自由手控实时会话状态（萃取中滑动变压/变流）
     @Published var freeSessionMode: StagePriority = .pressure
-    @Published var freeTargetPressure: Double = 6.0
-    @Published var freeTargetFlow: Double = 4.0
+    @Published var freeTargetPressure: Double = 0.0
+    @Published var freeTargetFlow: Double = 0.0
     @Published var isFreeModeTransitioning: Bool = false
     /// 切入自由模式/切维度过渡前的机身运行状态快照（与 isFreeModeTransitioning 同事务读写，供 UI 保持会话连续不闪）
     private(set) var preFreeTransitionStatus: MachineRunStatus = .idle
@@ -217,6 +217,7 @@ final class MachineManager: ObservableObject {
     }
 
     var isBrewingLikeState: Bool {
+        if isFreeModeTransitioning { return true }
         switch runStatus {
         case .profile, .manual, .freeVariable: return true
         default: return telemetry.pressureBar > 1.0

@@ -202,9 +202,6 @@ struct ExtractionRunningView: View {
     @State private var showReferenceOverlay = false
 
     @AppStorage("opendata.extraction.freehandMode") private var freehandModePref = false
-    @State private var fhInitialMode: StagePriority = .pressure
-    @State private var fhInitialPressure: Double = 6.0
-    @State private var fhInitialFlow: Double = 4.0
     @State private var fhAutoStop = false
     @State private var fhTargetWeight: Double = 36.0
     @State private var fhSwitchMode: StagePriority = .pressure
@@ -743,10 +740,8 @@ struct ExtractionRunningView: View {
                     }
                     if benchRunStatus == .freeVariable || machine.isFreeModeTransitioning {
                         freehandLiveDeck(compact: true)
-                    } else if benchRunStatus == .profile || benchRunStatus == .manual {
+                    } else if benchRunStatus == .profile || benchRunStatus == .manual || freehandModePref {
                         freehandTakeoverCard(compact: true)
-                    } else if freehandModePref {
-                        freehandIdleConfigCard(compact: true)
                     }
                     actionButtonsRowCompact
                     HStack(spacing: 6) {
@@ -1009,7 +1004,7 @@ struct ExtractionRunningView: View {
                     } else {
                         extractionModePickerBar(compact: true)
                         if freehandModePref {
-                            freehandIdleConfigCard(compact: true)
+                            freehandUnifiedCard(compact: true)
                         } else {
                             benchSideSummaryCard
                         }
@@ -1070,7 +1065,6 @@ struct ExtractionRunningView: View {
 
     private func portraitBench(elapsed: Double) -> some View {
         // 固定骨架：待机、曲线萃取中、手滑接管后共用同一布局与同一高度，接管时框不放大、不移位。
-        let showIdleFreeConfig = benchRunStatus == .idle && freehandModePref && !machine.isFreeModeTransitioning
         let modeLocked = benchRunStatus != .idle || machine.isFreeModeTransitioning
         return ScrollView {
             VStack(alignment: .leading, spacing: 12) {
@@ -1082,13 +1076,8 @@ struct ExtractionRunningView: View {
                 extractionModePickerBar(compact: true)
                     .disabled(modeLocked)
                     .opacity(modeLocked ? 0.65 : 1.0)
-                if showIdleFreeConfig {
-                    freehandIdleConfigCard(compact: false)
-                        .accessibilityIdentifier("freehandIdleConfigCardView")
-                } else {
-                    // 无论曲线运行未接管、接管中还是已接管，统一渲染同一张大号固定卡片
-                    freehandUnifiedCard(compact: false)
-                }
+                // 待机、自由手滑待机、曲线运行、接管中、手滑运行统一渲染同一张 0 起步固定尺寸大卡，绝不切换卡片骨架
+                freehandUnifiedCard(compact: false)
                 actionButtonsRow
                 HStack(spacing: 8) {
                     Button { showBeanSheet = true } label: {
@@ -1105,11 +1094,11 @@ struct ExtractionRunningView: View {
                             .overlay(RoundedRectangle(cornerRadius: 9).stroke(Theme.studioBorder(scheme)))
                     }
                 }
-                if showIdleFreeConfig {
+                if freehandModePref && !isLiveRunning && benchRunStatus == .idle && !machine.isFreeModeTransitioning {
                     if let blocker = freeHandStartBlocker {
                         Text(blocker).font(.caption2).foregroundColor(Theme.studioMuted(scheme))
                     }
-                } else if !canStartNow && !isLiveRunning && !machine.isFreeModeTransitioning {
+                } else if !freehandModePref && !canStartNow && !isLiveRunning && !machine.isFreeModeTransitioning {
                     HStack(alignment: .top, spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill").font(.caption2).foregroundColor(Theme.studioMuted(scheme))
                         Text(startBlockerReason).font(.caption2).foregroundColor(Theme.studioMuted(scheme))
@@ -1238,14 +1227,14 @@ struct ExtractionRunningView: View {
 
     private var chartDisplayProfile: BrewProfile {
         if isFreeHandChartContext {
-            let mode: StagePriority = pendingSwitchTargetMode ?? ((benchRunStatus == .freeVariable || machine.isFreeModeTransitioning) ? machine.freeSessionMode : fhInitialMode)
+            let mode: StagePriority = pendingSwitchTargetMode ?? ((benchRunStatus == .freeVariable || machine.isFreeModeTransitioning) ? machine.freeSessionMode : fhSwitchMode)
             let target: Double
             if pendingSwitchTargetMode != nil {
                 target = pendingSwitchTarget
             } else if benchRunStatus == .freeVariable || machine.isFreeModeTransitioning {
                 target = mode == .pressure ? machine.freeTargetPressure : machine.freeTargetFlow
             } else {
-                target = mode == .pressure ? fhInitialPressure : fhInitialFlow
+                target = 0.0
             }
             let elapsed = isLiveRunning ? max(0, Date().timeIntervalSince(startedAt)) : 0
             let dur = max(40, Int(elapsed) + 20)
@@ -1284,97 +1273,6 @@ struct ExtractionRunningView: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier(title)
-    }
-
-    private func freehandIdleConfigCard(compact: Bool) -> some View {
-        VStack(alignment: .leading, spacing: compact ? 6 : 10) {
-            HStack {
-                Text("手滑参数").font(.system(size: compact ? 11.5 : 13, weight: .bold)).foregroundColor(Theme.studioInk(scheme))
-                Spacer(minLength: 4)
-                Text("机身水温 \(Int(machine.config.brewTempTarget))°C").font(.system(size: compact ? 10 : 11.5)).foregroundColor(Theme.studioMuted(scheme))
-            }
-            Picker("初始维度", selection: $fhInitialMode) {
-                Text("滑杆变压 (bar)").tag(StagePriority.pressure)
-                Text("滑杆变流 (ml/s)").tag(StagePriority.flow)
-            }
-            .pickerStyle(.segmented)
-            .onChange(of: fhInitialMode) { m in
-                if m == .flow && !machine.capabilities.supportsFlowControl {
-                    fhInitialMode = .pressure
-                    model.showToast("\(machine.machineModel.displayName) 为单泵机型，仅支持变压")
-                    return
-                }
-                if m == .pressure && fhInitialPressure == 0 { fhInitialPressure = 6.0 }
-                if m == .flow && fhInitialFlow == 0 { fhInitialFlow = 4.0 }
-            }
-            .onChange(of: machine.capabilities.supportsFlowControl) { ok in
-                if !ok && fhInitialMode == .flow { fhInitialMode = .pressure }
-            }
-            .onAppear {
-                if !machine.capabilities.supportsFlowControl && fhInitialMode == .flow { fhInitialMode = .pressure }
-            }
-
-            let initVal = fhInitialMode == .pressure ? fhInitialPressure : fhInitialFlow
-            let initUpper = fhInitialMode == .pressure ? FreehandLiveLogic.maxPressureLimit(userMaxPressureBar: model.settings.maxAutoPressure) : FreehandLiveLogic.maxFlowLimit()
-            HStack {
-                Text(fhInitialMode == .pressure ? "初始压力" : "初始流量").font(.system(size: compact ? 11 : 12)).foregroundColor(Theme.studioMuted(scheme))
-                Spacer()
-                Text(String(format: "%.1f %@", initVal, fhInitialMode == .pressure ? "bar" : "ml/s"))
-                    .font(.system(size: compact ? 12 : 13, weight: .semibold).monospacedDigit()).foregroundColor(Theme.studioInk(scheme))
-            }
-            Slider(value: Binding(
-                get: { fhInitialMode == .pressure ? fhInitialPressure : fhInitialFlow },
-                set: { v in
-                    if fhInitialMode == .pressure { fhInitialPressure = v } else { fhInitialFlow = v }
-                }
-            ), in: 0.5...initUpper, step: 0.1)
-            .tint(Theme.studioPrimary(scheme))
-
-            if !compact {
-                HStack(spacing: 6) {
-                    Text("快捷水温：").font(.caption2).foregroundColor(Theme.studioMuted(scheme))
-                    ForEach([88, 92, 94], id: \.self) { t in
-                        Button {
-                            model.runAsyncAction("设水温") { try await machine.setBrewTemperature(t) }
-                        } label: {
-                            Text("\(t)°C").font(.caption2.weight(.medium))
-                                .foregroundColor(Theme.studioInk(scheme))
-                                .padding(.horizontal, 8).padding(.vertical, 4)
-                                .background(Theme.actionIdleBg(scheme)).clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    Spacer()
-                }
-            }
-
-            Toggle("到液重自动停萃", isOn: $fhAutoStop)
-                .font(.system(size: compact ? 11 : 12.5, weight: .medium))
-                .foregroundColor(Theme.studioInk(scheme))
-                .tint(Theme.readyGreen)
-            if fhAutoStop {
-                HStack {
-                    Text("目标液重").font(.caption).foregroundColor(Theme.studioMuted(scheme))
-                    Spacer()
-                    Button { fhTargetWeight = max(15.0, fhTargetWeight - 2) } label: {
-                        Image(systemName: "minus.circle.fill").font(.body).foregroundColor(Theme.studioInk(scheme))
-                    }.buttonStyle(.plain)
-                    Text("\(Int(fhTargetWeight)) g").font(.subheadline.bold().monospacedDigit()).foregroundColor(Theme.studioInk(scheme)).frame(width: 52)
-                    Button { fhTargetWeight = min(100.0, fhTargetWeight + 2) } label: {
-                        Image(systemName: "plus.circle.fill").font(.body).foregroundColor(Theme.studioInk(scheme))
-                    }.buttonStyle(.plain)
-                }
-            }
-            if !compact {
-                Text("开萃后会在下方曲线图上出现大尺寸滑轨，按住任意位置上下拖动即可实时变压或变流。")
-                    .font(.caption2).foregroundColor(Theme.studioMuted(scheme))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .padding(compact ? 9 : 12)
-        .background(Theme.studioCard(scheme))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.studioBorder(scheme), lineWidth: 1))
     }
 
     private func freehandLiveDeck(compact: Bool) -> some View {
@@ -1849,8 +1747,9 @@ struct ExtractionRunningView: View {
         startError = nil
         startStageText = ""
         fhInfoText = nil
-        let mode: StagePriority = machine.capabilities.supportsFlowControl ? fhInitialMode : .pressure
-        let initTarget = mode == .pressure ? fhInitialPressure : fhInitialFlow
+        let mode: StagePriority = machine.capabilities.supportsFlowControl ? fhSwitchMode : .pressure
+        // 从 0 起步进入自由模式：开泵初始目标为 0 bar（或 0 ml/s），按住滑轨推离 0 实时线性加压
+        let initTarget: Double = 0.0
         Task { @MainActor in
             do {
                 model.freeAutoStopEnabled = fhAutoStop
@@ -1909,8 +1808,6 @@ struct ExtractionRunningView: View {
         freeSessionLocked = true
         sessionWasFreeHand = true
         fhSwitchMode = mode
-        fhInitialMode = mode
-        if mode == .pressure { fhInitialPressure = clamped } else { fhInitialFlow = clamped }
         // 同步到量自动停参数副本，但不改用户在手滑卡上的开关选择
         fhAutoStop = model.freeAutoStopEnabled
         fhTargetWeight = model.freeAutoStopWeightG
@@ -2467,7 +2364,7 @@ struct ManualControlSheet: View {
     @State private var manualSeconds: Double = 4
     @State private var manualBar: Double = 9.0
     @State private var freeMode: StagePriority = .pressure
-    @State private var freeTarget: Double = 6.0
+    @State private var freeTarget: Double = 0.0
     @State private var grindSize: Int = 240
     @State private var grindRPM: Int = 500
     @State private var confirmText: String? = nil
@@ -2579,7 +2476,7 @@ struct ManualControlSheet: View {
                         model.showToast("\(machine.machineModel.displayName) 为单泵机型，仅支持变压")
                         return
                     }
-                    freeTarget = m == .pressure ? machine.freeTargetPressure : machine.freeTargetFlow
+                    freeTarget = machine.runStatus == .freeVariable ? (m == .pressure ? machine.freeTargetPressure : machine.freeTargetFlow) : 0.0
                     guard machine.runStatus == .freeVariable else { return }
                     let blocker = FreehandLiveLogic.switchBlockerReason(
                         isConnected: machine.isConnected || machine.isMockMode, isMockMode: machine.isMockMode,
@@ -2609,7 +2506,12 @@ struct ManualControlSheet: View {
                         .font(.subheadline.bold()).foregroundColor(ink)
                     Slider(value: Binding(get: { freeTarget }, set: { v in
                         freeTarget = v
-                        if machine.runStatus == .freeVariable { machine.setFreeTargetLive(mode: freeMode, target: v, userMaxPressureBar: model.settings.maxAutoPressure, immediate: false) }
+                        let m: StagePriority = (freeMode == .flow && !machine.capabilities.supportsFlowControl) ? .pressure : freeMode
+                        if machine.runStatus == .freeVariable {
+                            machine.setFreeTargetLive(mode: m, target: v, userMaxPressureBar: model.settings.maxAutoPressure, immediate: false)
+                        } else if machine.runStatus == .idle && !isStartingManual && v >= 0.3 {
+                            startManualFreeLinear(target: v, mode: m)
+                        }
                     }), in: freeLower...freeUpper, step: 0.1) { editing in
                         if !editing && machine.runStatus == .freeVariable {
                             machine.setFreeTargetLive(mode: freeMode, target: freeTarget, userMaxPressureBar: model.settings.maxAutoPressure, immediate: true)
@@ -2715,8 +2617,24 @@ struct ManualControlSheet: View {
         }
     }
 
-    private var freeLower: Double { 0.5 }
+    private var freeLower: Double { 0.0 }
     private var freeUpper: Double { freeMode == .pressure ? min(12.0, max(2.0, model.settings.maxAutoPressure)) : 12.0 }
+
+    private func startManualFreeLinear(target: Double, mode: StagePriority) {
+        guard !isStartingManual, machine.runStatus == .idle else { return }
+        isStartingManual = true
+        Task { @MainActor in
+            defer { isStartingManual = false }
+            do {
+                try await machine.startFreeVariable(mode: mode, target: target)
+                // 直写最新滑杆位置（不受遥测轮询尚未刷新 runStatus 的影响），并同步实时目标通道
+                try? await machine.updateFreeVariableTarget(mode: mode, target: freeTarget)
+                machine.setFreeTargetLive(mode: mode, target: freeTarget, userMaxPressureBar: model.settings.maxAutoPressure, immediate: true)
+            } catch {
+                model.showToast("自由模式启动失败：\(error.localizedDescription)")
+            }
+        }
+    }
 
     private func adjustFreeTarget(_ dir: Int) {
         let step: Double = 0.5
@@ -2821,6 +2739,13 @@ struct ManualControlSheet: View {
             .onAppear {
                 manualSeconds = machine.config.manualBrewTimeS
                 manualBar = machine.config.manualBrewPressureBar
+                if machine.runStatus == .freeVariable {
+                    freeMode = (!machine.capabilities.supportsFlowControl && machine.freeSessionMode == .flow) ? .pressure : machine.freeSessionMode
+                    freeTarget = freeMode == .pressure ? machine.freeTargetPressure : machine.freeTargetFlow
+                } else {
+                    freeMode = .pressure
+                    freeTarget = 0.0
+                }
             }
             .navigationTitle("手动与设备控制")
             .navigationBarTitleDisplayMode(.inline)

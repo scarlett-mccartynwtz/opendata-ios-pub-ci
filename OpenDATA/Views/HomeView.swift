@@ -90,8 +90,9 @@ struct HomeView: View {
                 .background(Theme.studioPage(scheme))
             }
 
-            // HomeFragment emergencyStop: shown while shot active, pinned at bottom of Home
-            if machine.isBrewingLikeState {
+            // HomeFragment emergencyStop: 仅在机器首页显示；进入内嵌曲线工作台后由工作台自身固定位置的「立即停止」按钮接管，
+            // 避免自由手滑推压跨过 1 bar 时底部 72pt 红条反复插拔把内嵌工作台与超宽滑轨顶移位。
+            if machine.isBrewingLikeState && homeViewMode != "curves" {
                 Button {
                     Task { @MainActor in try? await machine.stopBrewing() }
                 } label: {
@@ -532,12 +533,6 @@ struct HomeView: View {
                             .foregroundColor(Theme.studioMuted(scheme))
                             .lineLimit(1)
                         Spacer(minLength: 0)
-                        if machine.isConnected || machine.isMockMode {
-                            Text(machine.machineModel.displayName)
-                                .font(.system(size: wide ? 12 : 10, weight: .medium))
-                                .foregroundColor(Theme.studioMuted(scheme))
-                                .lineLimit(1)
-                        }
                     }
                     .frame(height: wide ? 28 : 16)
                     .padding(.bottom, wide ? 2 : 4)
