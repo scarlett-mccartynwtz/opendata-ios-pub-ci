@@ -567,7 +567,8 @@ struct DefaultCurveBindingSheet: View {
     }
 
     private func curveRow(_ p: BrewProfile) -> some View {
-        let prioText = p.priority == .pressure ? "变压优先" : "变流优先"
+        let firstPrio = p.stages.first?.priority ?? .pressure
+        let prioText = firstPrio == .pressure ? "变压优先" : "变流优先"
         let subText = "\(p.stages.count) 段 · \(p.brewTempC)°C · \(prioText)"
         let selected = bean.defaultCurveIdString == p.id.uuidString
         return Button {

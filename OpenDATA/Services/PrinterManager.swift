@@ -537,7 +537,7 @@ final class PrinterManager: ObservableObject {
         }
     }
 
-    static func isLikelyPrinterName(_ name: String) -> Bool {
+    nonisolated static func isLikelyPrinterName(_ name: String) -> Bool {
         let n = name.lowercased()
         // 严格排除咖啡机/秤/磨豆机等已知外设，杜绝误连抢蓝牙
         let banned = ["wendingji", "wendougee", "wdg_", "data-", "data_", "timemore", "bookoo", "motto", "df54", "df64", "acaia", "fellow", "felicita", "decnt", "dyc", "nexus", "espresso", "tare", "luna", "airbean"]
@@ -546,7 +546,7 @@ final class PrinterManager: ObservableObject {
         return allow.contains(where: { n.contains($0) })
     }
 
-    static func inferProtocolKind(name: String, advUUIDs: [String] = []) -> PrinterProtocolKind {
+    nonisolated static func inferProtocolKind(name: String, advUUIDs: [String] = []) -> PrinterProtocolKind {
         let n = name.lowercased()
         if n.contains("t50") || n.contains("supvan") || n.contains("katasymbol") || n.contains("t80") {
             return .supvanT50
