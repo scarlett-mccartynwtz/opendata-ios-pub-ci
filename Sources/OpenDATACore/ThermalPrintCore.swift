@@ -309,16 +309,16 @@ public enum SupvanT50Codec {
             buf[idx] = UInt8((hi << 4) | lo)
         }
         let f = 16
-        putU16(buf, f + 8, catalogueCode)
+        putU16(&buf, f + 8, catalogueCode)
         buf[f + 10] = UInt8(typeWireCode & 0xFF)
         buf[f + 11] = UInt8(min(widthMm, 50))
         buf[f + 12] = UInt8(min(heightMm, 120))
         buf[f + 13] = 1
         buf[f + 14] = UInt8(gapMm & 0xFF)
         buf[f + 15] = 0
-        putU32(buf, f + 16, remainingCount)
-        putU16(buf, f + 20, typeWireCode == 12 ? 1800 : 1700)
-        putU16(buf, f + 22, typeWireCode == 12 ? 1300 : 1200)
+        putU32(&buf, f + 16, remainingCount)
+        putU16(&buf, f + 20, typeWireCode == 12 ? 1800 : 1700)
+        putU16(&buf, f + 22, typeWireCode == 12 ? 1300 : 1200)
         buf[f + 53] = 2
         return buf
     }
