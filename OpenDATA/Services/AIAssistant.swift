@@ -105,7 +105,14 @@ Platform binding overrides (OpenDATA iOS for Wendougee DATA-S):
 """.replacingOccurrences(of: "MAXP", with: "10.5")
 
     @MainActor static func fullSystemPrompt(app: AppModel) -> String {
-        systemPrompt + "\nCurrent session snapshot (informational only, stale data not authorization): current selected curve 「\(app.selectedProfile.name)」(\(app.selectedProfile.id.uuidString)), saved curves count \(app.allProfiles.count), shot records count \(app.shots.count), bean batches count \(app.beanBatches.count)."
+        let basePrompt = systemPrompt + "\nCurrent session snapshot (informational only, stale data not authorization): current selected curve 「\(app.selectedProfile.name)」(\(app.selectedProfile.id.uuidString)), saved curves count \(app.allProfiles.count), shot records count \(app.shots.count), bean batches count \(app.beanBatches.count)."
+        let m = app.machine.machineModel
+        // DATA-S 提示词保持逐字节不变；仅 LITA 追加对应机型与能力约束
+        if m == .dataS { return basePrompt }
+        let capNote = app.machine.capabilities.supportsFlowControl
+            ? "Supports BOTH pressure-priority and flow-priority stages (priority=\"pressure\" or \"flow\") and manual pressure/flow control. Uses Legacy curve format."
+            : "SINGLE-PUMP LITA: PRESSURE PRIORITY ONLY. When proposing curves with propose_custom_curve, every stage MUST have priority=\"pressure\" and flow=0 (pressure 0–10 bar); NEVER propose priority=\"flow\" stages because LITA BR will refuse flow-stage downloads. For pour-over suggest manual kettle guide mode, not machine flow SEQ."
+        return basePrompt + "\nConnected machine override (authoritative): Currently connected to \(m.displayName) (Wendougee LITA). " + capNote + " Refer to the machine as \(m.displayName), not DATA-S."
     }
 }
 
@@ -339,6 +346,7 @@ final class AIAssistant: ObservableObject {
         {"name":"…","brewTempC":92,"finishKind":"weight","finishValue":36,"roastTag":"…","notes":"…","changeSummary":"本轮相对上轮的改动","reason":"为什么这样调","grindAdvice":"给用户的研磨建议","stages":[{"label":"预浸","duration":6,"priority":"pressure","pressure":3.0,"flow":0,"waitAfter":6},{"label":"主萃","duration":14,"priority":"flow","pressure":0,"flow":2.8,"waitAfter":0}]}
         机器约束：1–12 段，每段 duration 为 1–60 秒整数；waitAfter 为 0–30 秒整数（最后一段系统自动写 0）；priority 只能是 pressure 或 flow；pressure 单位 bar 范围 0–\(maxP)，flow 单位 ml/s 范围 0–7.0；brewTempC 为 87–96 的整数（机型寄存器只接收整数水温）；目标液重 finishValue 一般 20–70g（不要超 120g）。
         设计原则：按豆子烘焙度、处理法、口味反馈个性化设计，不要机械套用固定三段模板；压力优先段的 flow 字段写 0，流量优先段的 pressure 字段写 0；浅烘水洗可更高水温与流控穿透，深烘与厌氧发酵宜低扰动并早收尾。单轮调整要克制（小步迭代防震荡），若上一把已好不要大改。这是两条互斥执行轴（pressure / flow）的原生定时阶段，不是手冲注水段数。
+        \(app.machine.machineModel.isSinglePump ? "特别硬约束：当前连接 \(app.machine.machineModel.displayName) 为单泵机型，仅支持变压！所有 stages 的 priority 必须全部是 \"pressure\" 且 flow 写 0，严禁输出 priority=flow。" : "")
         """
         let text = try await OpenAICompatibleClient.chat(
             apiKey: getAPIKey(), baseURL: app.settings.aiBaseURL, model: app.settings.aiModel, protocolKind: app.settings.aiProtocolKind,
@@ -357,6 +365,9 @@ final class AIAssistant: ObservableObject {
         let sanitized = ProfileSanitizer.sanitize(rawProfile, maxPressure: maxP, maxFlow: 7.0).profile
         let issues = ProfileCompiler.validationErrors(sanitized, maxPressure: maxP, maxFlow: 7.0)
         guard issues.isEmpty else { throw DeepSeekError.badPayload("AI 曲线校验未过：\(issues.joined(separator: "；"))") }
+        if let blocker = app.machine.capabilities.profileBlocker(sanitized) {
+            throw DeepSeekError.badPayload("AI 曲线不适合当前机型：\(blocker)")
+        }
         let changeSummary = json["changeSummary"]?.stringValue ?? json["profile"]?["changeSummary"]?.stringValue ?? "AI 曲线更新"
         let reason = json["reason"]?.stringValue ?? json["notes"]?.stringValue ?? "AI 根据上一把曲线与口味生成"
         let grind = json["grindAdvice"]?.stringValue ?? "维持研磨刻度，先看曲线改动结果"

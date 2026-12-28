@@ -3,6 +3,11 @@ import SwiftUI
 import OpenDATACore
 import UIKit
 
+/// 当前机型选择器选项：国内三款 DATA-S / LITA BA / LITA BR（若连接兼容的隐藏机型则临时包含当前值）
+func machineModelPickerOptions(_ current: WendougeeMachineModel) -> [WendougeeMachineModel] {
+    WendougeeMachineModel.userSelectable.contains(current) ? WendougeeMachineModel.userSelectable : WendougeeMachineModel.userSelectable + [current]
+}
+
 struct SettingsView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var machine: MachineManager
@@ -60,7 +65,25 @@ struct SettingsView: View {
                         Spacer()
                         Text(machine.isConnected ? (machine.isMockMode ? "演示模式" : "已连接") : "未连接").font(.caption).foregroundStyle(Theme.muted)
                     }
-                    Toggle("演示模式（模拟 DATA-S 运行）", isOn: Binding(
+                    Picker("当前机型（覆盖记忆）", selection: Binding(
+                        get: { machine.machineModel },
+                        set: { m in machine.setActiveModelForCurrent(m) }
+                    )) {
+                        ForEach(machineModelPickerOptions(machine.machineModel), id: \.self) { m in
+                            Text(m.pickerLabel).tag(m)
+                        }
+                    }
+                    HStack {
+                        Text("当前机型能力").font(.subheadline)
+                        Spacer()
+                        Text(machine.capabilities.supportsFlowControl ? "变压 + 变流" : "单泵 · 仅变压")
+                            .font(.caption).foregroundStyle(Theme.muted)
+                    }
+                    if machine.modelIsUncertain {
+                        Text("广播名未明确区分 DATA / LITA，当前机型为推测值；若识别不对请手动选一次，会自动按机器 MAC/UUID 记忆。")
+                            .font(.caption2).foregroundStyle(.orange)
+                    }
+                    Toggle("演示模式（模拟当前机型运行）", isOn: Binding(
                         get: { model.settings.isMockMode },
                         set: { v in model.settings.isMockMode = v; machine.setMockMode(v) }
                     ))
@@ -69,6 +92,11 @@ struct SettingsView: View {
                         Text("自动（按固件判断）").tag("auto")
                         Text("经典格式").tag("legacy")
                         Text("新版压缩格式").tag("packed")
+                    }
+                    .disabled(machine.machineModel.isLita)
+                    if machine.machineModel.isLita {
+                        Text("LITA 固定使用经典 Legacy 曲线格式（GeeFlow 协议一致），自动锁定。")
+                            .font(.caption2).foregroundStyle(Theme.muted)
                     }
                     Picker("默认闭环自主等级", selection: $model.settings.defaultAutonomyRaw) {
                         Text("L1 仅建议").tag(1)
@@ -93,6 +121,12 @@ struct SettingsView: View {
                         get: { machine.config.heatingModeFullSpeed },
                         set: { v in model.runAsyncAction("设置加热模式") { try await machine.setHeatingFullSpeed(v) } }
                     ))
+                    if machine.capabilities.supportsAgileRing {
+                        Toggle("智能拨环（LITA 拨环，reg 28）", isOn: Binding(
+                            get: { machine.config.agileRingEnabled ?? false },
+                            set: { v in model.runAsyncAction("设置智能拨环") { try await machine.setAgileRingEnabled(v) } }
+                        ))
+                    }
                     Picker("供水模式", selection: Binding(
                         get: { model.settings.waterSupplyMode },
                         set: { v in model.setWaterSupplyMode(v) }

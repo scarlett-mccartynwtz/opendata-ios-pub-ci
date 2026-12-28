@@ -331,8 +331,9 @@ struct HomeView: View {
                 if running {
                     model.runAsyncAction("停止自由萃取") { try await machine.stopBrewing() }
                 } else {
-                    let target = freeVarMode == .pressure ? 6.0 : 3.0
-                    model.runAsyncAction("自由模式启动") { try await machine.startFreeVariable(mode: freeVarMode, target: target) }
+                    let startMode: StagePriority = machine.capabilities.supportsFlowControl ? freeVarMode : .pressure
+                    let target = startMode == .pressure ? 6.0 : 3.0
+                    model.runAsyncAction("自由模式启动") { try await machine.startFreeVariable(mode: startMode, target: target) }
                 }
             } label: {
                 Text(running ? "停止" : "启动")
@@ -346,6 +347,12 @@ struct HomeView: View {
             .disabled(!hasMachine)
             .opacity(hasMachine ? 1 : 0.45)
         }
+        .onAppear {
+            if !machine.capabilities.supportsFlowControl && freeVarMode == .flow { freeVarMode = .pressure }
+        }
+        .onChange(of: machine.capabilities.supportsFlowControl) { ok in
+            if !ok && freeVarMode == .flow { freeVarMode = .pressure }
+        }
         .padding(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 10))
         .background(Theme.studioCard(scheme))
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -353,7 +360,9 @@ struct HomeView: View {
     }
 
     private func modeOptionButton(_ title: String, value: StagePriority) -> some View {
-        Button {
+        let unsupported = (value == .flow && !machine.capabilities.supportsFlowControl)
+        return Button {
+            guard !unsupported else { return }
             withAnimation(.easeOut(duration: 0.17)) { freeVarMode = value }
         } label: {
             Text(title)
@@ -361,8 +370,11 @@ struct HomeView: View {
                 .foregroundColor(freeVarMode == value ? Theme.studioOnPrimary(scheme) : Theme.studioMuted(scheme))
                 .frame(maxWidth: .infinity)
                 .frame(height: 30)
+                .opacity(unsupported ? 0.4 : 1.0)
         }
         .buttonStyle(.plain)
+        .disabled(unsupported)
+        .accessibilityHint(unsupported ? "单泵机型仅支持变压" : "")
     }
 
     private func brewBoilerPanel(compact: Bool = false, regular: Bool = false) -> some View {
@@ -514,22 +526,28 @@ struct HomeView: View {
             GeometryReader { geo in
                 VStack(spacing: 0) {
                     HStack {
-                        Text("DATA")
+                        Text(machine.machineModel.shortBadge)
                             .font(.system(size: wide ? 13 : 11, weight: .bold))
                             .tracking(0.44)
                             .foregroundColor(Theme.studioMuted(scheme))
                             .lineLimit(1)
                         Spacer(minLength: 0)
+                        if machine.isConnected || machine.isMockMode {
+                            Text(machine.machineModel.displayName)
+                                .font(.system(size: wide ? 12 : 10, weight: .medium))
+                                .foregroundColor(Theme.studioMuted(scheme))
+                                .lineLimit(1)
+                        }
                     }
                     .frame(height: wide ? 28 : 16)
                     .padding(.bottom, wide ? 2 : 4)
 
-                    Image("data_machine")
+                    Image(machine.machineModel.heroImageAssetName)
                         .resizable()
                         .scaledToFit()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    Text("DATA.AI ↗")
+                    Text(machine.machineModel.aiCapsuleTitle)
                         .font(.system(size: wide ? 15 : (compact ? 12 : 14), weight: .medium))
                         .foregroundColor(Theme.studioInk(scheme))
                         .padding(.horizontal, wide ? 14 : (compact ? 10 : 12))
@@ -569,7 +587,7 @@ struct HomeView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("温豆季 DATA 咖啡机示意图，点击打开 DATA.AI")
+        .accessibilityLabel("温豆季 \(machine.machineModel.displayName) 咖啡机示意图，点击打开 \(machine.machineModel.aiName)")
     }
 
     private var todayMenuButton: some View {

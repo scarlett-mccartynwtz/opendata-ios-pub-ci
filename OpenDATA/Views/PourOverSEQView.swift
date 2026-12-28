@@ -35,9 +35,18 @@ struct PourOverSEQView: View {
                     }
                     .pickerStyle(.segmented)
                     .disabled(runner.isRunning)
+                    .onAppear {
+                        if !model.machine.capabilities.supportsFlowControl && mode == "machine" { mode = "guide" }
+                    }
+                    .onChange(of: mode) { m in
+                        if m == "machine" && !model.machine.capabilities.supportsFlowControl {
+                            mode = "guide"
+                            model.showToast("\(model.machine.machineModel.displayName) 为单泵机型，不支持机器变流自动手冲，已切换为手动壶冲引导")
+                        }
+                    }
 
                     Text(mode == "machine"
-                         ? "通过 DATA-S 自由变流按段目标水量精准切流、按段设定水温（段间浸泡暂停进水）。支持最多 10 段、相邻水温平滑过渡。按机身停止键会立即结束且不自动重启。"
+                         ? "通过机身自由变流按段目标水量精准切流、按段设定水温（段间浸泡暂停进水）。支持最多 10 段、相邻水温平滑过渡。按机身停止键会立即结束且不自动重启（需双泵机型）。"
                          : "不控制咖啡机水泵，只按你的注水量/时间提示每段水量与水温。连接蓝牙电子秤后可自动识别每段水量并推进。")
                         .font(.system(size: 11))
                         .foregroundColor(Theme.muted)
@@ -345,6 +354,11 @@ struct PourOverSEQView: View {
                 }
             }
 
+            if mode == "machine" && !model.machine.capabilities.supportsFlowControl {
+                Text("\(model.machine.machineModel.displayName) 为单泵机型，机器变流自动手冲不可用，请使用手动壶冲引导。")
+                    .font(.caption).foregroundColor(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
             HStack {
                 if mode == "machine" {
                     VStack(alignment: .leading, spacing: 6) {

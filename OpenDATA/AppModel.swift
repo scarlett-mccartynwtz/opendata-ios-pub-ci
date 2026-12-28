@@ -133,6 +133,7 @@ final class AppModel: ObservableObject {
 
         wireCallbacks()
         applySettingsToChildren()
+        wireUnionModelCallbacks()
         startGlobalShotTracker()
     }
 
@@ -170,6 +171,12 @@ final class AppModel: ObservableObject {
             var clean = argsDict
             clean.removeValue(forKey: "_clientName")
             return await self.executeMCPTool(name: name, args: clean, clientName: client).text
+        }
+    }
+
+    private func wireUnionModelCallbacks() {
+        machine.onModelNotice = { [weak self] text in
+            self?.showToast(text)
         }
     }
 

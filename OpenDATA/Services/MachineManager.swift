@@ -38,6 +38,93 @@ final class MachineManager: ObservableObject {
     @Published var isMockMode = false
     @Published var weightSource: WeightRegisterSource = .automatic
     @Published var formatOverride = "auto"
+    // 温豆季联合版：当前生效机型与能力矩阵（默认沿用上次的机型，初始为 DATA-S）
+    @Published private(set) var machineModel: WendougeeMachineModel = WendougeeMachineMemory.lastModel()
+    @Published private(set) var modelIsUncertain: Bool = false
+    private var sessionModelChoices: [String: WendougeeMachineModel] = [:]
+    private var lastKnownNameByID: [UUID: String] = [:]
+    private var currentConnectedDeviceKey: String? = nil
+    var onModelNotice: ((String) -> Void)?
+
+    var capabilities: WendougeeModelCapabilities {
+        WendougeeModelCapabilities(model: machineModel, firmwareVersion: firmwareVersion)
+    }
+
+    func resolvedModel(for dev: DiscoveredMachine) -> (model: WendougeeMachineModel, isUncertain: Bool) {
+        let uuidKey = "uuid:" + dev.id.uuidString
+        let devKey = WendougeeMachineMemory.deviceKey(peripheralID: dev.id.uuidString, name: dev.name)
+        if let m = sessionModelChoices[uuidKey] ?? sessionModelChoices[devKey] { return (m, false) }
+        if let m = WendougeeMachineMemory.rememberedModel(peripheralID: dev.id.uuidString, name: dev.name) { return (m, false) }
+        if let m = WendougeeMachineModel.infer(explicitFrom: dev.name) { return (m, false) }
+        return WendougeeMachineModel.suggested(peripheralID: dev.id.uuidString, name: dev.name, rememberedRaw: nil)
+    }
+
+    /// 用户在扫描列表里明确选择/确认机型：立即记住并持久化到该设备（MAC + UUID 双键）
+    func chooseModel(_ model: WendougeeMachineModel, for dev: DiscoveredMachine) {
+        let uuidKey = "uuid:" + dev.id.uuidString
+        let devKey = WendougeeMachineMemory.deviceKey(peripheralID: dev.id.uuidString, name: dev.name)
+        sessionModelChoices[uuidKey] = model
+        sessionModelChoices[devKey] = model
+        WendougeeMachineMemory.remember(model, peripheralID: dev.id.uuidString, name: dev.name)
+        WendougeeMachineMemory.remember(key: uuidKey, model: model)
+        WendougeeMachineMemory.saveLastModel(model)
+        if isConnected && peripheralUUID == dev.id {
+            applyActiveModel(model, uncertain: false)
+            currentConnectedDeviceKey = devKey
+        }
+        objectWillChange.send()
+    }
+
+    /// 在设置页手动覆盖当前连接/模拟机型
+    func setActiveModelForCurrent(_ model: WendougeeMachineModel) {
+        applyActiveModel(model, uncertain: false)
+        WendougeeMachineMemory.saveLastModel(model)
+        if let key = currentConnectedDeviceKey {
+            sessionModelChoices[key] = model
+            WendougeeMachineMemory.remember(key: key, model: model)
+        }
+        if let pid = peripheralUUID {
+            sessionModelChoices["uuid:" + pid.uuidString] = model
+            WendougeeMachineMemory.remember(key: "uuid:" + pid.uuidString, model: model)
+        }
+        log("已将当前机型设为 \(model.pickerLabel)（\((!model.isSinglePump) ? "支持变压/变流" : "单泵仅变压")）")
+    }
+
+    private func applyActiveModel(_ model: WendougeeMachineModel, uncertain: Bool) {
+        machineModel = model
+        modelIsUncertain = uncertain
+        if model.isSinglePump && runStatus == .idle && freeSessionMode == .flow {
+            freeSessionMode = .pressure
+        }
+    }
+
+    private func resolveModelBeforeConnecting(peripheralID: UUID) {
+        let dev = discovered.first(where: { $0.id == peripheralID })
+        let name = dev?.name ?? lastKnownNameByID[peripheralID] ?? ""
+        let uuidKey = "uuid:" + peripheralID.uuidString
+        let devKey = WendougeeMachineMemory.deviceKey(peripheralID: peripheralID.uuidString, name: name)
+        var model: WendougeeMachineModel = .dataS
+        var uncertain = false
+        if let m = sessionModelChoices[uuidKey] ?? sessionModelChoices[devKey] {
+            model = m
+        } else if let m = WendougeeMachineMemory.rememberedModel(forKey: devKey) ?? WendougeeMachineMemory.rememberedModel(forKey: uuidKey) {
+            model = m
+        } else if let m = WendougeeMachineModel.infer(explicitFrom: name) {
+            model = m
+        } else {
+            let s = WendougeeMachineModel.suggested(peripheralID: peripheralID.uuidString, name: name, rememberedRaw: nil)
+            model = s.model
+            uncertain = s.isUncertain
+        }
+        applyActiveModel(model, uncertain: uncertain)
+        currentConnectedDeviceKey = devKey
+        WendougeeMachineMemory.saveLastModel(model)
+        if uncertain && !isMockMode {
+            onModelNotice?("广播名未区分 DATA/LITA，本次先按 \(model.displayName) 识别；如不对请在「设置 → 当前机型」改一次，之后会自动记住")
+        }
+        log("联合版机型识别：\(model.displayName)（\(uncertain ? "默认推测，可手动纠正" : "已确认")）")
+    }
+
     @Published var autoReconnect = true
     @Published var waterSupplyMode = "tank"
 
@@ -72,11 +159,8 @@ final class MachineManager: ObservableObject {
     }
 
     var effectiveFormat: ProfileFormat {
-        switch formatOverride {
-        case "legacy": return .legacy
-        case "packed": return .packed
-        default: return ProfileCompiler.format(forFirmware: firmwareVersion)
-        }
+        // DATA-S 尊重用户覆盖并按固件判断；LITA 全系强制 Legacy（GeeFlow WendougeeProfileFormat 一致）
+        return capabilities.profileFormat(overrideRaw: formatOverride)
     }
 
     private let ble = WendougeeBLETransport()
@@ -153,6 +237,7 @@ final class MachineManager: ObservableObject {
         ble.onDiscovered = { [weak self] d in
             Task { @MainActor in
                 guard let self else { return }
+                self.lastKnownNameByID[d.id] = d.name
                 if let idx = self.discovered.firstIndex(where: { $0.id == d.id }) {
                     self.discovered[idx] = d
                 } else {
@@ -264,6 +349,7 @@ final class MachineManager: ObservableObject {
     }
 
     func connect(peripheralID: UUID, keepTargetMatch: Bool = false) {
+        resolveModelBeforeConnecting(peripheralID: peripheralID)
         userInitiatedDisconnect = false
         reconnectTask?.cancel()
         if !keepTargetMatch { pendingScanMatchKey = nil }
@@ -815,6 +901,29 @@ final class MachineManager: ObservableObject {
         config.waterAlarmEnabled = enabled
     }
 
+    /// 智能拨环开关（reg 28，FC10 写 0/1）：仅 LITA 固件 >= 212 开放
+    func setAgileRingEnabled(_ enabled: Bool) async throws {
+        guard capabilities.supportsAgileRing else {
+            throw ModbusProtocolError.invalidArgument("当前机型或固件不支持拨环（仅 LITA 且固件 ≥212 支持）")
+        }
+        if isMockMode { config.agileRingEnabled = enabled; return }
+        try ensureIdleForAction()
+        try await writeSingleFC10(WDG.agileRingRegister, value: enabled ? 1 : 0)
+        config.agileRingEnabled = enabled
+        log("拨环开关已设为 \(enabled ? "开启" : "关闭")（reg 28）")
+    }
+
+    /// 电控热水出水（reg 1631，FC06 写 1/0）：国内 DATA-S / BA / BR 均关闭此入口
+    func setHotWaterDispensing(_ on: Bool) async throws {
+        guard capabilities.supportsHotWater else {
+            throw ModbusProtocolError.invalidArgument("当前机型不支持电控热水出水")
+        }
+        if on { try ensureIdleForAction() }
+        if isMockMode { log("演示：电控热水 \(on ? "开启" : "关闭")"); return }
+        try await writeSingle(WDG.hotWaterRegister, value: on ? 1 : 0)
+        log("电控热水 \(on ? "开启" : "关闭")（1631）")
+    }
+
     func setWaterSupplyMode(_ mode: String) async throws {
         waterSupplyMode = mode
         guard isMockMode || (isConnected && isReady) else { return }
@@ -954,6 +1063,9 @@ final class MachineManager: ObservableObject {
     }
 
     func startFreeVariable(mode: StagePriority, target: Double, expectedStopGen: Int? = nil) async throws {
+        if mode == .flow && !capabilities.supportsFlowControl {
+            throw ModbusProtocolError.invalidArgument("\(machineModel.displayName) 为单泵机型，不支持变流手滑")
+        }
         guard target >= 0 else { throw ModbusProtocolError.invalidArgument("自由曲线目标不能为负") }
         if mode == .pressure && target > 12 { throw ModbusProtocolError.invalidArgument("压力最大 12 bar") }
         if mode == .flow && target > 12 { throw ModbusProtocolError.invalidArgument("自由变流固件上限 12 ml/s") }
@@ -1000,6 +1112,9 @@ final class MachineManager: ObservableObject {
     }
 
     func updateFreeVariableTarget(mode: StagePriority, target: Double) async throws {
+        if mode == .flow && !capabilities.supportsFlowControl {
+            throw ModbusProtocolError.invalidArgument("\(machineModel.displayName) 为单泵机型，不支持变流目标写入")
+        }
         if isMockMode {
             guard mode == .pressure || mode == .flow else { return }
             if mode == .pressure { freeTargetPressure = target } else { freeTargetFlow = target }
@@ -1018,6 +1133,9 @@ final class MachineManager: ObservableObject {
 
     /// 非阻塞、可高频调用的实时滑杆入口（latest-wins 合并不积压 BLE 队列）
     func setFreeTargetLive(mode: StagePriority, target: Double, userMaxPressureBar: Double = 12.0, immediate: Bool = false) {
+        if mode == .flow && !capabilities.supportsFlowControl {
+            return
+        }
         let clamped = FreehandLiveLogic.clampTarget(mode: mode, value: target, maxPressureBar: userMaxPressureBar, maxFlowMlS: FreehandLiveLogic.hardMaxFlowMlS)
         if mode == .pressure {
             if abs(freeTargetPressure - clamped) > 0.0001 { freeTargetPressure = clamped }
@@ -1067,6 +1185,7 @@ final class MachineManager: ObservableObject {
             while let next = self.pendingLiveFreeTarget {
                 self.pendingLiveFreeTarget = nil
                 if self.isFreeModeTransitioning || self.runStatus != .freeVariable || !self.isConnected { break }
+                if next.mode == .flow && !self.capabilities.supportsFlowControl { continue }
                 let vals = FreehandLiveLogic.registerValues(mode: next.mode, target: next.target)
                 if vals == self.liveFreeLastSentValues { continue }
                 self.lastFreeTargetSentAt = Date()
@@ -1089,6 +1208,10 @@ final class MachineManager: ObservableObject {
 
     /// 一键平滑进入/接管/切换自由手滑会话（支持 idle 新启、freeVariable 换维度、profile/manual 曲线运行中手滑接管）
     func switchOrTakeOverToFreeSession(mode: StagePriority, target: Double, userMaxPressureBar: Double = 12.0) async throws {
+        // 必须在改状态或停泵之前拦截：单泵机型任何变流接管请求直接拒绝，绝不停现有泵或发流量写帧
+        if mode == .flow && !capabilities.supportsFlowControl {
+            throw ModbusProtocolError.invalidArgument("\(machineModel.displayName) 为单泵机型，不支持切换/接管到变流")
+        }
         let clamped = FreehandLiveLogic.clampTarget(mode: mode, value: target, maxPressureBar: userMaxPressureBar, maxFlowMlS: FreehandLiveLogic.hardMaxFlowMlS)
         if mode == .pressure { freeTargetPressure = clamped } else { freeTargetFlow = clamped }
         // 提前同步目标模式与快照：手滑会话（含待机直启）在整个握手/切维度过渡期 UI 状态锁定，不跳回 idle 或旧模式
@@ -1331,6 +1454,9 @@ final class MachineManager: ObservableObject {
 
     func uploadProfile(_ profile: BrewProfile, isBinding: Bool = false,
                        finishOverride: (kind: FinishKind, value: Double)? = nil) async throws -> Bool {
+        if let blocker = capabilities.profileBlocker(profile) {
+            throw ModbusProtocolError.invalidArgument(blocker)
+        }
         let issues = ProfileCompiler.validationErrors(profile, maxPressure: 12, maxFlow: 10)
         guard issues.isEmpty else { throw ModbusProtocolError.invalidArgument(issues.joined(separator: "；")) }
 
@@ -1402,8 +1528,11 @@ final class MachineManager: ObservableObject {
     /// 工作槽已上传后的启动点动。只发送一次脉冲，绝不因超时盲目重发开关。
     @discardableResult
     func triggerUploadedProfileStart() async throws -> Bool {
-        guard uploadedWorkingProfile != nil else {
+        guard let readyProfile = uploadedWorkingProfile else {
             throw ModbusProtocolError.deviceNotReady("尚未下发曲线到工作槽")
+        }
+        if let blocker = capabilities.profileBlocker(readyProfile) {
+            throw ModbusProtocolError.invalidArgument(blocker)
         }
         if isMockMode {
             guard let p = uploadedWorkingProfile else { return false }
@@ -1651,8 +1780,8 @@ final class MachineManager: ObservableObject {
         isConnected = true
         isReady = true
         peripheralUUID = nil
-        connectedDeviceName = "OpenDATA 仿真 DATA-S"
-        firmwareVersion = 18713
+        connectedDeviceName = "\(machineModel.displayName) 仿真机"
+        firmwareVersion = machineModel == .dataS ? 18713 : 213
         runStatus = .idle
         config.brewTempTarget = 92
         config.brewBoilerEnabled = true

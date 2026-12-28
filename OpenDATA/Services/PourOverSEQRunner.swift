@@ -64,7 +64,11 @@ final class PourOverSEQRunner: ObservableObject {
             return
         }
         if mode == "machine" && !machine.isConnected && !machine.isMockMode {
-            self.errorText = "机器自动手冲需要先连接 DATA-S 咖啡机（也可切换到「手动壶冲引导」使用）"
+            self.errorText = "机器自动手冲需要先连接咖啡机（也可切换到「手动壶冲引导」使用）"
+            return
+        }
+        if mode == "machine" && !machine.capabilities.supportsFlowControl {
+            self.errorText = "\(machine.machineModel.displayName) 为单泵机型，不支持机器变流自动手冲，请切换到「手动壶冲引导」"
             return
         }
 

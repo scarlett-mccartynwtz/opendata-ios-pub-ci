@@ -15,6 +15,8 @@ public enum WDG {
     public static let configCount = 37
     public static let firmwareRegister = 1441
     public static let waterAlarmRegister = 396
+    public static let agileRingRegister = 28
+    public static let hotWaterRegister = 1631
 
     public static let profileWorkingBase = 2048
     public static let profileBoundBase = 2560
@@ -254,6 +256,7 @@ public enum ModbusCodec {
         c.manualBrewPressureBar = Double(w[19]) / 10.0
         c.heatingModeFullSpeed = w[22] == 1
         if let waterAlarmEnabled { c.waterAlarmEnabled = waterAlarmEnabled }
+        if w.count > 28 { c.agileRingEnabled = (w[28] == 0 ? false : (w[28] == 1 ? true : nil)) }
         return c
     }
 
@@ -546,7 +549,8 @@ public enum WendougeeDiscovery {
         let lower = raw.lowercased()
         if lower.hasPrefix("wdg") { return true }
         if lower.hasPrefix("wendougee") { return true }
-        if lower.hasPrefix("lita") && macSuffix(raw) != nil { return true }
+        // GeeFlow 对 lita 前缀直接放行（如 LITA_BA_xxx / "LITA BA ..." / LITA_0011），不再强求 12 位 MAC 后缀
+        if lower.hasPrefix("lita") { return true }
         if hasService { return true }
         return false
     }

@@ -56,7 +56,7 @@ struct AIChatView: View {
                 inputBar
             }
             .background(Theme.studioPage(scheme))
-            .navigationTitle("DATA.AI")
+            .navigationTitle(model.machine.machineModel.aiName)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
@@ -168,7 +168,7 @@ struct AIChatView: View {
                 }
                 Text("我是你的咖啡师调参搭档")
                     .font(.title3.bold()).foregroundColor(Theme.studioInk(scheme))
-                Text("可以帮你查看 DATA-S 实时状态与 A–D 预设、推荐曲线库中的曲线、复盘某一杯的采样曲线，或生成曲线、豆子入库、口味复盘草稿。\n\n重要边界：我不会替你保存曲线、修改豆仓或启动咖啡机。提案卡只会打开预填好的原生编辑器，由你亲自点保存确认。")
+                Text("可以帮你查看 \(model.machine.machineModel.displayName) 实时状态与 A–D 预设、推荐曲线库中的曲线、复盘某一杯的采样曲线，或生成曲线、豆子入库、口味复盘草稿。\n\n重要边界：我不会替你保存曲线、修改豆仓或启动咖啡机。提案卡只会打开预填好的原生编辑器，由你亲自点保存确认。")
                     .font(.footnote).foregroundColor(Theme.studioMuted(scheme)).lineSpacing(4)
 
                 Text("试试这些入口：")

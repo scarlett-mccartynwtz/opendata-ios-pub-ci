@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh_CN</string>
 	<key>CFBundleDisplayName</key>
-	<string>OpenDATA</string>
+	<string>温豆季联合版</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -27,6 +27,25 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>用于通过蓝牙连接温豆季 DATA-S 咖啡机、BOOKOO Motto80 磨豆机、黑镜 ESP / BOOKOO 电子秤，以及蓝牙小票机或硕方标签机打印杯贴。</string>
+	<key>NSBluetoothPeripheralUsageDescription</key>
+	<string>用于连接温豆季 DATA-S 咖啡机、BOOKOO Motto80 磨豆机与蓝牙电子秤。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_openmcp._tcp.</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>仅在您主动开启 Open MCP 时，允许局域网内的 Claude、Cursor 等 AI 客户端读取机器状态并提交待确认曲线。</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>bluetooth-central</string>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>
@@ -45,24 +64,5 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
-	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>用于通过蓝牙连接温豆季 DATA-S 咖啡机、BOOKOO Motto80 磨豆机、黑镜 ESP / BOOKOO 电子秤，以及蓝牙小票机或硕方标签机打印杯贴。</string>
-	<key>NSBluetoothPeripheralUsageDescription</key>
-	<string>用于连接温豆季 DATA-S 咖啡机、BOOKOO Motto80 磨豆机与蓝牙电子秤。</string>
-	<key>NSLocalNetworkUsageDescription</key>
-	<string>仅在您主动开启 Open MCP 时，允许局域网内的 Claude、Cursor 等 AI 客户端读取机器状态并提交待确认曲线。</string>
-	<key>NSBonjourServices</key>
-	<array>
-		<string>_openmcp._tcp.</string>
-	</array>
-	<key>UIBackgroundModes</key>
-	<array>
-		<string>bluetooth-central</string>
-	</array>
-	<key>NSAppTransportSecurity</key>
-	<dict>
-		<key>NSAllowsLocalNetworking</key>
-		<true/>
-	</dict>
 </dict>
 </plist>

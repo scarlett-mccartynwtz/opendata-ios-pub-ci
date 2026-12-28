@@ -537,6 +537,12 @@ struct CurveDetailView: View {
             // Bottom CTA bar: 绑定机身按键 + 使用此曲线
             VStack(spacing: 0) {
                 Rectangle().fill(Theme.studioBorder(scheme)).frame(height: 1)
+                if let blocker = machine.capabilities.profileBlocker(p) {
+                    Text(blocker)
+                        .font(.caption2).foregroundColor(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16).padding(.top, 8)
+                }
                 HStack(spacing: 10) {
                     Button { showBindConfirm = true } label: {
                         HStack(spacing: 5) {
@@ -563,6 +569,8 @@ struct CurveDetailView: View {
                     }
                     .buttonStyle(.plain)
                 }
+                .disabled(machine.capabilities.profileBlocker(p) != nil)
+                .opacity(machine.capabilities.profileBlocker(p) == nil ? 1.0 : 0.45)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
             }
@@ -575,7 +583,7 @@ struct CurveDetailView: View {
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("官方 DATA-S 仅支持一条曲线绑定到机身冲煮按键（出厂默认 Constant Pressure）。绑定后按机身物理键即可离线启动该曲线。")
+                Text("\(machine.machineModel.displayName) 仅支持一条曲线绑定到机身冲煮按键（出厂默认 Constant Pressure）。绑定后按机身物理键即可离线启动该曲线。\(machine.capabilities.supportsFlowControl ? "" : "当前单泵机型不支持绑定流量优先曲线。")")
             }
             .onAppear {
                 if p.stages.contains(where: { $0.priority == .pressure }) { previewFocus = .pressure } else { previewFocus = .flow }

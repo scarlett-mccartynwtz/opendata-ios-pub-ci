@@ -420,6 +420,34 @@ struct RootView: View {
                     .buttonStyle(.plain)
                 }
 
+                VStack(alignment: .leading, spacing: 8) {
+                    Picker("当前机型", selection: Binding(
+                        get: { machine.machineModel },
+                        set: { m in machine.setActiveModelForCurrent(m) }
+                    )) {
+                        ForEach(machineModelPickerOptions(machine.machineModel), id: \.self) { m in
+                            Text(m.pickerLabel).tag(m)
+                        }
+                    }
+                    .font(.subheadline)
+                    HStack {
+                        Text("机型能力").font(.caption).foregroundColor(Theme.studioMuted(scheme))
+                        Spacer()
+                        Text("\(machine.capabilities.supportsFlowControl ? "变压 + 变流" : "单泵 · 仅变压") · \(machine.effectiveFormat.label)")
+                            .font(.caption).foregroundColor(Theme.studioInk(scheme))
+                    }
+                    if machine.capabilities.supportsAgileRing {
+                        Toggle("智能拨环（reg 28）", isOn: Binding(
+                            get: { machine.config.agileRingEnabled ?? false },
+                            set: { v in model.runAsyncAction("设置拨环") { try await machine.setAgileRingEnabled(v) } }
+                        ))
+                        .font(.subheadline)
+                    }
+                }
+                .padding(12)
+                .background(Theme.actionIdleBg(scheme))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
                 Button {
                     showQuickDeviceSheet = false
                     destination = .settings
@@ -735,33 +763,67 @@ struct MachineConnectSheet: View {
             List {
                 Section {
                     if machine.discovered.isEmpty {
-                        Text(machine.isMockMode ? "当前处于演示模式（设置里可关闭演示模式以连接真机）" : "正在扫描附近的温豆季 DATA-S…")
+                        Text(machine.isMockMode ? "当前处于演示模式（设置里可关闭演示模式以连接真机）" : "正在扫描附近的温豆季 DATA / LITA…")
                             .font(.subheadline).foregroundColor(Theme.studioMuted(scheme))
                     }
                     ForEach(machine.discovered) { dev in
-                        Button {
-                            machine.connect(peripheralID: dev.id)
-                            dismiss()
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(dev.name.isEmpty ? "DATA-S" : dev.name)
-                                        .font(.subheadline.weight(.medium)).foregroundColor(Theme.studioInk(scheme))
-                                    Text("RSSI \(dev.rssi) dBm · \(dev.shortID)")
-                                        .font(.caption).foregroundColor(Theme.studioMuted(scheme))
+                        let resolved = machine.resolvedModel(for: dev)
+                        HStack(spacing: 10) {
+                            Button {
+                                // 所见即所得：连接即确认当前行显示的机型，并按该机器 MAC/UUID 永久记住
+                                machine.chooseModel(resolved.model, for: dev)
+                                machine.connect(peripheralID: dev.id)
+                                dismiss()
+                            } label: {
+                                HStack(spacing: 10) {
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(Theme.actionIdleBg(scheme))
+                                        Image(resolved.model.heroImageAssetName)
+                                            .resizable().scaledToFit()
+                                            .padding(3)
+                                    }
+                                    .frame(width: 44, height: 44)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(dev.name.isEmpty ? resolved.model.displayName : dev.name)
+                                            .font(.subheadline.weight(.medium)).foregroundColor(Theme.studioInk(scheme))
+                                            .lineLimit(1)
+                                        Text("RSSI \(dev.rssi) dBm · \(dev.shortID)")
+                                            .font(.caption2).foregroundColor(Theme.studioMuted(scheme))
+                                        if resolved.isUncertain {
+                                            Text("广播名未含型号，默认 \(resolved.model.displayName)，点右侧可改")
+                                                .font(.caption2).foregroundColor(.orange).lineLimit(1)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                 }
-                                Spacer()
-                                if dev.isLikelyData {
-                                    Text(dev.modelHint.isEmpty ? "DATA" : dev.modelHint).font(.caption2.bold())
-                                        .foregroundColor(Theme.studioInk(scheme))
-                                        .padding(.horizontal, 8).padding(.vertical, 3)
-                                        .background(Theme.selectedSoft).clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            Menu {
+                                ForEach(WendougeeMachineModel.userSelectable, id: \.self) { m in
+                                    Button {
+                                        machine.chooseModel(m, for: dev)
+                                    } label: {
+                                        Label(m.pickerLabel, systemImage: m == resolved.model ? "checkmark" : "circle")
+                                    }
                                 }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(resolved.model.displayName)
+                                        .font(.caption2.bold())
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .font(.system(size: 8, weight: .bold))
+                                }
+                                .foregroundColor(Theme.studioInk(scheme))
+                                .padding(.horizontal, 9).padding(.vertical, 6)
+                                .background(Theme.selectedSoft).clipShape(Capsule())
                             }
                         }
                     }
                 } footer: {
-                    Text("支持 WDG_Data_ / Wendougee 等广播名直连，无需系统配对。连接前请彻底退出温豆季 E-Bar（含后台卡片），蓝牙一对一独占；连上后 App 会自动完成参数初始化与订阅。")
+                    Text("支持 DATA-S 与 LITA（BA 双泵 / BR 单泵）直连，无需系统配对。部分机器广播名同为 WDG_Data_xxx 时，右侧胶囊可切换机型；点行连接即记住该机型，之后自动连接与首页图标都会按此机型显示。连接前请彻底退出官方 E-Bar / GeeFlow，蓝牙一对一独占。")
                 }
             }
             .navigationTitle("连接咖啡机")

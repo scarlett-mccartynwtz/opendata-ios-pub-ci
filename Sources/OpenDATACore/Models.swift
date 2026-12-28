@@ -379,6 +379,8 @@ public struct MachineConfig: Codable, Equatable, Sendable {
     public var cleaningStandbyS: Double = 5
     public var cleaningCount: Int = 3
     public var waterAlarmEnabled: Bool = true
+    /// 智能拨环开关原始状态（reg 28，0/1；仅 LITA 固件 >=212 使用，其他机型为 nil/false）
+    public var agileRingEnabled: Bool? = nil
 
     public init() {}
 }

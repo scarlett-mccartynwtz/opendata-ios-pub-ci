@@ -91,6 +91,11 @@ struct BrewPreparationSheet: View {
                     .padding(14)
                     .studioCardStyle(scheme: scheme)
 
+                    if let blocker = machine.capabilities.profileBlocker(profile) {
+                        Text(blocker).font(.caption).foregroundColor(.orange)
+                            .padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Theme.warningBg).clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+
                     if let errorText {
                         Text(errorText).font(.caption).foregroundColor(Theme.dangerRed)
                             .padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Theme.warningBg).clipShape(RoundedRectangle(cornerRadius: 10))
@@ -121,7 +126,7 @@ struct BrewPreparationSheet: View {
         }
     }
 
-    private var canStart: Bool { (machine.isConnected || machine.isMockMode) && !isStarting && blockingErrors.isEmpty }
+    private var canStart: Bool { (machine.isConnected || machine.isMockMode) && !isStarting && blockingErrors.isEmpty && machine.capabilities.profileBlocker(profile) == nil }
 
     private func metricPill(_ title: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -1294,8 +1299,19 @@ struct ExtractionRunningView: View {
             }
             .pickerStyle(.segmented)
             .onChange(of: fhInitialMode) { m in
+                if m == .flow && !machine.capabilities.supportsFlowControl {
+                    fhInitialMode = .pressure
+                    model.showToast("\(machine.machineModel.displayName) 为单泵机型，仅支持变压")
+                    return
+                }
                 if m == .pressure && fhInitialPressure == 0 { fhInitialPressure = 6.0 }
                 if m == .flow && fhInitialFlow == 0 { fhInitialFlow = 4.0 }
+            }
+            .onChange(of: machine.capabilities.supportsFlowControl) { ok in
+                if !ok && fhInitialMode == .flow { fhInitialMode = .pressure }
+            }
+            .onAppear {
+                if !machine.capabilities.supportsFlowControl && fhInitialMode == .flow { fhInitialMode = .pressure }
             }
 
             let initVal = fhInitialMode == .pressure ? fhInitialPressure : fhInitialFlow
@@ -1449,7 +1465,8 @@ struct ExtractionRunningView: View {
         // 切维度/接管握手期间 runStatus 会短暂退回 idle，用 isFreeModeTransitioning 维持手滑激活态，避免数字掉0、按钮闪灰
         let isHandActive = machine.runStatus == .freeVariable || machine.isFreeModeTransitioning
         let isCurveRunning = machine.runStatus == .profile || machine.runStatus == .manual
-        let mode: StagePriority = pendingSwitchTargetMode ?? (isHandActive ? machine.freeSessionMode : fhSwitchMode)
+        let rawMode: StagePriority = pendingSwitchTargetMode ?? (isHandActive ? machine.freeSessionMode : fhSwitchMode)
+        let mode: StagePriority = (rawMode == .flow && !machine.capabilities.supportsFlowControl) ? .pressure : rawMode
         let unit = mode == .pressure ? "bar" : "ml/s"
         let upper = mode == .pressure ? FreehandLiveLogic.maxPressureLimit(userMaxPressureBar: model.settings.maxAutoPressure) : FreehandLiveLogic.maxFlowLimit()
         let measuredVal = mode == .pressure ? machine.telemetry.pressureBar : machine.telemetry.flowMlS
@@ -1501,7 +1518,8 @@ struct ExtractionRunningView: View {
                         .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(isTrans)
+                .disabled(isTrans || (mode == .pressure && !machine.capabilities.supportsFlowControl))
+                .opacity((!isTrans && mode == .pressure && !machine.capabilities.supportsFlowControl) ? 0.4 : 1.0)
                 .accessibilityIdentifier("freehandSwitchModeBtn")
             }
 
@@ -1662,6 +1680,10 @@ struct ExtractionRunningView: View {
     }
 
     private func applyFreeTargetOrTakeover(mode: StagePriority, target: Double) {
+        if mode == .flow && !machine.capabilities.supportsFlowControl {
+            model.showToast("\(machine.machineModel.displayName) 为单泵机型，仅支持变压")
+            return
+        }
         let clamped = FreehandLiveLogic.clampTarget(mode: mode, value: target, maxPressureBar: model.settings.maxAutoPressure)
         if machine.runStatus == .freeVariable && !machine.isFreeModeTransitioning {
             machine.setFreeTargetLive(mode: mode, target: clamped, userMaxPressureBar: model.settings.maxAutoPressure, immediate: true)
@@ -1680,6 +1702,7 @@ struct ExtractionRunningView: View {
 
     private func handleTakeoverDrag(value: Double, editing: Bool, modeHint: StagePriority? = nil) {
         let activeMode = modeHint ?? fhSwitchMode
+        if activeMode == .flow && !machine.capabilities.supportsFlowControl { return }
         // 1. 已在自由手滑运行中：推到哪里压力就实时给到哪里（线性跟随手指，松手只是停在当前位置）
         if machine.runStatus == .freeVariable && !machine.isFreeModeTransitioning {
             machine.setFreeTargetLive(mode: machine.freeSessionMode, target: value, userMaxPressureBar: model.settings.maxAutoPressure, immediate: !editing)
@@ -1719,6 +1742,10 @@ struct ExtractionRunningView: View {
 
     private func performTakeover(mode: StagePriority, target: Double, fromDrag: Bool = false) {
         guard !takeoverInFlight else { return }
+        if mode == .flow && !machine.capabilities.supportsFlowControl {
+            if !fromDrag { model.showToast("\(machine.machineModel.displayName) 为单泵机型，不支持变流") }
+            return
+        }
         if let blocker = FreehandLiveLogic.switchBlockerReason(
             isConnected: machine.isConnected || machine.isMockMode, isMockMode: machine.isMockMode,
             isReady: machine.isReady || machine.isMockMode, status: machine.runStatus,
@@ -1756,6 +1783,10 @@ struct ExtractionRunningView: View {
 
     private func switchFreeDimension(to newMode: StagePriority) {
         guard !fhActionBusy, !machine.isFreeModeTransitioning else { return }
+        if newMode == .flow && !machine.capabilities.supportsFlowControl {
+            model.showToast("\(machine.machineModel.displayName) 为单泵机型，仅支持变压")
+            return
+        }
         if let blocker = switchBlockerNow() {
             fhInfoText = blocker
             model.showToast(blocker)
@@ -1818,7 +1849,7 @@ struct ExtractionRunningView: View {
         startError = nil
         startStageText = ""
         fhInfoText = nil
-        let mode = fhInitialMode
+        let mode: StagePriority = machine.capabilities.supportsFlowControl ? fhInitialMode : .pressure
         let initTarget = mode == .pressure ? fhInitialPressure : fhInitialFlow
         Task { @MainActor in
             do {
@@ -1979,11 +2010,12 @@ struct ExtractionRunningView: View {
     }
 
     private var canStartNow: Bool {
-        hasMachine && !isStarting && !isLiveRunning && blockingIssues.isEmpty
+        hasMachine && !isStarting && !isLiveRunning && blockingIssues.isEmpty && machine.capabilities.profileBlocker(profile) == nil
     }
 
     private var startBlockerReason: String {
-        if !hasMachine { return "请先连接 DATA-S 咖啡机（或开启演示模式预览）" }
+        if !hasMachine { return "请先连接咖啡机（或开启演示模式预览）" }
+        if let blocker = machine.capabilities.profileBlocker(profile) { return blocker }
         if let first = blockingIssues.first { return "\(first.title)：\(first.detail)" }
         if isStarting { return "正在下发曲线，请稍候" }
         return "当前状态不可启动萃取"
@@ -2259,7 +2291,9 @@ struct ExtractionToolsMenuSheet: View {
                     } label: {
                         Label("绑定当前曲线到机身物理按键", systemImage: "button.programmable")
                     }
-                    Text("官方 DATA-S 支持把任意曲线绑定到机身冲煮头按键，绑好后在机器上按一下即可直接运行。")
+                    Text(machine.machineModel.isLita
+                         ? "当前 \(machine.machineModel.displayName)：固定经典曲线格式。\(machine.capabilities.supportsFlowControl ? "支持变压与变流曲线绑定。" : "单泵仅支持压力优先曲线绑定，流量优先曲线不可下发。")"
+                         : "官方 DATA-S 支持把任意曲线绑定到机身冲煮头按键，绑好后在机器上按一下即可直接运行。")
                         .font(.caption).foregroundColor(.secondary)
                 }
             }
@@ -2536,7 +2570,15 @@ struct ManualControlSheet: View {
                 }
                 .pickerStyle(.segmented)
                 .disabled(machine.isFreeModeTransitioning)
+                .onAppear {
+                    if !machine.capabilities.supportsFlowControl && freeMode == .flow { freeMode = .pressure }
+                }
                 .onChange(of: freeMode) { m in
+                    if m == .flow && !machine.capabilities.supportsFlowControl {
+                        freeMode = .pressure
+                        model.showToast("\(machine.machineModel.displayName) 为单泵机型，仅支持变压")
+                        return
+                    }
                     freeTarget = m == .pressure ? machine.freeTargetPressure : machine.freeTargetFlow
                     guard machine.runStatus == .freeVariable else { return }
                     let blocker = FreehandLiveLogic.switchBlockerReason(
@@ -2609,8 +2651,9 @@ struct ManualControlSheet: View {
                             isTransitioning: machine.isFreeModeTransitioning, autoStopEnabled: false, hasFreshScale: true
                         )
                         if let blk { model.showToast(blk); return }
+                        let m: StagePriority = machine.capabilities.supportsFlowControl ? freeMode : .pressure
+                        let t = freeTarget
                         isStartingManual = true
-                        let m = freeMode, t = freeTarget
                         Task { @MainActor in
                             defer { isStartingManual = false }
                             do {
