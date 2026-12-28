@@ -1312,8 +1312,8 @@ struct ExtractionRunningView: View {
         let measuredVal = mode == .pressure ? machine.telemetry.pressureBar : machine.telemetry.flowMlS
         let secondaryVal = mode == .pressure ? machine.telemetry.flowMlS : machine.telemetry.pressureBar
         let secondaryUnit = mode == .pressure ? "ml/s" : "bar"
-        // 待机未拖动时显示起步目标（与手滑初始配置一致），滑动时大字跟手预览，启动期间保持目标不掉0
-        let idleBaseTarget = mode == .pressure ? max(0.5, fhInitialPressure) : max(0.5, fhInitialFlow)
+        // 手动变压/变流从 0 开始：待机未拖动时大字显示 0.0、滑块贴最左 0 位；滑动时大字跟手预览，松手以滑到的目标值开萃
+        let idleBaseTarget: Double = 0
         let targetVal = fhDragValue ?? (isHandActive ? (mode == .pressure ? machine.freeTargetPressure : machine.freeTargetFlow) : (isCurveRunning ? max(0, min(upper, measuredVal)) : idleBaseTarget))
         let isTrans = machine.isFreeModeTransitioning || fhActionBusy || takeoverInFlight || isStarting
 
@@ -1328,7 +1328,7 @@ struct ExtractionRunningView: View {
 
         let infoLine: String = fhInfoText ?? (isHandActive
             ? "按住滑轨拖动实时变压/变流，松手保持当前设定目标。"
-            : (isCurveRunning ? "拖动滑轨松手即接管到当前目标，也可点预设直接接管。" : "直接左右滑滑轨松手即自动开萃，也可点预设一键开萃。"))
+            : (isCurveRunning ? "拖动滑轨松手即接管到当前目标，也可点预设直接接管。" : "从 0 向右滑滑轨，松手按滑到的目标自动开萃。"))
 
         return VStack(alignment: .leading, spacing: compact ? 6 : 9) {
             // 1. 标题与维度切换（位置固定）
@@ -1368,6 +1368,7 @@ struct ExtractionRunningView: View {
                     .font(.system(size: compact ? 26 : 32, weight: .bold, design: .rounded).monospacedDigit())
                     .foregroundColor(Theme.studioInk(scheme))
                     .frame(minWidth: compact ? 50 : 62, alignment: .leading)
+                    .accessibilityIdentifier("freehandTargetValueBig")
                 Text(unit)
                     .font(.system(size: compact ? 12 : 14, weight: .semibold))
                     .foregroundColor(Theme.studioMuted(scheme))
@@ -1524,7 +1525,7 @@ struct ExtractionRunningView: View {
         } else if machine.runStatus == .idle {
             // 待机点预设/±0.5：直接自动开萃手滑，无需先点曲线
             if target <= 0.01 {
-                model.showToast("当前待机本就无压力：向右滑滑轨或点压力预设即可直接开萃")
+                model.showToast("当前已在 0 位：点 +0.5 或向右滑滑轨即可开萃")
                 return
             }
             startFreeHandDirect(mode: mode, target: clamped)
@@ -1543,9 +1544,9 @@ struct ExtractionRunningView: View {
         fhDragValue = value
         guard !editing else { return }
         guard !machine.isFreeModeTransitioning, !isStarting, !takeoverInFlight, !fhActionBusy else { return }
-        if value < 0.3 {
+        if value < 0.15 {
             fhDragValue = nil
-            model.showToast("目标接近 0 未启动，向右滑到目标压力/流量后松手即可自动开萃")
+            model.showToast("当前还在 0 位：向右滑滑轨到目标压力/流量后松手即可自动开萃")
             return
         }
         fhSwitchMode = activeMode
@@ -1682,9 +1683,9 @@ struct ExtractionRunningView: View {
     private func startFreeHandDirect(mode: StagePriority, target: Double) {
         guard !isStarting, !fhActionBusy, !takeoverInFlight, !machine.isFreeModeTransitioning else { return }
         let clamped = FreehandLiveLogic.clampTarget(mode: mode, value: target, maxPressureBar: model.settings.maxAutoPressure)
-        if clamped < 0.5 {
+        if clamped < 0.15 {
             fhDragValue = nil
-            model.showToast("目标需大于 0.5 才能开泵，请向右滑滑轨")
+            model.showToast("目标仍在 0 位，请向右滑滑轨升压后再松手")
             return
         }
         if let blocker = FreehandLiveLogic.startBlockerReason(
