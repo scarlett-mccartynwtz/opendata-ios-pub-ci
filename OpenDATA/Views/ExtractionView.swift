@@ -1559,8 +1559,8 @@ struct ExtractionRunningView: View {
             .opacity(1.0)
 
             // 5.5 手滑限幅行（常驻固定高度，所有状态行数与行高完全一致；单泵机型不显示限流设定但保留行高占位）
-            if machine.capabilities.supportsFlowControl {
             HStack(spacing: compact ? 5 : 8) {
+                if machine.capabilities.supportsFlowControl {
                 Button {
                     machine.freeLimitEnabled.toggle()
                 } label: {
@@ -1604,11 +1604,12 @@ struct ExtractionRunningView: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                 }
-            }
+                }
             }
             .frame(height: compact ? 30 : 34)
-            .disabled(isTrans)
+            .disabled(isTrans || !machine.capabilities.supportsFlowControl)
             .opacity(isTrans ? 0.7 : 1.0)
+            .allowsHitTesting(machine.capabilities.supportsFlowControl)
             .accessibilityIdentifier("handLimitRowFixed")
 
             // 6. 自动停萃与去皮行（控件占位恒定，不随开关伸缩）
