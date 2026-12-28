@@ -89,6 +89,20 @@ public struct BrewStage: Codable, Hashable, Identifiable, Sendable {
         self.targetWaterMl = targetWaterMl
     }
 
+    /// 非主控限幅值（仅双目标限幅有效段返回，< 0.05 为不限）
+    public var activeLimitValue: Double? {
+        let v = priority == .pressure ? flow : pressure
+        return v >= 0.05 ? v : nil
+    }
+    public var limitShortBadgeText: String? {
+        guard let lim = activeLimitValue else { return nil }
+        return priority == .pressure ? String(format: "≤%.1fml/s", lim) : String(format: "≤%.1fbar", lim)
+    }
+    public var limitReadableText: String? {
+        guard let lim = activeLimitValue else { return nil }
+        return priority == .pressure ? String(format: "限流 ≤%.1f ml/s", lim) : String(format: "限压 ≤%.1f bar", lim)
+    }
+
     public var activeTargetText: String {
         priority == .pressure
             ? String(format: "%.1f bar", pressure)

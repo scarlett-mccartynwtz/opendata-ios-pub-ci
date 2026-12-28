@@ -132,6 +132,49 @@ final class MachineManager: ObservableObject {
     @Published var freeSessionMode: StagePriority = .pressure
     @Published var freeTargetPressure: Double = 0.0
     @Published var freeTargetFlow: Double = 0.0
+
+    // MARK: 双目标限幅（手滑限幅 + 托管曲线共用同一套 Core 外环）
+    @Published var freeLimitEnabled: Bool = UserDefaults.standard.bool(forKey: "opendata.freeLimit.enabled") {
+        didSet {
+            UserDefaults.standard.set(freeLimitEnabled, forKey: "opendata.freeLimit.enabled")
+            if freeLimitEnabled {
+                if activeHostProfile == nil, runStatus == .freeVariable { kickManualLimitWorker() }
+            } else {
+                stopManualLimitWorker(restoreUserTarget: true)
+            }
+        }
+    }
+    @Published var freeFlowLimitMlS: Double = UserDefaults.standard.object(forKey: "opendata.freeLimit.flowMlS") as? Double ?? 3.0 {
+        didSet { UserDefaults.standard.set(freeFlowLimitMlS, forKey: "opendata.freeLimit.flowMlS") }
+    }
+    @Published var freePressureLimitBar: Double = UserDefaults.standard.object(forKey: "opendata.freeLimit.pressureBar") as? Double ?? 9.0 {
+        didSet { UserDefaults.standard.set(freePressureLimitBar, forKey: "opendata.freeLimit.pressureBar") }
+    }
+    @Published private(set) var estimatedFlowMlS: Double = 0
+    @Published private(set) var isManualLimitRunning: Bool = false
+    @Published private(set) var limitEngagedNow: Bool = false
+    @Published private(set) var activeHostProfile: BrewProfile?
+    @Published private(set) var hostCurvePrimary: StagePriority = .pressure
+    @Published private(set) var hostCurveDesiredMain: Double = 0
+    @Published private(set) var hostCurveCommandedMain: Double = 0
+    @Published private(set) var hostCurveActiveLimit: Double = 0
+    @Published private(set) var hostCurveStatusNote: String = ""
+
+    var isHostCurveActive: Bool { activeHostProfile != nil }
+    var onDualLimitSafetyStop: ((String) -> Void)?
+    var scaleSnapshotProvider: (() -> (hasFresh: Bool, weightG: Double))?
+    var preDripCompensationProvider: (() -> Double)?
+    var userMaxPressureProvider: (() -> Double)?
+
+    private var flowEstimator = PumpFlowEstimator(windowSec: 1.2, minSpanSec: 0.35)
+    private var manualLimitTask: Task<Void, Never>?
+    private var manualLimitController = DualLimitController(mode: .pressure, maxPressureBar: 10, maxFlowMlS: 8)
+    private var manualLimitLastSentVals: [Int]?
+    private var manualLimitConsecutiveFails: Int = 0
+    private var hostCurveTask: Task<Void, Never>?
+    private var hostCurveGeneration: Int = 0
+    private var lastBackgroundTelemetryAt: Date = .distantPast
+    private var lastHostStatusRefreshAt: Date = .distantPast
     @Published var isFreeModeTransitioning: Bool = false
     /// 切入自由模式/切维度过渡前的机身运行状态快照（与 isFreeModeTransitioning 同事务读写，供 UI 保持会话连续不闪）
     private(set) var preFreeTransitionStatus: MachineRunStatus = .idle
@@ -282,6 +325,7 @@ final class MachineManager: ObservableObject {
                 let wasConnected = self.isConnected
                 self.failAllCommands(ModbusProtocolError.deviceNotReady("蓝牙连接已断开"))
                 self.pollTask?.cancel()
+                self.teardownDualLimitTasksOnDisconnect()
                 self.isConnected = false
                 self.isReady = false
                 self.runStatus = .unknown
@@ -393,6 +437,7 @@ final class MachineManager: ObservableObject {
         preFreeTransitionStatus = .idle
         pendingLiveFreeTarget = nil
         liveFreeTimerTask?.cancel()
+        teardownDualLimitTasksOnDisconnect()
         reconnectTask?.cancel()
         pollTask?.cancel()
         failAllCommands(ModbusProtocolError.cancelled("用户断开连接"))
@@ -654,6 +699,7 @@ final class MachineManager: ObservableObject {
             telemetryWordCount = altCount
             telemetry = t
             lastPollAt = Date()
+            recordFlowEstimatorSample(t)
             return t
         }
         let words = try ModbusCodec.parseRegisters(resp)
@@ -661,6 +707,7 @@ final class MachineManager: ObservableObject {
         let t = try ModbusCodec.parseTelemetry(resp, weightSource: weightSource)
         telemetry = t
         lastPollAt = Date()
+        recordFlowEstimatorSample(t)
         return t
     }
 
@@ -822,17 +869,30 @@ final class MachineManager: ObservableObject {
                     continue
                 }
                 let idleQueue = self.activeCommand == nil && self.commandQueue.isEmpty
-                if idleQueue {
+                let now = Date()
+                // 防饿死：连续写 1419 时限幅外环也必须持续拿到新遥测；托管曲线还需定期读状态线圈以感知机身实体键停机
+                let hostActive = self.isHostCurveActive
+                let manualLimActive = self.freeLimitEnabled && self.runStatus == .freeVariable
+                let telemetryDueEvenIfBusy: TimeInterval = hostActive ? 0.16 : (manualLimActive ? 0.22 : (self.isBrewingLikeState ? 0.45 : 1.5))
+                let forceReadForBusyQueue = now.timeIntervalSince(self.lastBackgroundTelemetryAt) >= telemetryDueEvenIfBusy
+                if idleQueue || forceReadForBusyQueue {
                     _ = try? await self.readTelemetryNow()
+                    self.lastBackgroundTelemetryAt = Date()
                     if self.telemetryAgeSeconds < 1.5 {
                         self.consecutiveCommFailures = 0
                     } else {
                         self.consecutiveCommFailures += 1
                         self.checkLinkStallAndRecoverIfNeeded()
                     }
-                    _ = try? await self.refreshStatusNow(isBackgroundPoll: true)
+                    if idleQueue {
+                        _ = try? await self.refreshStatusNow(isBackgroundPoll: true)
+                        self.lastHostStatusRefreshAt = Date()
+                    } else if hostActive && now.timeIntervalSince(self.lastHostStatusRefreshAt) >= 0.75 {
+                        _ = try? await self.refreshStatusNow(isBackgroundPoll: true)
+                        self.lastHostStatusRefreshAt = Date()
+                    }
                 } else {
-                    try? await Task.sleep(nanoseconds: 60_000_000)
+                    try? await Task.sleep(nanoseconds: 40_000_000)
                 }
                 self.pollCounter += 1
                 if self.pollCounter % 60 == 0, self.runStatus == .idle {
@@ -1071,6 +1131,9 @@ final class MachineManager: ObservableObject {
         if mode == .pressure && target > 12 { throw ModbusProtocolError.invalidArgument("压力最大 12 bar") }
         if mode == .flow && target > 12 { throw ModbusProtocolError.invalidArgument("自由变流固件上限 12 ml/s") }
         freeSessionMode = mode
+        activeHostProfile = nil
+        flowEstimator.reset()
+        estimatedFlowMlS = 0
         if mode == .pressure { freeTargetPressure = target } else { freeTargetFlow = target }
         if isMockMode {
             try await ensureIdleForAction()
@@ -1078,6 +1141,7 @@ final class MachineManager: ObservableObject {
             let p = BrewProfile(name: "自由\(mode.label)", brewTempC: config.brewTempTarget, finishKind: .volume, finishValue: 180, stages: [stage])
             mockStartBrew(with: p, finishOverride: (.volume, 9999))
             runStatus = .freeVariable
+            if freeLimitEnabled { kickManualLimitWorker() }
             return
         }
         if let g = expectedStopGen, g != stopGeneration {
@@ -1108,8 +1172,12 @@ final class MachineManager: ObservableObject {
         liveFreeLastSentValues = FreehandLiveLogic.registerValues(mode: mode, target: target)
         lastFreeTargetSentAt = Date()
         log("自由\(mode.label)启动，初始目标 \(target)")
-        // 启动握手期间用户若已拖动滑杆，立刻补发最新待发送目标
-        if pendingLiveFreeTarget != nil { kickLiveFreeWorker() }
+        // 启动握手期间用户若已拖动滑杆，立刻补发最新待发送目标（开启限幅时交由限幅外环统一下发）
+        if freeLimitEnabled {
+            kickManualLimitWorker()
+        } else if pendingLiveFreeTarget != nil {
+            kickLiveFreeWorker()
+        }
     }
 
     func updateFreeVariableTarget(mode: StagePriority, target: Double) async throws {
@@ -1145,6 +1213,10 @@ final class MachineManager: ObservableObject {
         }
 
         if isMockMode {
+            if freeLimitEnabled, activeHostProfile == nil {
+                if runStatus == .freeVariable { kickManualLimitWorker() }
+                return
+            }
             // 演示模式：仅在自由模式运行时跟随调节模拟压力/流量
             if runStatus == .freeVariable && mode == freeSessionMode {
                 mockActiveProfile = BrewProfile(name: "自由", brewTempC: config.brewTempTarget, finishKind: .volume, finishValue: 200,
@@ -1154,6 +1226,12 @@ final class MachineManager: ObservableObject {
             return
         }
         guard mode == freeSessionMode, runStatus == .freeVariable || isFreeModeTransitioning else { return }
+        if freeLimitEnabled, activeHostProfile == nil {
+            // 手滑限幅开启时：滑杆目标只更新 userTarget，由限幅外环统一计算安全目标后经单一下发口写 1419
+            pendingLiveFreeTarget = nil
+            kickManualLimitWorker()
+            return
+        }
         pendingLiveFreeTarget = (mode, clamped)
 
         let lastT = lastFreeTargetSentAt ?? .distantPast
@@ -1177,6 +1255,10 @@ final class MachineManager: ObservableObject {
     }
 
     private func kickLiveFreeWorker() {
+        if freeLimitEnabled, activeHostProfile == nil {
+            kickManualLimitWorker()
+            return
+        }
         guard !liveFreeWorkerRunning, !isFreeModeTransitioning, !isMockMode,
               isConnected, runStatus == .freeVariable else { return }
         liveFreeWorkerRunning = true
@@ -1217,6 +1299,28 @@ final class MachineManager: ObservableObject {
         if mode == .pressure { freeTargetPressure = clamped } else { freeTargetFlow = clamped }
         // 提前同步目标模式与快照：手滑会话（含待机直启）在整个握手/切维度过渡期 UI 状态锁定，不跳回 idle 或旧模式
         freeSessionMode = mode
+        // 托管曲线同维度平滑接管：机身已在目标自由调节维度内运行，直接移交控制权，不停泵、不退 idle
+        if activeHostProfile != nil && hostCurvePrimary == mode {
+            hostCurveTask?.cancel()
+            hostCurveTask = nil
+            hostCurveGeneration &+= 1
+            activeHostProfile = nil
+            hostCurveStatusNote = ""
+            hostCurveDesiredMain = clamped
+            hostCurveCommandedMain = clamped
+            hostCurveActiveLimit = 0
+            limitEngagedNow = false
+            log("托管曲线同维度平滑接管：直接转为手动\(mode.label)（无停泵切换）")
+            setFreeTargetLive(mode: mode, target: clamped, userMaxPressureBar: userMaxPressureBar, immediate: true)
+            if runStatus == .freeVariable { return }
+        } else if activeHostProfile != nil {
+            hostCurveTask?.cancel()
+            hostCurveTask = nil
+            hostCurveGeneration &+= 1
+            activeHostProfile = nil
+            hostCurveStatusNote = ""
+            limitEngagedNow = false
+        }
         let startStopGen = stopGeneration
 
         let token = UUID()
@@ -1327,7 +1431,11 @@ final class MachineManager: ObservableObject {
         if !confirmed {
             log("自由模式启动后状态未确认到 freeVariable（当前 \(runStatus.rawValue)）")
         }
-        if pendingLiveFreeTarget != nil { kickLiveFreeWorker() }
+        if freeLimitEnabled {
+            kickManualLimitWorker()
+        } else if pendingLiveFreeTarget != nil {
+            kickLiveFreeWorker()
+        }
     }
 
     private func ensureIdleForAction() throws {
@@ -1345,6 +1453,13 @@ final class MachineManager: ObservableObject {
     }
 
     func stopBrewing() async throws {
+        hostCurveGeneration &+= 1
+        hostCurveTask?.cancel()
+        hostCurveTask = nil
+        manualLimitTask?.cancel()
+        manualLimitTask = nil
+        isManualLimitRunning = false
+        limitEngagedNow = false
         stopGeneration &+= 1
         freeTransitionToken = UUID()
         isFreeModeTransitioning = false
@@ -1361,7 +1476,10 @@ final class MachineManager: ObservableObject {
             try await self.stopBrewingInternal()
         }
         activeStopTask = t
-        defer { activeStopTask = nil }
+        defer {
+            activeStopTask = nil
+            clearHostCurvePublishedState()
+        }
         try await t.value
     }
 
@@ -1455,10 +1573,13 @@ final class MachineManager: ObservableObject {
 
     func uploadProfile(_ profile: BrewProfile, isBinding: Bool = false,
                        finishOverride: (kind: FinishKind, value: Double)? = nil) async throws -> Bool {
+        if isBinding, DualCurveRouter.plan(for: profile, supportsFlowControl: capabilities.supportsFlowControl).usesHostExecution {
+            throw ModbusProtocolError.invalidArgument("含限幅的托管曲线需由 App 实时执行，不能绑定到机身按键离线运行（机身按键只执行机身寄存器段表，不含 App 限幅）。如需绑定按键，请把各段非主控值设为 0 另存为纯单目标曲线。")
+        }
         if let blocker = capabilities.profileBlocker(profile) {
             throw ModbusProtocolError.invalidArgument(blocker)
         }
-        let issues = ProfileCompiler.validationErrors(profile, maxPressure: 12, maxFlow: 10)
+        let issues = ProfileCompiler.validationErrors(profile, maxPressure: userMaxPressureBar, maxFlow: 8.0)
         guard issues.isEmpty else { throw ModbusProtocolError.invalidArgument(issues.joined(separator: "；")) }
 
         if isMockMode {
@@ -1561,6 +1682,15 @@ final class MachineManager: ObservableObject {
     }
 
     func startProfileBrew(_ profile: BrewProfile) async throws {
+        let plan = DualCurveRouter.plan(for: profile, supportsFlowControl: capabilities.supportsFlowControl)
+        if case .hostLimited(let primary) = plan {
+            let maxP = userMaxPressureProvider?() ?? 12.0
+            try await startHostedCurveBrew(profile: profile, primaryMode: primary, userMaxPressureBar: maxP)
+            return
+        }
+        if case .nativeMixedLimitsIgnored = plan {
+            log("「\(profile.name)」主控方向混排：走机身原生分段交替执行（段间机身自动切压力/流量优先），限幅值不参与运行")
+        }
         _ = try await uploadProfile(profile, isBinding: false)
         let confirmed = try await triggerUploadedProfileStart()
         if !confirmed {
@@ -1766,6 +1896,371 @@ final class MachineManager: ObservableObject {
 
     // MARK: - Mock 仿真器
 
+
+    // MARK: - 双目标限幅与托管曲线执行引擎（App 侧外环，机身单次进入自由模式，全程不切 1459）
+
+    private func recordFlowEstimatorSample(_ t: MachineTelemetry) {
+        flowEstimator.addSample(time: t.receivedAt.timeIntervalSince1970, rawVolumeMl: t.volumeMl)
+        let q = flowEstimator.latestEstimateMlS
+        let rounded = (q * 10).rounded() / 10.0
+        if abs(rounded - estimatedFlowMlS) >= 0.05 {
+            estimatedFlowMlS = rounded
+        }
+    }
+
+    private func teardownDualLimitTasksOnDisconnect() {
+        hostCurveGeneration &+= 1
+        hostCurveTask?.cancel()
+        hostCurveTask = nil
+        manualLimitTask?.cancel()
+        manualLimitTask = nil
+        isManualLimitRunning = false
+        limitEngagedNow = false
+        flowEstimator.reset()
+        clearHostCurvePublishedState()
+    }
+
+    private func clearHostCurvePublishedState() {
+        activeHostProfile = nil
+        hostCurveDesiredMain = 0
+        hostCurveCommandedMain = 0
+        hostCurveActiveLimit = 0
+        hostCurveStatusNote = ""
+        limitEngagedNow = false
+    }
+
+    private func requestLimitSafetyStop(_ reason: String) {
+        log("双目标安全停泵：\(reason)")
+        if let cb = onDualLimitSafetyStop {
+            cb(reason)
+        } else {
+            Task { @MainActor [weak self] in try? await self?.stopBrewing() }
+        }
+    }
+
+    /// 限幅外环/托管循环统一下发 1419 目标（演示模式直接驱动模拟目标，真机走 priorityFirst 实时帧）
+    private func writeBoundedFreeTarget(mode: StagePriority, target: Double, label: String) async throws -> [Int] {
+        let vals = FreehandLiveLogic.registerValues(mode: mode, target: target)
+        if isMockMode {
+            if mode == .pressure { freeTargetPressure = target } else { freeTargetFlow = target }
+            mockActiveProfile = BrewProfile(name: "自由", brewTempC: config.brewTempTarget, finishKind: .volume, finishValue: 9999,
+                                            stages: [BrewStage(label: "自由", duration: 600, priority: mode,
+                                                               pressure: mode == .pressure ? target : 0, flow: mode == .flow ? target : 0)])
+            if mockBrewStart == nil { mockBrewStart = Date() }
+            liveFreeLastSentValues = vals
+            return vals
+        }
+        let req = try ModbusCodec.writeRegisters(address: WDG.regFreeVarTargetBase, values: vals)
+        _ = try await runModbus(req, expectedFC: 0x10, timeout: 0.32, allowRetry: false, label: label, priorityFirst: true)
+        liveFreeLastSentValues = vals
+        return vals
+    }
+
+    // MARK: 手滑限幅（压力优先时限流量、流量优先时限压力）
+
+    func kickManualLimitWorker() {
+        guard freeLimitEnabled, activeHostProfile == nil, runStatus == .freeVariable, !isFreeModeTransitioning else { return }
+        pendingLiveFreeTarget = nil
+        if let t = manualLimitTask, !t.isCancelled { return }
+        manualLimitLastSentVals = nil
+        manualLimitConsecutiveFails = 0
+        let userMaxP = userMaxPressureProvider?() ?? 12.0
+        let initialCap = freeSessionMode == .pressure ? telemetry.pressureBar : max(telemetry.pressureBar > 0 ? telemetry.pressureBar : 0.5, 0.5)
+        manualLimitController = DualLimitController(mode: freeSessionMode, maxPressureBar: userMaxP, maxFlowMlS: 8.0)
+        manualLimitController.reset(initialCap: manualLimitController.mode == .pressure ? initialCap : max(1.0, freeTargetFlow * 0.4))
+        isManualLimitRunning = true
+
+        manualLimitTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var lastWriteAt = Date.distantPast
+            while !Task.isCancelled {
+                guard self.freeLimitEnabled, self.activeHostProfile == nil,
+                      self.runStatus == .freeVariable, !self.isFreeModeTransitioning,
+                      self.activeStopTask == nil else {
+                    self.isManualLimitRunning = false
+                    self.limitEngagedNow = false
+                    return
+                }
+                let now = Date()
+                if !self.isMockMode, (!self.isConnected || self.telemetryAgeSeconds > 2.0) {
+                    self.freeLimitEnabled = false
+                    self.isManualLimitRunning = false
+                    self.requestLimitSafetyStop("手滑限幅运行中遥测超过 2 秒未更新，已触发自动停泵保护")
+                    return
+                }
+
+                let mode = self.freeSessionMode
+                let userTarget = mode == .pressure ? self.freeTargetPressure : self.freeTargetFlow
+                // 定压限流上限为流量上限(ml/s)；定流限压上限为压力上限(bar)
+                let appliedLimit = mode == .pressure ? min(8.0, max(0.3, self.freeFlowLimitMlS)) : min(userMaxP, max(2.0, self.freePressureLimitBar))
+                let cmd = self.manualLimitController.tick(mainTarget: userTarget, limitTarget: appliedLimit,
+                                                          measuredPressureBar: self.telemetry.pressureBar,
+                                                          measuredFlowMlS: self.estimatedFlowMlS,
+                                                          at: now.timeIntervalSince1970)
+                self.limitEngagedNow = appliedLimit > 0.05 && cmd < userTarget - 0.06
+
+                let vals = FreehandLiveLogic.registerValues(mode: mode, target: cmd)
+                let dueWrite = now.timeIntervalSince(lastWriteAt) >= 0.11
+                let changed = vals != self.manualLimitLastSentVals
+                if dueWrite && (changed || now.timeIntervalSince(lastWriteAt) >= 1.0) {
+                    lastWriteAt = now
+                    do {
+                        _ = try await self.writeBoundedFreeTarget(mode: mode, target: cmd, label: "手滑限幅目标")
+                        self.manualLimitLastSentVals = vals
+                        self.manualLimitConsecutiveFails = 0
+                    } catch {
+                        self.manualLimitConsecutiveFails += 1
+                        if self.manualLimitConsecutiveFails >= 8 {
+                            self.isManualLimitRunning = false
+                            self.requestLimitSafetyStop("手滑限幅连续写入 1419 失败（蓝牙通信异常），已触发自动停泵保护")
+                            return
+                        }
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 45_000_000)
+            }
+            self.isManualLimitRunning = false
+        }
+    }
+
+    private func stopManualLimitWorker(restoreUserTarget: Bool) {
+        manualLimitTask?.cancel()
+        manualLimitTask = nil
+        isManualLimitRunning = false
+        limitEngagedNow = false
+        manualLimitLastSentVals = nil
+        if restoreUserTarget, activeHostProfile == nil {
+            if runStatus == .freeVariable, isConnected {
+                pendingLiveFreeTarget = (freeSessionMode, freeSessionMode == .pressure ? freeTargetPressure : freeTargetFlow)
+                liveFreeLastSentValues = nil
+                kickLiveFreeWorker()
+            }
+        }
+    }
+
+    // MARK: 托管曲线启动与执行循环
+
+    private func startHostedCurveBrew(profile: BrewProfile, primaryMode: StagePriority, userMaxPressureBar: Double) async throws {
+        if let blocker = capabilities.profileBlocker(profile) {
+            throw ModbusProtocolError.invalidArgument(blocker)
+        }
+        if primaryMode == .flow && !capabilities.supportsFlowControl {
+            throw ModbusProtocolError.invalidArgument("\(machineModel.displayName) 为单泵机型，不支持流量主控托管曲线")
+        }
+        let issues = ProfileCompiler.validationErrors(profile, maxPressure: userMaxPressureBar, maxFlow: 8.0)
+        guard issues.isEmpty else { throw ModbusProtocolError.invalidArgument(issues.joined(separator: "；")) }
+
+        // 先清理上一轮托管/手滑状态并确保停止完成
+        hostCurveTask?.cancel()
+        hostCurveTask = nil
+        manualLimitTask?.cancel()
+        manualLimitTask = nil
+        if runStatus != .idle {
+            try? await stopBrewing()
+        }
+        _ = try? await refreshStatusNow()
+        guard runStatus == .idle else {
+            throw ModbusProtocolError.deviceNotReady("机器当前为 \(runStatus.label)，请先停止后再启动托管曲线")
+        }
+        try ensureBrewAllowedNow()
+
+        // 仅以 0 初始目标进入一次机身自由模式（1459 整杯锁定），之后由 App 按曲线时间轴连续下发目标
+        let startGen = stopGeneration
+        try await startFreeVariable(mode: primaryMode, target: 0.0, expectedStopGen: startGen)
+
+        var confirmed = isMockMode || runStatus == .freeVariable
+        for i in 0..<8 where !confirmed {
+            if i > 0 { try? await Task.sleep(nanoseconds: 150_000_000) }
+            confirmed = ((try? await refreshStatusNow()) ?? .idle) == .freeVariable
+        }
+        guard confirmed else {
+            try? await stopBrewing()
+            throw ModbusProtocolError.deviceNotReady("进入自由模式未确认成功（当前 \(runStatus.label)），已取消托管曲线启动")
+        }
+        guard startGen == stopGeneration else {
+            try? await stopBrewing()
+            throw ModbusProtocolError.cancelled("托管曲线启动已被停止请求取消")
+        }
+
+        // 曲线计时从泵开始出水起算；记录泵水量基线与秤基线
+        let now = Date()
+        uploadedWorkingProfile = profile
+        lastUploadedProfileID = profile.id
+        lastUploadSummary = "App 托管曲线运行中：\(profile.name)（\(primaryMode == .pressure ? "定压限流" : "定流限压")，全程不切维度）"
+        log("启动托管曲线「\(profile.name)」：主控 \(primaryMode.label)，主目标曲线+限幅曲线实时下发，锁 \(primaryMode.label) 维度")
+
+        flowEstimator.reset()
+        estimatedFlowMlS = 0
+        activeHostProfile = profile
+        hostCurvePrimary = primaryMode
+        hostCurveDesiredMain = HostedCurveTimeline.point(at: 0, stages: profile.stages, primaryMode: primaryMode).mainTarget
+        hostCurveCommandedMain = 0
+        hostCurveActiveLimit = 0
+        hostCurveStatusNote = "托管曲线启动，外环限幅就绪"
+        limitEngagedNow = false
+        lastHostStatusRefreshAt = now
+        lastBackgroundTelemetryAt = now
+
+        hostCurveGeneration &+= 1
+        let gen = hostCurveGeneration
+        hostCurveTask?.cancel()
+        hostCurveTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runHostedCurveLoop(profile: profile, primaryMode: primaryMode,
+                                          userMaxPressureBar: userMaxPressureBar,
+                                          generation: gen, startedAt: now)
+        }
+    }
+
+    private func runHostedCurveLoop(profile: BrewProfile,
+                                    primaryMode: StagePriority,
+                                    userMaxPressureBar: Double,
+                                    generation gen: Int,
+                                    startedAt: Date) async {
+        var limiter = DualLimitController(mode: primaryMode, maxPressureBar: userMaxPressureBar, maxFlowMlS: 8.0)
+        limiter.reset(initialCap: primaryMode == .pressure ? telemetry.pressureBar : 0.5)
+
+        var lastSentVals: [Int]? = nil
+        var lastWriteAt = Date.distantPast
+        var writeFails = 0
+        let startRawVolume = telemetry.volumeMl
+        var rawVolOffset = 0.0
+        var prevRawVol = startRawVolume
+        let scaleAtStart = scaleSnapshotProvider?() ?? (hasFresh: isMockMode || connectedScaleName != nil, weightG: telemetry.weight1415G)
+        let baselineScaleW = scaleAtStart.hasFresh ? scaleAtStart.weightG : 0.0
+        let preDrip = preDripCompensationProvider?() ?? 0.0
+        let wallTimeout = HostedCurveTimeline.wallTimeoutSeconds(plannedWallDuration: profile.plannedWallDuration)
+
+        func clearIfOwner() {
+            self.clearHostCurvePublishedState()
+        }
+
+        func finishNaturally(_ reason: String) async {
+            guard self.hostCurveGeneration == gen else { return }
+            self.hostCurveGeneration &+= 1
+            clearIfOwner()
+            self.log(reason)
+            // 在独立 Task 中执行停泵确认，避免 self-cancel 中断停止脉冲
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.stopBrewing()
+                    self.log("托管曲线停机确认完成：\(reason)")
+                } catch {
+                    self.requestLimitSafetyStop("托管曲线结束时停泵确认异常：\(error.localizedDescription)，请确认机身已停")
+                }
+            }
+        }
+
+        while !Task.isCancelled, self.hostCurveGeneration == gen {
+            let now = Date()
+            let t = now.timeIntervalSince(startedAt)
+
+            // 1. 蓝牙与遥测看门狗（2 秒无新鲜遥测立即进入安全停泵流程）
+            if !isMockMode {
+                if !isConnected {
+                    hostCurveGeneration &+= 1
+                    clearIfOwner()
+                    log("托管曲线运行中蓝牙断开，已终止托管循环")
+                    return
+                }
+                if telemetryAgeSeconds > 2.0 {
+                    hostCurveGeneration &+= 1
+                    clearIfOwner()
+                    requestLimitSafetyStop("托管曲线运行中遥测超过 2 秒未更新，已自动停泵保护")
+                    return
+                }
+            }
+
+            // 2. 机身被实体键手动停止 / 自动退回待机：识别为自然结束，不盲目补发运行脉冲
+            if !isFreeModeTransitioning && activeStopTask == nil && t > 3.0 {
+                if runStatus == .idle {
+                    hostCurveGeneration &+= 1
+                    clearIfOwner()
+                    log("机身已自行退出萃取（机身按键或机身内部停止条件），托管曲线正常结束")
+                    return
+                }
+                if runStatus == .profile || runStatus == .manual || runStatus == .cleaning {
+                    hostCurveGeneration &+= 1
+                    clearIfOwner()
+                    log("机身运行状态变为 \(runStatus.label)，托管循环退出")
+                    return
+                }
+            }
+
+            // 3. 计算本杯累计泵水量（处理 1411 中途清零）
+            let rawNow = telemetry.volumeMl
+            if rawNow < prevRawVol - 3.0 { rawVolOffset += prevRawVol }
+            prevRawVol = rawNow
+            let netPumped = max(0, rawNow - startRawVolume + rawVolOffset)
+
+            // 4. 全局结束条件（与 GeeFlow global_goal 一致，优先于阶段时间结束）
+            let sSnap = scaleSnapshotProvider?() ?? (hasFresh: isMockMode || connectedScaleName != nil, weightG: telemetry.weight1415G)
+            let netWeight = sSnap.hasFresh ? max(0, sSnap.weightG - baselineScaleW) : 0.0
+            if t >= 1.5 {
+                if profile.finishKind == .weight, profile.finishValue > 0, sSnap.hasFresh,
+                   netWeight >= max(5.0, profile.finishValue - preDrip) {
+                    await finishNaturally(String(format: "已达目标液重 %.0fg（实测净液重 %.1fg），托管曲线自动停萃", profile.finishValue, netWeight))
+                    return
+                }
+                if profile.finishKind == .volume, profile.finishValue > 0, netPumped >= profile.finishValue {
+                    await finishNaturally(String(format: "已达目标泵水量 %.0fmL，托管曲线自动停萃", profile.finishValue))
+                    return
+                }
+                if t >= wallTimeout {
+                    await finishNaturally(String(format: "托管曲线达到墙钟保护上限 %.0fs，已自动停萃", wallTimeout))
+                    return
+                }
+            }
+
+            // 5. 推进曲线时间轴 + 外环限幅
+            let pt = HostedCurveTimeline.point(at: t, stages: profile.stages, primaryMode: primaryMode)
+            let desired = pt.mainTarget
+            let lim = pt.isSoak ? 0.0 : pt.limitTarget
+            let cmd = limiter.tick(mainTarget: desired, limitTarget: lim,
+                                   measuredPressureBar: telemetry.pressureBar,
+                                   measuredFlowMlS: estimatedFlowMlS,
+                                   at: now.timeIntervalSince1970)
+
+            hostCurveDesiredMain = desired
+            hostCurveCommandedMain = cmd
+            hostCurveActiveLimit = lim
+            let cappingNow = !pt.isSoak && lim >= DualCurveRouter.minimumLimitValue && cmd < desired - 0.06
+            limitEngagedNow = cappingNow
+            if pt.isSoak {
+                hostCurveStatusNote = "段后浸泡（第 \(pt.stageIndex + 1) 段后）：泵目标归 0"
+            } else if cappingNow {
+                hostCurveStatusNote = primaryMode == .pressure
+                    ? String(format: "限流介入：压住压力（下发 %.1f bar）以守住流量上限 %.1f ml/s", cmd, lim)
+                    : String(format: "限压介入：收住流量（下发 %.1f ml/s）以守住压力上限 %.1f bar", cmd, lim)
+            } else {
+                hostCurveStatusNote = String(format: "第 %d 段托管推进：目标 %.1f · 下发 %.1f%@", pt.stageIndex + 1, desired, cmd, primaryMode == .pressure ? " bar" : " ml/s")
+            }
+
+            // 6. 写目标：变化才写，最小写间隔 100ms（GeeFlow DATA-S 实测下限），心跳 0.8s 一次
+            let vals = FreehandLiveLogic.registerValues(mode: primaryMode, target: cmd)
+            let elapsedSinceWrite = now.timeIntervalSince(lastWriteAt)
+            if elapsedSinceWrite >= 0.1, (vals != lastSentVals || elapsedSinceWrite >= 0.8) {
+                lastWriteAt = Date()
+                do {
+                    _ = try await writeBoundedFreeTarget(mode: primaryMode, target: cmd, label: "托管曲线目标")
+                    lastSentVals = vals
+                    writeFails = 0
+                } catch {
+                    writeFails += 1
+                    if writeFails >= 8 {
+                        hostCurveGeneration &+= 1
+                        clearIfOwner()
+                        requestLimitSafetyStop("托管曲线连续写入目标失败（蓝牙繁忙/断连），已触发自动停泵保护")
+                        return
+                    }
+                }
+            }
+
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
     func setMockMode(_ enabled: Bool) {
         if enabled == isMockMode {
             if enabled { startMockSimulation() }
@@ -1799,6 +2294,7 @@ final class MachineManager: ObservableObject {
     }
 
     private func stopMockSimulation() {
+        teardownDualLimitTasksOnDisconnect()
         isMockMode = false
         isConnected = false
         isReady = false
@@ -1933,6 +2429,7 @@ final class MachineManager: ObservableObject {
         t.receivedAt = Date()
         telemetry = t
         lastPollAt = Date()
+        recordFlowEstimatorSample(t)
     }
 }
 

@@ -178,6 +178,20 @@ final class AppModel: ObservableObject {
         machine.onModelNotice = { [weak self] text in
             self?.showToast(text)
         }
+        machine.scaleSnapshotProvider = { [weak self] in
+            guard let self else { return (hasFresh: false, weightG: 0.0) }
+            let s = self.currentScaleSnapshot()
+            return (hasFresh: s.hasFresh, weightG: s.weight)
+        }
+        machine.preDripCompensationProvider = { [weak self] in
+            self?.settings.preDripCompensation ?? 0.0
+        }
+        machine.userMaxPressureProvider = { [weak self] in
+            self?.settings.maxAutoPressure ?? 10.0
+        }
+        machine.onDualLimitSafetyStop = { [weak self] reason in
+            self?.requestSafetyAutoStop(reason: reason)
+        }
     }
 
     private func applySettingsToChildren() {
@@ -717,11 +731,11 @@ final class AppModel: ObservableObject {
             liveCurveSamples = []
             trackerLastSampleDate = Date()
             trackerNonBrewTicks = 0
-            trackerProfile = machine.uploadedWorkingProfile ?? selectedProfile
+            trackerProfile = machine.activeHostProfile ?? machine.uploadedWorkingProfile ?? selectedProfile
             trackerPeakP = 0
             trackerVolumeOffsetMl = 0
             trackerLastRawVolumeMl = machine.telemetry.volumeMl
-            trackerHadFreeHand = (mStatus == .freeVariable)
+            trackerHadFreeHand = (mStatus == .freeVariable && !machine.isHostCurveActive)
             trackerLastFreeMode = machine.freeSessionMode
             trackerScaleLossTicks = 0
         }
@@ -769,7 +783,10 @@ final class AppModel: ObservableObject {
         let vc = FreehandLiveLogic.volumeCompensation(rawVolume: t.volumeMl, previousRawVolume: trackerLastRawVolumeMl, currentOffset: trackerVolumeOffsetMl)
         trackerVolumeOffsetMl = vc.offset
         trackerLastRawVolumeMl = t.volumeMl
-        if mStatus == .freeVariable {
+        if machine.isHostCurveActive, let hp = machine.activeHostProfile {
+            trackerProfile = hp
+        }
+        if mStatus == .freeVariable && !machine.isHostCurveActive {
             trackerHadFreeHand = true
             trackerLastFreeMode = machine.freeSessionMode
         }
@@ -780,7 +797,7 @@ final class AppModel: ObservableObject {
         trackerPeakP = max(trackerPeakP, t.pressureBar)
 
         // 手滑到液重自动停萃（严格校验新鲜秤；秤掉线自动关闭开关防静默失效）
-        if mStatus == .freeVariable && !machine.isFreeModeTransitioning && freeAutoStopEnabled {
+        if mStatus == .freeVariable && !machine.isHostCurveActive && !machine.isFreeModeTransitioning && freeAutoStopEnabled {
             if !scaleSnap.hasFresh {
                 trackerScaleLossTicks += 1
                 if trackerScaleLossTicks >= 12 {
@@ -800,9 +817,9 @@ final class AppModel: ObservableObject {
             trackerScaleLossTicks = 0
         }
 
-        // 普通分段曲线 App 侧保护：有秤且按重量时与机身双保险按重停；无新鲜秤时用泵水量上限保险丝防超萃
-        if mStatus == .profile && elapsed > 2.0 {
-            let tp = trackerProfile
+        // 分段曲线 App 侧保护（原生曲线 + 托管限幅曲线同享）：有秤按重双保险；无新鲜秤用泵水量上限保险丝防超萃
+        if (mStatus == .profile || machine.isHostCurveActive) && elapsed > 2.0 {
+            let tp = machine.isHostCurveActive ? (machine.activeHostProfile ?? trackerProfile) : trackerProfile
             if let tp = tp, tp.finishKind == .weight, tp.finishValue > 0, scaleSnap.hasFresh, !trackerHadFreeHand {
                 if w >= max(5.0, tp.finishValue - settings.preDripCompensation) {
                     requestSafetyAutoStop(reason: "已达目标液重 \(Int((tp.finishValue).rounded()))g（App 辅助停泵）")
@@ -810,6 +827,10 @@ final class AppModel: ObservableObject {
             }
             if !scaleSnap.hasFresh && vc.compensated >= settings.volumeCeilingMl, settings.volumeCeilingMl > 20 {
                 requestSafetyAutoStop(reason: "未检测到新鲜电子秤，已达安全泵水量上限 \(Int(settings.volumeCeilingMl))mL，已自动停泵")
+            }
+            if machine.isHostCurveActive, let tp = tp, tp.finishKind == .volume, tp.finishValue > 0, vc.compensated >= tp.finishValue {
+                requestSafetyAutoStop(reason: "已达目标泵水量 \(Int(tp.finishValue))mL，自动停泵（App 保险丝）")
+                return
             }
             if let tp = tp, !tp.usesRecordingCurve {
                 let planned = Double(tp.plannedWallDuration)

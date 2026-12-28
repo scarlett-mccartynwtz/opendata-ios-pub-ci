@@ -521,12 +521,29 @@ struct CurveDetailView: View {
                             .padding(.top, 8)
                     }
 
+                    // 执行方式标识（原生分段 / App 托管限幅 / 原生混合忽略限幅）
+                    if let badge = DualCurveRouter.executionBadge(DualCurveRouter.plan(for: p, supportsFlowControl: machine.capabilities.supportsFlowControl)) {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "slider.horizontal.3").font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(badgeColor(for: badge.text))
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(badge.text).font(.system(size: 13, weight: .bold)).foregroundColor(Theme.studioInk(scheme))
+                                Text(badge.detail).font(.system(size: 11.5)).foregroundColor(Theme.studioMuted(scheme)).fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(12)
+                        .background(badgeColor(for: badge.text).opacity(0.1))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .padding(.top, 14)
+                    }
+
                     // Real time-axis target curve preview (matches live workbench style)
                     ProfileTargetTimelineCard(profile: p, focusMetric: $previewFocus)
                         .padding(.top, 14)
                         .padding(.bottom, 16)
 
-                    Text("机身原生按泵水量（mL）到达目标自动停泵；按液重模式需连电子秤由 App 辅助保护。实线为开泵后的真实采样，虚线为目标。")
+                    Text(profileFootnote(p))
                         .font(.caption2).foregroundColor(Theme.studioMuted(scheme))
                         .padding(.bottom, 20)
                 }
@@ -544,7 +561,14 @@ struct CurveDetailView: View {
                         .padding(.horizontal, 16).padding(.top, 8)
                 }
                 HStack(spacing: 10) {
-                    Button { showBindConfirm = true } label: {
+                    let bindBlockedByLimit = DualCurveRouter.plan(for: p, supportsFlowControl: machine.capabilities.supportsFlowControl).usesHostExecution
+                    Button {
+                        if bindBlockedByLimit {
+                            model.showToast("含限幅曲线需 App 实时托管控制，不能离线绑定机身按键（机身按键只执行机身段表、不含限幅）。请点「使用此曲线」由 App 启动，或将各段限幅值清零后再绑键。")
+                        } else {
+                            showBindConfirm = true
+                        }
+                    } label: {
                         HStack(spacing: 5) {
                             Image(systemName: "button.programmable").font(.system(size: 13))
                             Text("绑定机身键").font(.system(size: 14, weight: .medium))
@@ -663,6 +687,22 @@ struct CurveDetailView: View {
         }
     }
 
+    private func badgeColor(for text: String) -> Color {
+        text.contains("忽略") ? Color.orange : Theme.pressureBlue
+    }
+
+    private func profileFootnote(_ p: BrewProfile) -> String {
+        let plan = DualCurveRouter.plan(for: p, supportsFlowControl: machine.capabilities.supportsFlowControl)
+        switch plan {
+        case .hostLimited:
+            return "点线为限幅上限，长虚线为主目标。含限幅曲线由 App 实时托管（需保持蓝牙连接、不切调节器连续控制），请点下方「使用此曲线」启动；不能离线绑定机身物理按键。"
+        case .nativeMixedLimitsIgnored:
+            return "当前各段主控方向混杂（既有压力主控又有流量主控），点线限幅不会参与运行：机身原生按段自动切换压力/流量调节器，非主控段忽略非主控数值。若想全杯限幅生效，请把各段主控方向统一。"
+        case .nativeSingle:
+            return "机身原生按泵水量（mL）到达目标自动停泵；按液重模式需连电子秤由 App 辅助保护。实线为开泵后的真实采样，虚线为目标。"
+        }
+    }
+
     private func stageCard(_ p: BrewProfile, idx: Int, water: Double) -> some View {
         let st = p.stages[idx]
         let isFlow = st.priority == .flow
@@ -671,15 +711,24 @@ struct CurveDetailView: View {
         let unit = isFlow ? "mL/s" : "bar"
 
         return VStack(alignment: .leading, spacing: 8) {
-            Text(String(format: "%02d  ", idx + 1) + (isFlow ? "流量控制" : "压力控制"))
+            Text(String(format: "%02d  ", idx + 1) + (isFlow ? "流量控制" : "压力控制") + (st.limitShortBadgeText != nil ? (isFlow ? "·限压" : "·限流") : ""))
                 .font(.system(size: 14, weight: .medium))
                 .foregroundColor(accentColor)
                 .lineLimit(1)
+                .minimumScaleFactor(0.8)
             HStack(alignment: .lastTextBaseline, spacing: 6) {
                 Text(String(format: "%.1f", value))
                     .font(.system(size: 32, weight: .bold))
                     .foregroundColor(Theme.studioInk(scheme))
                 Text(unit).font(.system(size: 14)).foregroundColor(accentColor)
+                if let limTxt = st.limitShortBadgeText {
+                    Spacer(minLength: 0)
+                    Text(limTxt)
+                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                        .foregroundColor(Color.orange)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
             }
             Text("阶段注水量  \(formatAmountMl(water))")
                 .font(.system(size: 13))
@@ -708,6 +757,8 @@ struct ProfileEditorView: View {
     @State private var saved = false
     @State private var saveErrors: [String] = []
     @State private var uploadStatus = ""
+    @State private var batchFlowLimit: Double = 3.0
+    @State private var batchPressureLimit: Double = 9.0
 
     init(launch: EditorLaunch) {
         self.launch = launch
@@ -718,10 +769,29 @@ struct ProfileEditorView: View {
     private var isPresetSource: Bool { BrewProfile.presets.contains(where: { $0.id == draft.id }) }
     private var draftHasRecording: Bool { draft.usesRecordingCurve }
 
+    private var draftExecPlan: CurveExecutionPlan {
+        DualCurveRouter.plan(for: draft, supportsFlowControl: machine.capabilities.supportsFlowControl)
+    }
+
     private var editorCurvePreview: some View {
         VStack(alignment: .leading, spacing: 8) {
             ProfileTargetTimelineCard(profile: draft, focusMetric: .constant(draft.stages.contains(where: { $0.priority == .flow }) ? .flow : .pressure))
-            Text("目标曲线随下方阶段参数实时更新（虚线）。同一阶段内压力或流量优先二选一，不同阶段之间可自由混合压力段与流量段。").font(.caption2).foregroundStyle(Theme.muted)
+            Text("虚线为主目标，短点线为限幅上限。每段两个滑块都可调：非主控值 > 0 即设为该段限幅，保持 0 为不限。").font(.caption2).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+            switch draftExecPlan {
+            case .nativeSingle:
+                Label("纯单目标曲线：直接下发机身或绑机身按键离线运行。", systemImage: "checkmark.circle.fill")
+                    .font(.caption2).foregroundStyle(Theme.readyGreen).fixedSize(horizontal: false, vertical: true)
+            case .hostLimited(let pri):
+                Label(pri == .pressure
+                    ? "App 托管 · 定压限流：压力目标为主、超流量上限自动降压。运行时全程锁压力维度由 App 修正目标，需蓝牙在线，不能离线绑机身键（点保存后「用于本杯 →」启动）。"
+                    : "App 托管 · 定流限压：流量目标为主、超压力上限自动收流。运行时全程锁流量维度由 App 修正目标，需蓝牙在线，不能离线绑机身键（点保存后「用于本杯 →」启动）。",
+                    systemImage: "info.circle.fill")
+                    .font(.caption2).foregroundStyle(Theme.pressureBlue).fixedSize(horizontal: false, vertical: true)
+            case .nativeMixedLimitsIgnored:
+                Label("注意：各段主控方向混杂（有压力主控也有流量主控），点线限幅不会生效——机身原生分段只执行各段主控值。若要全杯限幅生效，请把所有段切为同一主控方向（全压力主控或全流量主控）。",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2).foregroundStyle(Color.orange).fixedSize(horizontal: false, vertical: true)
+            }
         }
         .cardStyle()
     }
@@ -797,6 +867,59 @@ struct ProfileEditorView: View {
 
                 editorCurvePreview
 
+                // 一键统一主控方向 + 批量写入限幅（真实预浸流量+萃取压力曲线也能两步配成托管限幅曲线）
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Text("统一主控方向").font(.subheadline.bold()).foregroundStyle(Theme.adaptiveMuted)
+                        Spacer(minLength: 4)
+                        Button("全压力主控") {
+                            for i in draft.stages.indices {
+                                draft.stages[i].priority = .pressure
+                                if draft.stages[i].pressure < 0.1 { draft.stages[i].pressure = 6.0 }
+                            }
+                            saved = false
+                        }
+                        .font(.caption.bold()).buttonStyle(.bordered).controlSize(.small).tint(accent.accent)
+                        Button("全流量主控") {
+                            guard machine.capabilities.supportsFlowControl else { return }
+                            for i in draft.stages.indices {
+                                draft.stages[i].priority = .flow
+                                if draft.stages[i].flow < 0.1 { draft.stages[i].flow = 2.5 }
+                            }
+                            saved = false
+                        }
+                        .font(.caption.bold()).buttonStyle(.bordered).controlSize(.small).tint(accent.accent)
+                        .disabled(!machine.capabilities.supportsFlowControl)
+                    }
+                    HStack(spacing: 8) {
+                        Text("限流").font(.caption.bold()).frame(width: 26, alignment: .leading)
+                        Slider(value: $batchFlowLimit, in: 0...8.0, step: 0.1).tint(Theme.pressureBlue)
+                        Text(String(format: "%.1f", batchFlowLimit)).font(.caption.monospacedDigit()).frame(width: 26)
+                        Button("到压力段") {
+                            for i in draft.stages.indices where draft.stages[i].priority == .pressure {
+                                draft.stages[i].flow = (batchFlowLimit * 10).rounded() / 10.0
+                            }
+                            saved = false
+                        }
+                        .font(.caption.bold()).buttonStyle(.bordered).controlSize(.small)
+                    }
+                    HStack(spacing: 8) {
+                        Text("限压").font(.caption.bold()).frame(width: 26, alignment: .leading)
+                        Slider(value: $batchPressureLimit, in: 0...10.0, step: 0.1).tint(Color.orange)
+                        Text(String(format: "%.1f", batchPressureLimit)).font(.caption.monospacedDigit()).frame(width: 26)
+                        Button("到流量段") {
+                            for i in draft.stages.indices where draft.stages[i].priority == .flow {
+                                draft.stages[i].pressure = (batchPressureLimit * 10).rounded() / 10.0
+                            }
+                            saved = false
+                        }
+                        .font(.caption.bold()).buttonStyle(.bordered).controlSize(.small)
+                    }
+                    Text("「到压力段」把所有压力主控段的流量上限设为左值（0 为清除限流），「到流量段」同理设压力上限；切换主控方向会保留另一维度数值并自动补默认主目标。统一为单一主控方向后限幅才会由 App 托管执行。")
+                        .font(.caption2).foregroundStyle(Theme.adaptiveMuted).fixedSize(horizontal: false, vertical: true)
+                }
+                .cardStyle()
+
                 ForEach(draft.stages.indices, id: \.self) { idx in
                     StageEditorCard(stage: $draft.stages[idx], index: idx, total: draft.stages.count,
                                     maxPressure: model.settings.maxAutoPressure, accent: accent,
@@ -821,9 +944,13 @@ struct ProfileEditorView: View {
                         HStack { Image(systemName: "checkmark.seal.fill").foregroundStyle(Theme.readyGreen); Text("已保存到我的曲线库").font(.headline.bold()) }
                         Text("下一步你可以直接下发到咖啡机，或进入本杯萃取流程：").font(.caption).foregroundStyle(Theme.adaptiveMuted)
                         HStack(spacing: 10) {
-                            Button("下发到工作槽") {
-                                model.runAsyncAction("下发曲线") {
-                                    _ = try await machine.uploadProfile(draft)
+                            Button(draftExecPlan.usesHostExecution ? "托管说明" : "下发到工作槽") {
+                                if draftExecPlan.usesHostExecution {
+                                    model.showToast("含限幅曲线由 App 托管执行，单纯写入机身工作槽不会带限幅逻辑。请直接点右侧「用于本杯 →」由 App 启动。")
+                                } else {
+                                    model.runAsyncAction("下发曲线") {
+                                        _ = try await machine.uploadProfile(draft)
+                                    }
                                 }
                             }
                             .buttonStyle(.bordered).tint(accent.accent).disabled(!machine.isConnected)
@@ -916,6 +1043,18 @@ private struct StageEditorCard: View {
 
     private var isLast: Bool { index == total - 1 }
 
+    private var limValueOnly: Double { stage.priority == .pressure ? stage.flow : stage.pressure }
+
+    private var stageSummaryLine: String {
+        if let lim = stage.limitReadableText {
+            _ = lim
+            return stage.priority == .pressure
+                ? String(format: "定压限流：%.1f bar 目标，超 %.1f ml/s 自动收压", stage.pressure, limValueOnly)
+                : String(format: "定流限压：%.1f ml/s 目标，超 %.1f bar 自动收流", stage.flow, limValueOnly)
+        }
+        return stage.priority == .pressure ? "纯压力目标（未设限流）" : "纯流量目标（未设限压）"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -928,31 +1067,64 @@ private struct StageEditorCard: View {
             }
             .foregroundStyle(Theme.adaptiveMuted)
 
-            Picker("优先级", selection: Binding(
+            Picker("主控方向", selection: Binding(
                 get: { stage.priority },
                 set: { newPri in
                     stage.priority = newPri
-                    if newPri == .pressure { stage.flow = 0 } else { stage.pressure = 0 }
+                    // 切换主控方向保留另一维度数值作为限幅（一键互换主/限），仅在原值为 0 时给可用默认主目标
+                    if newPri == .pressure {
+                        if stage.pressure < 0.1 { stage.pressure = 6.0 }
+                    } else {
+                        if stage.flow < 0.1 { stage.flow = 2.5 }
+                    }
                     if stage.duration <= 0 { stage.duration = 5 }
                 }
             )) {
-                Text("压力优先 (bar)").tag(StagePriority.pressure)
-                Text("流量优先 (ml/s)").tag(StagePriority.flow)
+                Text("压力主控 (bar)").tag(StagePriority.pressure)
+                Text("流量主控 (ml/s)").tag(StagePriority.flow)
             }.pickerStyle(.segmented)
 
-            if stage.priority == .pressure {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack { Text("目标压力"); Spacer(); Text(String(format: "%.1f bar", stage.pressure)).font(.subheadline.bold()).foregroundStyle(accent.accent) }
-                        .font(.caption)
-                    Slider(value: $stage.pressure, in: 0...min(maxPressure, 10.5), step: 0.1).tint(accent.accent)
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack { Text("目标流量"); Spacer(); Text(String(format: "%.1f ml/s", stage.flow)).font(.subheadline.bold()).foregroundStyle(accent.accent) }
-                        .font(.caption)
-                    Slider(value: $stage.flow, in: 0...8.0, step: 0.1).tint(accent.accent)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(stage.priority == .pressure ? "主目标 · 压力" : "限幅 · 压力上限（0 为不限）")
+                    Spacer()
+                    Text(String(format: "%.1f bar", stage.pressure))
+                        .font(.subheadline.bold())
+                        .foregroundStyle(stage.priority == .pressure ? accent.accent : (stage.pressure > 0.05 ? Color.orange : Theme.adaptiveMuted))
+                }.font(.caption)
+                Slider(value: $stage.pressure, in: 0...min(maxPressure, 10.5), step: 0.1)
+                    .tint(stage.priority == .pressure ? accent.accent : Color.orange)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(stage.priority == .pressure ? "限幅 · 流量上限（0 为不限）" : "主目标 · 流量")
+                    Spacer()
+                    Text(String(format: "%.1f ml/s", stage.flow))
+                        .font(.subheadline.bold())
+                        .foregroundStyle(stage.priority == .flow ? accent.accent : (stage.flow > 0.05 ? Color.orange : Theme.adaptiveMuted))
+                }.font(.caption)
+                Slider(value: $stage.flow, in: 0...8.0, step: 0.1)
+                    .tint(stage.priority == .flow ? accent.accent : Color.orange)
+            }
+
+            HStack(spacing: 8) {
+                Text(stageSummaryLine)
+                    .font(.caption2)
+                    .foregroundStyle(stage.activeLimitValue != nil ? Color.orange : Theme.adaptiveMuted)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                Spacer(minLength: 4)
+                if stage.activeLimitValue != nil {
+                    Button("清零限幅") {
+                        if stage.priority == .pressure { stage.flow = 0 } else { stage.pressure = 0 }
+                    }
+                    .font(.caption2.bold())
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(accent.accent)
                 }
             }
+            .frame(minHeight: 20, alignment: .leading)
 
             HStack(spacing: 12) {
                 Stepper("运行 \(stage.duration)s", value: $stage.duration, in: 1...120).font(.caption).frame(maxWidth: .infinity, alignment: .leading)
@@ -1023,8 +1195,11 @@ struct ProfileTargetTimelineCard: View {
     @Binding var focusMetric: CurveMetric
     @Environment(\.colorScheme) private var scheme
 
-    private var hasPressure: Bool { profile.stages.contains(where: { $0.priority == .pressure }) }
-    private var hasFlow: Bool { profile.stages.contains(where: { $0.priority == .flow }) }
+    private var hasPressure: Bool { profile.stages.contains(where: { $0.pressure > 0 }) }
+    private var hasFlow: Bool { profile.stages.contains(where: { $0.flow > 0 }) }
+    private var hasLimitLine: Bool {
+        profile.stages.contains { ($0.priority == .pressure && $0.flow >= DualCurveRouter.minimumLimitValue) || ($0.priority == .flow && $0.pressure >= DualCurveRouter.minimumLimitValue) }
+    }
     private var visible: Set<CurveMetric> {
         var s: Set<CurveMetric> = []
         if hasPressure { s.insert(.pressure) }
@@ -1057,6 +1232,12 @@ struct ProfileTargetTimelineCard: View {
                         }
                     }.buttonStyle(.plain)
                 }
+                if hasLimitLine {
+                    HStack(spacing: 4) {
+                        Circle().fill(Color.orange).frame(width: 6, height: 6)
+                        Text("点线=限幅").font(.caption2).foregroundColor(Theme.studioMuted(scheme))
+                    }
+                }
                 Spacer()
             }
             LiveCurveChartView(
@@ -1072,7 +1253,7 @@ struct ProfileTargetTimelineCard: View {
                 referenceSamples: [],
                 height: 205
             )
-            Text("横轴为真实萃取时间轴（含关泵浸泡段），开泵后实测曲线将以实线叠加。")
+            Text(hasLimitLine ? "横轴为真实萃取时间轴（含关泵浸泡段）：长虚线=主目标，短点线=限幅上限，实线=开泵后实测。" : "横轴为真实萃取时间轴（含关泵浸泡段），开泵后实测曲线将以实线叠加。")
                 .font(.caption2).foregroundColor(Theme.studioMuted(scheme))
         }
         .padding(14)

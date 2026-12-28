@@ -147,10 +147,12 @@ enum CurveScaleMath {
 struct StageTargetSegment {
     var start: Double
     var end: Double
-    var pressure: Double? // non-nil only for pressure-priority stages
-    var flow: Double?     // non-nil only for flow-priority stages
+    var pressure: Double? // non-nil only for pressure-priority stages (主目标压力)
+    var flow: Double?     // non-nil only for flow-priority stages (主目标流量)
     var isWait: Bool
     var label: String
+    var limitPressure: Double? = nil // 定流限压时的压力上限目标
+    var limitFlow: Double? = nil     // 定压限流时的流量上限目标
 }
 
 struct LiveCurveChartView: View {
@@ -209,7 +211,9 @@ struct LiveCurveChartView: View {
                 pressure: isFlow ? nil : st.pressure,
                 flow: isFlow ? st.flow : nil,
                 isWait: false,
-                label: mainLabel
+                label: mainLabel,
+                limitPressure: (isFlow && st.pressure >= DualCurveRouter.minimumLimitValue) ? st.pressure : nil,
+                limitFlow: (!isFlow && st.flow >= DualCurveRouter.minimumLimitValue) ? st.flow : nil
             ))
             cursor += d
             if idx < p.stages.count - 1 && st.waitAfter > 0 {
@@ -227,11 +231,11 @@ struct LiveCurveChartView: View {
         if showTargets, let p = profile {
             switch metric {
             case .pressure:
-                let mp1 = p.stages.filter { $0.priority == .pressure }.map { $0.pressure }.max() ?? 0
+                let mp1 = p.stages.map { $0.pressure }.max() ?? 0
                 let mp2 = p.recording?.points.map { $0.pressure }.max() ?? 0
                 obs.append(max(mp1, mp2))
             case .flow:
-                let mf1 = p.stages.filter { $0.priority == .flow }.map { $0.flow }.max() ?? 0
+                let mf1 = p.stages.map { $0.flow }.max() ?? 0
                 let mf2 = p.recording?.points.map { $0.flow }.max() ?? 0
                 obs.append(max(mf1, mf2))
             case .temperature:
@@ -388,8 +392,12 @@ struct LiveCurveChartView: View {
             let fAxis = axisScale(for: .flow)
             var pPath = Path()
             var fPath = Path()
+            var lpPath = Path()
+            var lfPath = Path()
             var lastPX: CGFloat? = nil
             var lastFX: CGFloat? = nil
+            var lastLPX: CGFloat? = nil
+            var lastLFX: CGFloat? = nil
             for seg in segs {
                 let x0 = xOf(seg.start)
                 let x1 = xOf(seg.end)
@@ -417,13 +425,45 @@ struct LiveCurveChartView: View {
                 } else {
                     lastFX = nil
                 }
+                if let lpv = seg.limitPressure {
+                    let y = valueY(lpv, axis: pAxis, top: topPad, ph: ph)
+                    if let px = lastLPX, abs(px - x0) < 0.5 {
+                        lpPath.addLine(to: CGPoint(x: x0, y: y))
+                    } else {
+                        lpPath.move(to: CGPoint(x: x0, y: y))
+                    }
+                    lpPath.addLine(to: CGPoint(x: x1, y: y))
+                    lastLPX = x1
+                } else {
+                    lastLPX = nil
+                }
+                if let lfv = seg.limitFlow {
+                    let y = valueY(lfv, axis: fAxis, top: topPad, ph: ph)
+                    if let fx = lastLFX, abs(fx - x0) < 0.5 {
+                        lfPath.addLine(to: CGPoint(x: x0, y: y))
+                    } else {
+                        lfPath.move(to: CGPoint(x: x0, y: y))
+                    }
+                    lfPath.addLine(to: CGPoint(x: x1, y: y))
+                    lastLFX = x1
+                } else {
+                    lastLFX = nil
+                }
             }
             let dashStyle = StrokeStyle(lineWidth: 1.4, lineCap: .round, dash: [5, 4])
             if visibleMetrics.contains(.pressure) {
-                ctx.stroke(pPath, with: .color(CurveMetric.pressure.color(scheme).opacity(0.6)), style: dashStyle)
+                ctx.stroke(pPath, with: .color(CurveMetric.pressure.color(scheme).opacity(0.65)), style: dashStyle)
             }
             if visibleMetrics.contains(.flow) {
-                ctx.stroke(fPath, with: .color(CurveMetric.flow.color(scheme).opacity(0.65)), style: dashStyle)
+                ctx.stroke(fPath, with: .color(CurveMetric.flow.color(scheme).opacity(0.7)), style: dashStyle)
+            }
+            // 限幅上限目标线：同色短点线（与主目标长虚线区分，色盲也能靠线型分辨）
+            let dotStyle = StrokeStyle(lineWidth: 2.0, lineCap: .round, dash: [2.2, 2.8])
+            if visibleMetrics.contains(.pressure) {
+                ctx.stroke(lpPath, with: .color(CurveMetric.pressure.color(scheme).opacity(0.92)), style: dotStyle)
+            }
+            if visibleMetrics.contains(.flow) {
+                ctx.stroke(lfPath, with: .color(CurveMetric.flow.color(scheme).opacity(0.92)), style: dotStyle)
             }
 
             // Stage labels (# mL/s · mL / bar) along stage segments

@@ -147,7 +147,8 @@ struct BrewPreparationSheet: View {
                     stageText = "设定水温 \(profile.brewTempC)°C"
                     try await machine.setBrewTemperature(profile.brewTempC)
                 }
-                stageText = "下发曲线并校验回执"
+                stageText = "准备电子秤并启动萃取"
+                await model.prepareScaleZeroBeforeBrew()
                 try await machine.startProfileBrew(profile)
                 model.selectedProfileID = profile.id
                 model.touchRecentProfile(profile.id)
@@ -233,8 +234,12 @@ struct ExtractionRunningView: View {
         }
     }
 
+    /// 当前是否处于 App 托管双目标限幅曲线会话（机身物理状态为 freeVariable，但 UI 语义按曲线配方会话处理）
+    private var isHostCurveSession: Bool { machine.isHostCurveActive }
+
     /// 切维度/接管重启泵握手期间机身物理上短暂退回 idle 泄压再重启；UI 会话视同连续运行，绝不当作已结束或待机。
     private var benchRunStatus: MachineRunStatus {
+        if isHostCurveSession { return .profile }
         if !userStopRequested {
             if machine.isFreeModeTransitioning {
                 return machine.preFreeTransitionStatus != .idle ? machine.preFreeTransitionStatus : .freeVariable
@@ -293,7 +298,10 @@ struct ExtractionRunningView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 350_000_000)
                 let elapsed = Date().timeIntervalSince(startedAt)
-                if machine.runStatus == .freeVariable && !machine.isFreeModeTransitioning && !userStopRequested {
+                if machine.isHostCurveActive {
+                    freeSessionLocked = false
+                    sessionWasFreeHand = false
+                } else if machine.runStatus == .freeVariable && !machine.isFreeModeTransitioning && !userStopRequested {
                     freeSessionLocked = true
                     sessionWasFreeHand = true
                 }
@@ -450,6 +458,7 @@ struct ExtractionRunningView: View {
 
     private var statusCaption: String {
         if stopping || userStopRequested || finished { return "已结束" }
+        if isHostCurveSession { return "萃取中" }
         if freeSessionLocked || dimensionSwitchInFlight || machine.runStatus == .freeVariable { return "自由手滑中" }
         if machine.isFreeModeTransitioning {
             let pre = machine.preFreeTransitionStatus
@@ -503,7 +512,7 @@ struct ExtractionRunningView: View {
             }
             Spacer(minLength: 4)
             if samples.isEmpty {
-                Text("虚线=目标 实线=实测").font(.system(size: 10)).foregroundColor(Theme.studioMuted(scheme))
+                Text(isHostCurveSession ? "虚线=主目标 点线=限幅" : "虚线=目标 实线=实测").font(.system(size: 10)).foregroundColor(Theme.studioMuted(scheme))
             } else {
                 Text(String(format: "%.1f mL/s", machine.telemetry.flowMlS))
                     .font(.system(size: 10, weight: .medium).monospacedDigit()).foregroundColor(CurveMetric.flow.color(scheme))
@@ -1220,6 +1229,7 @@ struct ExtractionRunningView: View {
     }
 
     private var isFreeHandChartContext: Bool {
+        if isHostCurveSession { return false }
         if sessionWasFreeHand || freeSessionLocked || machine.runStatus == .freeVariable { return true }
         if machine.isFreeModeTransitioning && machine.preFreeTransitionStatus == .freeVariable { return true }
         return freehandModePref && (isLiveRunning || (!isLiveRunning && machine.runStatus != .profile && machine.runStatus != .manual))
@@ -1245,6 +1255,7 @@ struct ExtractionRunningView: View {
             return BrewProfile(name: freeHandChartName, brewTempC: tempC > 1 ? tempC : 92,
                                finishKind: .volume, finishValue: 200, stages: [st])
         }
+        if isHostCurveSession, let hp = machine.activeHostProfile { return hp }
         return profile
     }
 
@@ -1361,43 +1372,61 @@ struct ExtractionRunningView: View {
     /// 固定尺寸的统一手滑/接管大卡：接管前（曲线萃取中）、接管中、接管后行数与高度完全一致，绝不跳动。
     private func freehandUnifiedCard(compact: Bool) -> some View {
         // 切维度/接管握手期间 runStatus 会短暂退回 idle，用 isFreeModeTransitioning 维持手滑激活态，避免数字掉0、按钮闪灰
-        let isHandActive = machine.runStatus == .freeVariable || machine.isFreeModeTransitioning
-        let isCurveRunning = machine.runStatus == .profile || machine.runStatus == .manual
-        let rawMode: StagePriority = pendingSwitchTargetMode ?? (isHandActive ? machine.freeSessionMode : fhSwitchMode)
+        let isHostSess = isHostCurveSession
+        let isHandActive = (machine.runStatus == .freeVariable || machine.isFreeModeTransitioning) && !isHostSess
+        let isCurveRunning = machine.runStatus == .profile || machine.runStatus == .manual || isHostSess
+        let rawMode: StagePriority = pendingSwitchTargetMode ?? (isHostSess ? machine.hostCurvePrimary : (isHandActive ? machine.freeSessionMode : fhSwitchMode))
         let mode: StagePriority = (rawMode == .flow && !machine.capabilities.supportsFlowControl) ? .pressure : rawMode
         let unit = mode == .pressure ? "bar" : "ml/s"
         let upper = mode == .pressure ? FreehandLiveLogic.maxPressureLimit(userMaxPressureBar: model.settings.maxAutoPressure) : FreehandLiveLogic.maxFlowLimit()
-        let measuredVal = mode == .pressure ? machine.telemetry.pressureBar : machine.telemetry.flowMlS
-        let secondaryVal = mode == .pressure ? machine.telemetry.flowMlS : machine.telemetry.pressureBar
+        let measuredVal = mode == .pressure ? machine.telemetry.pressureBar : (machine.estimatedFlowMlS > 0.05 || machine.telemetry.flowMlS < 0.05 ? machine.estimatedFlowMlS : machine.telemetry.flowMlS)
+        let secondaryVal = mode == .pressure ? (isHostSess || machine.freeLimitEnabled ? machine.estimatedFlowMlS : machine.telemetry.flowMlS) : machine.telemetry.pressureBar
         let secondaryUnit = mode == .pressure ? "ml/s" : "bar"
-        // 手动变压/变流从 0 开始：待机未拖动时大字显示 0.0、滑块贴最左 0 位；滑动时大字跟手预览，松手以滑到的目标值开萃
         let idleBaseTarget: Double = 0
-        let targetVal = fhDragValue ?? (isHandActive ? (mode == .pressure ? machine.freeTargetPressure : machine.freeTargetFlow) : (isCurveRunning ? max(0, min(upper, measuredVal)) : idleBaseTarget))
+        let targetVal = fhDragValue ?? (isHostSess ? machine.hostCurveCommandedMain : (isHandActive ? (mode == .pressure ? machine.freeTargetPressure : machine.freeTargetFlow) : (isCurveRunning ? max(0, min(upper, measuredVal)) : idleBaseTarget)))
         let isTrans = machine.isFreeModeTransitioning || fhActionBusy || takeoverInFlight || isStarting
 
         let statusTitle: String = {
+            if isHostSess { return "托管曲线 · \(machine.hostCurvePrimary == .pressure ? "定压限流" : "定流限压")" }
             if isStarting { return "手滑启动中…" }
             if takeoverInFlight { return "手滑接管中…" }
             if machine.isFreeModeTransitioning || fhActionBusy { return "切换模式中…" }
-            if isHandActive { return "手滑中 · \(mode == .pressure ? "压力" : "流量")优先" }
+            if isHandActive { return "手滑中 · \(mode == .pressure ? "压力" : "流量")优先\(machine.freeLimitEnabled ? "·限幅开" : "")" }
             if isCurveRunning { return "曲线自动中 · 滑动松手接管" }
             return "自由手滑 · 从 0 推滑即线性调压"
         }()
 
-        let infoLine: String = fhInfoText ?? (isHandActive
-            ? "按住滑轨拖动实时变压/变流，松手保持当前设定目标。"
-            : (isCurveRunning ? "按住滑轨推动即可实时接管，压力随手位置线性变化。" : "从 0 向右推滑轨压力随手实时线性上升，左推降压，停在哪保持哪。"))
+        let infoLine: String = {
+            if isHostSess {
+                return machine.hostCurveStatusNote.isEmpty ? "托管曲线运行中：滑动手动可平滑接管，图内点线为限幅上限。" : machine.hostCurveStatusNote
+            }
+            if let fh = fhInfoText { return fh }
+            if isHandActive && machine.freeLimitEnabled {
+                if machine.limitEngagedNow {
+                    return mode == .pressure
+                        ? String(format: "限流介入：已自动收压以守住流量上限 %.1f ml/s（实测流量 %.1f）。", machine.freeFlowLimitMlS, machine.estimatedFlowMlS)
+                        : String(format: "限压介入：已自动收流以守住压力上限 %.1f bar（实测压力 %.1f）。", machine.freePressureLimitBar, machine.telemetry.pressureBar)
+                }
+                return mode == .pressure
+                    ? String(format: "限流保护中（上限 %.1f ml/s）：正常推滑控制压力，超流才自动收压。", machine.freeFlowLimitMlS)
+                    : String(format: "限压保护中（上限 %.1f bar）：正常推滑控制流量，超压才自动收流。", machine.freePressureLimitBar)
+            }
+            return isHandActive
+                ? "按住滑轨拖动实时变压/变流，松手保持当前设定目标。"
+                : (isCurveRunning ? "按住滑轨推动即可实时接管，压力随手位置线性变化。" : "从 0 向右推滑轨压力随手实时线性上升，左推降压，停在哪保持哪。")
+        }()
 
         return VStack(alignment: .leading, spacing: compact ? 6 : 9) {
             // 1. 标题与维度切换（位置固定）
             HStack(spacing: 6) {
                 Circle()
-                    .fill(isTrans ? Color.orange : (isHandActive ? Theme.readyGreen : Theme.pressureBlue))
+                    .fill(isTrans || ((isHostSess || (isHandActive && machine.freeLimitEnabled)) && machine.limitEngagedNow) ? Color.orange : (isHandActive || isHostSess ? Theme.readyGreen : Theme.pressureBlue))
                     .frame(width: 8, height: 8)
                 Text(statusTitle)
                     .font(.system(size: compact ? 11 : 13, weight: .bold))
                     .foregroundColor(Theme.studioInk(scheme))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                 Spacer(minLength: 4)
                 Button {
                     if isHandActive {
@@ -1490,6 +1519,57 @@ struct ExtractionRunningView: View {
             .disabled(isTrans)
             .opacity(1.0)
 
+            // 5.5 手滑限幅行（常驻固定高度，所有状态行数与行高完全一致；定压限流或定流限压跟随当前滑轨维度）
+            HStack(spacing: compact ? 5 : 8) {
+                Button {
+                    machine.freeLimitEnabled.toggle()
+                } label: {
+                    HStack(spacing: 2) {
+                        Circle().fill(machine.freeLimitEnabled ? Color.white : Theme.studioMuted(scheme)).frame(width: 5, height: 5)
+                        Text(mode == .pressure ? "限流" : "限压")
+                            .font(.system(size: compact ? 10 : 11.5, weight: .bold))
+                    }
+                    .foregroundColor(machine.freeLimitEnabled ? Color.white : Theme.studioMuted(scheme))
+                    .frame(width: compact ? 42 : 50, height: 24)
+                    .background(machine.freeLimitEnabled ? (mode == .pressure ? CurveMetric.flow.color(scheme) : Theme.pressureBlue) : Theme.actionIdleBg(scheme))
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("handLimitToggleBtn")
+
+                if mode == .pressure {
+                    Slider(
+                        value: Binding(get: { machine.freeFlowLimitMlS }, set: { machine.freeFlowLimitMlS = ($0 * 10).rounded() / 10.0 }),
+                        in: 0.5...8.0, step: 0.1
+                    )
+                    .tint(CurveMetric.flow.color(scheme))
+                    .frame(minWidth: 36, maxWidth: .infinity)
+                    Text(String(format: "≤%.1fml/s", machine.freeFlowLimitMlS))
+                        .font(.system(size: compact ? 9.5 : 11, weight: .semibold).monospacedDigit())
+                        .foregroundColor(Theme.studioInk(scheme))
+                        .frame(width: compact ? 52 : 64, alignment: .trailing)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                } else {
+                    Slider(
+                        value: Binding(get: { machine.freePressureLimitBar }, set: { machine.freePressureLimitBar = ($0 * 10).rounded() / 10.0 }),
+                        in: 1.0...max(2.0, FreehandLiveLogic.maxPressureLimit(userMaxPressureBar: model.settings.maxAutoPressure)), step: 0.1
+                    )
+                    .tint(Theme.pressureBlue)
+                    .frame(minWidth: 36, maxWidth: .infinity)
+                    Text(String(format: "≤%.1fbar", machine.freePressureLimitBar))
+                        .font(.system(size: compact ? 9.5 : 11, weight: .semibold).monospacedDigit())
+                        .foregroundColor(Theme.studioInk(scheme))
+                        .frame(width: compact ? 52 : 64, alignment: .trailing)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+            }
+            .frame(height: compact ? 30 : 34)
+            .disabled(isTrans)
+            .opacity(isTrans ? 0.7 : 1.0)
+            .accessibilityIdentifier("handLimitRowFixed")
+
             // 6. 自动停萃与去皮行（控件占位恒定，不随开关伸缩）
             HStack(spacing: 8) {
                 Button {
@@ -1547,11 +1627,13 @@ struct ExtractionRunningView: View {
                 .accessibilityLabel("电子秤去皮")
             }
             .frame(minHeight: 22)
+            .disabled(isTrans || isHostSess)
+            .opacity(isHostSess ? 0.55 : 1.0)
 
             // 7. 固定高度说明框（无论提示出现/消失，高度恒定，绝不撑大卡片）
             Text(infoLine)
                 .font(.system(size: compact ? 10 : 11))
-                .foregroundColor(fhInfoText == nil ? Theme.studioMuted(scheme) : Theme.pressureBlue)
+                .foregroundColor((fhInfoText != nil || isHostSess || (isHandActive && machine.limitEngagedNow)) ? Theme.pressureBlue : Theme.studioMuted(scheme))
                 .lineLimit(2)
                 .minimumScaleFactor(0.85)
                 .frame(maxWidth: .infinity, minHeight: compact ? 24 : 28, maxHeight: compact ? 24 : 28, alignment: .topLeading)
@@ -1583,9 +1665,9 @@ struct ExtractionRunningView: View {
             return
         }
         let clamped = FreehandLiveLogic.clampTarget(mode: mode, value: target, maxPressureBar: model.settings.maxAutoPressure)
-        if machine.runStatus == .freeVariable && !machine.isFreeModeTransitioning {
+        if machine.runStatus == .freeVariable && !machine.isHostCurveActive && !machine.isFreeModeTransitioning {
             machine.setFreeTargetLive(mode: mode, target: clamped, userMaxPressureBar: model.settings.maxAutoPressure, immediate: true)
-        } else if machine.runStatus == .profile || machine.runStatus == .manual {
+        } else if machine.runStatus == .profile || machine.runStatus == .manual || machine.isHostCurveActive {
             fhSwitchMode = mode
             performTakeover(mode: mode, target: clamped)
         } else if machine.runStatus == .idle {
@@ -1602,7 +1684,7 @@ struct ExtractionRunningView: View {
         let activeMode = modeHint ?? fhSwitchMode
         if activeMode == .flow && !machine.capabilities.supportsFlowControl { return }
         // 1. 已在自由手滑运行中：推到哪里压力就实时给到哪里（线性跟随手指，松手只是停在当前位置）
-        if machine.runStatus == .freeVariable && !machine.isFreeModeTransitioning {
+        if machine.runStatus == .freeVariable && !machine.isHostCurveActive && !machine.isFreeModeTransitioning {
             machine.setFreeTargetLive(mode: machine.freeSessionMode, target: value, userMaxPressureBar: model.settings.maxAutoPressure, immediate: !editing)
             fhDragValue = editing ? value : nil
             return
@@ -1630,8 +1712,8 @@ struct ExtractionRunningView: View {
             return
         }
 
-        // 4. 曲线运行中：手指一推即开始平滑接管到当前位置，接管期间手指继续推动由分支 2 实时缓存跟随，松手保持
-        if machine.runStatus == .profile || machine.runStatus == .manual {
+        // 4. 曲线运行中（含 App 托管限幅曲线）：手指一推即开始接管到当前位置，同维度接管不停泵直接移交，松手保持
+        if machine.runStatus == .profile || machine.runStatus == .manual || machine.isHostCurveActive {
             fhSwitchMode = activeMode
             fhDragValue = value
             performTakeover(mode: activeMode, target: value, fromDrag: true)
