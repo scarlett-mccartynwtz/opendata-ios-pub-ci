@@ -751,7 +751,7 @@ final class AppModel: ObservableObject {
             trackerPeakP = 0
             trackerVolumeOffsetMl = 0
             trackerLastRawVolumeMl = machine.telemetry.volumeMl
-            trackerHadFreeHand = (mStatus == .freeVariable && !machine.isHostCurveActive)
+            trackerHadFreeHand = ((mStatus == .freeVariable || machine.litaFreeSessionLive) && !machine.isHostCurveActive)
             trackerLastFreeMode = machine.freeSessionMode
             trackerScaleLossTicks = 0
         }
@@ -802,7 +802,7 @@ final class AppModel: ObservableObject {
         if machine.isHostCurveActive, let hp = machine.activeHostProfile {
             trackerProfile = hp
         }
-        if mStatus == .freeVariable && !machine.isHostCurveActive {
+        if (mStatus == .freeVariable || machine.litaFreeSessionLive) && !machine.isHostCurveActive {
             trackerHadFreeHand = true
             trackerLastFreeMode = machine.freeSessionMode
         }
@@ -813,7 +813,7 @@ final class AppModel: ObservableObject {
         trackerPeakP = max(trackerPeakP, t.pressureBar)
 
         // 手滑到液重自动停萃（严格校验新鲜秤；秤掉线自动关闭开关防静默失效）
-        if mStatus == .freeVariable && !machine.isHostCurveActive && !machine.isFreeModeTransitioning && freeAutoStopEnabled {
+        if (mStatus == .freeVariable || machine.litaFreeSessionLive) && !machine.isHostCurveActive && !machine.isFreeModeTransitioning && freeAutoStopEnabled {
             if !scaleSnap.hasFresh {
                 trackerScaleLossTicks += 1
                 if trackerScaleLossTicks >= 12 {
@@ -829,12 +829,13 @@ final class AppModel: ObservableObject {
                     requestSafetyAutoStop(reason: "已达目标液重 \(targetStr)g，已自动停泵")
                 }
             }
-        } else if mStatus != .freeVariable {
+        } else if mStatus != .freeVariable && !machine.litaFreeSessionLive {
             trackerScaleLossTicks = 0
         }
 
         // 分段曲线 App 侧保护（原生曲线 + 托管限幅曲线同享）：有秤按重双保险；无新鲜秤用泵水量上限保险丝防超萃
-        if (mStatus == .profile || machine.isHostCurveActive) && elapsed > 2.0 {
+        // 注：LITA 自由手滑若状态线圈报 .profile，litaFreeSessionLive 为 true 时不套用旧曲线的墙钟/液重停止，而由手滑开关与机身安全控制。
+        if (mStatus == .profile || machine.isHostCurveActive) && elapsed > 2.0 && !machine.litaFreeSessionLive {
             let tp = machine.isHostCurveActive ? (machine.activeHostProfile ?? trackerProfile) : trackerProfile
             if let tp = tp, tp.finishKind == .weight, tp.finishValue > 0, scaleSnap.hasFresh, !trackerHadFreeHand {
                 if w >= max(5.0, tp.finishValue - settings.preDripCompensation) {

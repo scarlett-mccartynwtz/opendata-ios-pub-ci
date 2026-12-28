@@ -1,21 +1,53 @@
 import Foundation
 
 /// LITA（BA 双泵 / BR 单泵）与 DATA-S 的控制协议差异策略。
-/// 依据 LitaLite 2026-05-26 在 LITA-BA 上的真机实测（PROTOCOL.md）与 Crema（Swift CoreBluetooth）验证：
-/// - 实测有效：Legacy 曲线写 2048 段表 + reg 87 real_mode（0 流量恒压 / 1 称重恒压 / 2 流量变压 / 3 称重变压 / 4 自由变压）+ coil 150 按放开泵、再次按放 150 停泵；
-/// - 实测无物理效果：coil 157（DATA-S 自由变流会话线圈）、reg 1459（维度锁）；reg 15 属 0–36 配置区旧模式选择器（正常为 0），不可当作自由会话准备位污染；
-/// - LITA 原生自由变压（craft.mode==3 / real_mode==4）走 760/888/1016/1500 等 64 字半区表 + reg 79/358/362/366 控制字，激活用 reg 87 + coil 150（不需要 DATA-S 的 158 提交脉冲）。
+/// 证据交叉核对（LitaLite 2026-05-26 LITA-BA 实测、GeeFlow LITA 正式支持提交、Wendougee-Lita-Patch 实测、官方经销商 Intelligent Disc Control 说明）：
+/// - 曲线与机身启停实测确认：Legacy 曲线写 2048 段表 + reg 87 = 2（流量变压）+ header[0]=1 + coil 150 按放启停；
+/// - 机身手动变压硬件：LITA 冲煮头顶部触摸拨盘 Intelligent Disc Control 即 Agile Ring（reg 28，固件 >=212），无需 App 即可在萃取中滑动调压力（BA 亦可调流量）；
+/// - 手动定压（M 档）：GeeFlow 与 LitaLite manual-M 实测一致使用 reg 17（秒×10）/ reg 19（bar×10）+ coil 154 启停（LitaLite 实测 reg19=90 对应稳压约 8.6–8.8 bar），停止再点 154（以实时状态为准）；
+/// - App 实时手滑（157/1419）：LitaLite 仅单独测过 157 与 1459 未走完整序列；GeeFlow 则正式声明 LITA BA 支持实时变压+变流、LITA BR 仅实时变压（同 15=4→1459→157→1419 序列）。故 LITA 滑轨开放但由 MachineManager 做 3 秒真机握手自测，失败自动安全复位；
+/// - LITA 液重计数安全红线：LitaLite 与 LitaPatch 均实测萃取中 1412/1415 重量寄存器恒为 0，机身按 g 停机不可靠；1411（mL）累加正常。故 LITA 曲线统一用水量模式停机，液重目标折算安全等效水量 mL 兜底，有电子秤时由 App 按秤重提前停。
 public enum LITAControlPolicy {
-    public static let freehandUnsupportedMessage = "LITA 固件未开放 DATA-S 的实时手滑通道（157/1419 在 LITA 实测无效）。请使用分段变压曲线、128 点原生轨迹曲线，或 LITA 机身拨杆实时变压。"
+    public static let freehandUnsupportedMessage = "当前手滑通道暂不可用。LITA 可使用机身冲煮头顶部触摸拨环实时手动变压，或手动定压与分段变压曲线。"
+    public static let freehandHandshakeFailedMessage = "LITA 实时手滑（157/1419）本次握手未响应，已自动安全复位并恢复配置。部分 LITA 固件不吃这套序列；实时手动变压请直接滑动机身冲煮头顶部的触摸拨环，或使用「手动定压 / 分段变压曲线」。"
     public static let seqAutoUnsupportedMessage = "LITA 不支持 DATA-S 的 App 实时变流会话手冲；可使用「手动壶冲 App 引导」或机身原生曲线。"
 
+    /// 已验证可用于 App 托管限幅曲线与机器自动变流手冲的实时会话（LITA 仍保持关闭，避免未握手的 1419 外环驱动曲线）。
     public static func supportsLiveFreeSession(isLita: Bool, isMock: Bool = false) -> Bool {
         isMock || !isLita
     }
 
-    /// Legacy 变压段表的 reg 87 模式字：LITA 严格区分流量目标(2)与液重目标(3)；DATA-S 保持 GeeFlow 实测的 2 不变。
+    /// 工作台自由手滑滑轨是否允许发起：LITA 开放（进入 MM 的 3 秒握手自测通道），DATA-S 原生支持。
+    public static func supportsFreehandSlider(isLita: Bool) -> Bool {
+        _ = isLita
+        return true
+    }
+
+    /// 原生表头是否使用称重模式：LITA 统一 false（全部按水量 mL 表头下发）。
+    public static let litaNativeUsesWeightHeader = false
+
+    /// Legacy 变压段表的 reg 87 模式字：LITA 因 1412/1415 重量计数不更新，统一返回官方 HCI 验证过的 2（流量变压）；DATA-S 亦为 2。
     public static func stageRealMode(isWeight: Bool, isLita: Bool) -> Int {
-        isLita ? (isWeight ? 3 : 2) : 2
+        _ = isWeight
+        _ = isLita
+        return 2
+    }
+
+    /// LITA 液重目标在无原生重量计数时折算的安全等效水量上限（mL）：
+    /// 浓缩液密度约 0.95–1.0 g/mL 并考虑出液膨胀与细粉吸水余量，取 g×1.12 向上取整，夹在 20–250 mL。
+    /// 接了电子秤时 App 会在目标克重提前停泵，此 mL 只作为机身 1411 硬件停机保险丝。
+    public static func equivalentVolumeMl(forWeightG weightG: Double) -> Double {
+        guard weightG.isFinite, weightG > 0 else { return 60 }
+        let raw = weightG * 1.12
+        return min(250.0, max(20.0, Double(Int(raw.rounded(.up)))))
+    }
+
+    /// 原生 M 档寄存器编码：reg 17 = 时间秒×10（FC10），reg 19 = 压力 bar×10（FC10）。允许 1–60s、0.5–12 bar。
+    public static func manualPresetRegisters(timeS: Double, pressureBar: Double) -> (timeRaw: Int, pressureRaw: Int)? {
+        guard timeS.isFinite, pressureBar.isFinite, timeS >= 1, timeS <= 60, pressureBar >= 0.5, pressureBar <= 12 else {
+            return nil
+        }
+        return (Int((timeS * 10).rounded()), Int((pressureBar * 10).rounded()))
     }
 
     /// LITA 手动定压：用单段压力优先曲线走已验证的 Legacy 槽位 + coil 150 开/停，不使用 LITA 上语义为「触发已存配方/raw valve」的 154 线圈。
@@ -93,3 +125,36 @@ public enum LITAControlPolicy {
         return out
     }
 }
+
+/// LITA 停止线圈选择器（纯逻辑，便于单测）：任何线圈脉冲仅在调用方已实时确认运行状态的前提下发出。
+public enum LITAStopSelector {
+    /// 首发停止线圈：手动 M 档状态(.manual)优先 154；自由模式状态(.freeVariable)或已确认自由手滑会话优先 157；其余优先 150 曲线。
+    public static func primaryStopCoil(status: MachineRunStatus, lastChannel: Int, freeLive: Bool) -> Int {
+        switch status {
+        case .manual:
+            return WDG.coilManualToggle
+        case .freeVariable:
+            return WDG.coilFreeVarToggle
+        default:
+            if freeLive && lastChannel == WDG.coilFreeVarToggle {
+                return WDG.coilFreeVarToggle
+            }
+            return WDG.coilProfileToggle
+        }
+    }
+
+    /// 补发停止线圈（仅在实时确认机器仍处于运行状态时调用）：若机器当前报 .profile 且首发不是 150，改用 150 对曲线状态收尾；否则按当前状态对应线圈。
+    public static func followUpStopCoil(firstCoil: Int, afterStatus: MachineRunStatus) -> Int {
+        switch afterStatus {
+        case .profile:
+            return WDG.coilProfileToggle
+        case .manual:
+            return WDG.coilManualToggle
+        case .freeVariable:
+            return WDG.coilFreeVarToggle
+        default:
+            return firstCoil
+        }
+    }
+}
+

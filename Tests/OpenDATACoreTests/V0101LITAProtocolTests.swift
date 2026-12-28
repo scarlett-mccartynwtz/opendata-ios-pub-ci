@@ -18,21 +18,26 @@ final class V0101LITAProtocolTests: XCTestCase {
                     ])
     }
 
-    func testLITAModeWordMatchesTargetKindWhileDataSStaysTwo() throws {
+    func testLITAModeWordUsesVerifiedVolumeModeForSafetyWhileDataSStaysUnchanged() throws {
+        // LITA 原生 1412/1415 克重计数恒 0：统一按官方 HCI 验证过的水量模式 header[0]=1 + reg87=2 下发，
+        // 液重目标折算安全等效水量 mL 由机身 1411 停机；DATA-S 重量目标仍走原语义。
         let w = try ProfileCompiler.buildPlan(profile: sampleWeightProfile(), format: .legacy, isLita: true)
         let v = try ProfileCompiler.buildPlan(profile: sampleVolumeProfile(), format: .legacy, isLita: true)
         XCTAssertEqual(w.format, .legacy)
         XCTAssertEqual(w.writes.last?.address, WDG.profileModeRegister)
-        XCTAssertEqual(w.writes.last?.values, [3])
+        XCTAssertEqual(w.writes.last?.values, [2])
         XCTAssertEqual(v.writes.last?.values, [2])
         XCTAssertEqual(w.writes[1].address, 2056)
         XCTAssertEqual(w.writes[2].address, 2065)
-        XCTAssertEqual(w.writes[0].values[0], 0)
-        XCTAssertEqual(w.writes[0].values[4], 0)
-        XCTAssertEqual(w.writes[0].values[5], 36)
+        XCTAssertEqual(w.writes[0].values[0], 1, "LITA 表头统一水量模式（callswitch=1）")
+        XCTAssertEqual(w.writes[0].values[4], Int(LITAControlPolicy.equivalentVolumeMl(forWeightG: 36).rounded()))
+        XCTAssertEqual(w.writes[0].values[5], 0, "LITA 不再写机身不会递减的称重目标字")
 
         let dsW = try ProfileCompiler.buildPlan(profile: sampleWeightProfile(), format: .legacy, isLita: false)
         XCTAssertEqual(dsW.writes.last?.values, [2])
+        XCTAssertEqual(dsW.writes[0].values[0], 0, "DATA-S 原称重模式表头完全不变")
+        XCTAssertEqual(dsW.writes[0].values[4], 0)
+        XCTAssertEqual(dsW.writes[0].values[5], 36)
     }
 
     func testLITAForcesLegacyAndSkipsCommitPulseOnRecordingPlan() throws {
@@ -50,7 +55,7 @@ final class V0101LITAProtocolTests: XCTestCase {
         XCTAssertFalse(litaPlan.usesRecordingTable, "LITA 录制轨迹转换为机身原生 Legacy 段表执行，不写未证实的 GeeFlow bank 表")
         XCTAssertNil(litaPlan.commitCoil, "LITA 不发 DATA-S 的提交线圈脉冲 158")
         let reg87 = litaPlan.writes.filter { $0.address == WDG.profileModeRegister }
-        XCTAssertEqual(reg87.last?.values, [3], "LITA 液重目标 Legacy 模式字为 3（称重变压）")
+        XCTAssertEqual(reg87.last?.values, [2], "LITA 统一 Legacy 流量变压模式字 2（含折算水量目标的液重曲线）")
         XCTAssertFalse(litaPlan.writes.contains(where: { $0.address == 356 || ($0.address >= 760 && $0.address < 1600) }))
 
         let dsPlan = try ProfileCompiler.buildPlan(profile: p, format: .packed, isLita: false)
@@ -151,15 +156,16 @@ final class V0101LITAProtocolTests: XCTestCase {
         XCTAssertNil(plan.commitCoil)
         XCTAssertNil(plan.bindExtraWrite)
 
-        // 液重模式：header[0]=0、header[4]=0、header[5]=目标克重、reg 87=3；绑定槽 base=2560 仍写 reg 87 且不写 reg 30
+        // LITA 液重目标统一按水量模式安全下发（官方 HCI 模式 2 + 等效水量 mL）；绑定槽 base=2560 仍写 reg 87 且不写 reg 30
         var wp = p
         wp.finishKind = .weight
         wp.finishValue = 36
         let wplan = try ProfileCompiler.buildPlan(profile: wp, isBinding: true, format: .packed, finishOverride: nil, isLita: true)
         XCTAssertEqual(wplan.base, 2560)
-        XCTAssertEqual(wplan.writes.first?.values, [0, 1, 1, 1, 0, 36, 0])
+        let eq36 = Int(LITAControlPolicy.equivalentVolumeMl(forWeightG: 36).rounded())
+        XCTAssertEqual(wplan.writes.first?.values, [1, 1, 1, 1, eq36, 0, 0])
         XCTAssertEqual(wplan.writes.last?.address, 87)
-        XCTAssertEqual(wplan.writes.last?.values, [3])
+        XCTAssertEqual(wplan.writes.last?.values, [2])
         XCTAssertNil(wplan.bindExtraWrite)
         XCTAssertFalse(wplan.writes.contains(where: { $0.address == 30 || $0.address == 88 || $0.address == 159 || $0.address == 158 }))
     }

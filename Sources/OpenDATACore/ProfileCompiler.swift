@@ -208,9 +208,15 @@ public enum ProfileCompiler {
 
         let base = isBinding ? WDG.profileBoundBase : WDG.profileWorkingBase
         let modeAddress = isLita ? WDG.profileModeRegister : (isBinding ? WDG.boundProfileModeRegister : WDG.profileModeRegister)
-        let isWeight = (finishOverride?.kind ?? profile.finishKind) == .weight
+        let requestedWeight = (finishOverride?.kind ?? profile.finishKind) == .weight
         let finishValue = finishOverride?.value ?? profile.finishValue
-        let targetInt = Int(finishValue.rounded())
+        // LITA 原生 1412/1415 克重计数在萃取中不更新（LitaLite / LitaPatch 实测），机身按 g 停机不可靠；
+        // LITA 一律以水量模式下发（header[0]=1 + reg87=2，与官方 HCI 抓包一致），液重目标折算等效水量 mL 硬件停机兜底，
+        // 外部电子秤在线时由 AppModel 按目标克重提前停泵。DATA-S 保持原有 g/mL 语义完全不变。
+        let isWeight = isLita ? LITAControlPolicy.litaNativeUsesWeightHeader : requestedWeight
+        let targetInt = (isLita && requestedWeight)
+            ? Int(LITAControlPolicy.equivalentVolumeMl(forWeightG: finishValue).rounded())
+            : Int(finishValue.rounded())
         guard targetInt > 0, targetInt <= 65535 else {
             throw ModbusProtocolError.invalidArgument("目标值超出寄存器范围")
         }

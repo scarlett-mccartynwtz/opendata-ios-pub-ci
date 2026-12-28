@@ -303,7 +303,7 @@ struct HomeView: View {
     // HomeFragment modeGroup (STUDIO shortHome): surface card radius 12, border, 12/3/10/3 padding.
     // Bound to DATA-S real 自由变压/变流 capability (never writes HOYI lever 0x80/0x40 flags).
     private var machineModeFooter: some View {
-        let running = machine.runStatus == .freeVariable
+        let running = machine.isFreeSessionInteractive
         return HStack(spacing: 8) {
             Text("机器模式")
                 .font(.system(size: 12, weight: .regular))
@@ -334,7 +334,7 @@ struct HomeView: View {
                 } else {
                     let startMode: StagePriority = machine.capabilities.supportsFlowControl ? freeVarMode : .pressure
                     let target = startMode == .pressure ? 6.0 : 3.0
-                    if !machine.supportsLiveFreeSession {
+                    if !machine.supportsFreehandSlider {
                         model.showToast(LITAControlPolicy.freehandUnsupportedMessage)
                     } else {
                         model.runAsyncAction("自由模式启动") { try await machine.startFreeVariable(mode: startMode, target: target) }

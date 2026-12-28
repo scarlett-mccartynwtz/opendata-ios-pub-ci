@@ -250,6 +250,9 @@ struct ExtractionRunningView: View {
             if (freeSessionLocked || sessionWasFreeHand) && machine.runStatus == .idle {
                 return .freeVariable
             }
+            if machine.litaFreeSessionLive {
+                return .freeVariable
+            }
         }
         return machine.runStatus
     }
@@ -1015,7 +1018,7 @@ struct ExtractionRunningView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
                 VStack(spacing: 8) {
-                    if machine.runStatus == .freeVariable || machine.isFreeModeTransitioning {
+                    if machine.isFreeSessionInteractive || machine.isFreeModeTransitioning {
                         benchSideSummaryCard
                         freehandLiveDeck(compact: true)
                         actionButtonsRow
@@ -1204,7 +1207,7 @@ struct ExtractionRunningView: View {
 
     // MARK: - 自由手滑台（萃取中实时滑动变压/变流）
 
-    private var isFreeSessionActive: Bool { machine.runStatus == .freeVariable }
+    private var isFreeSessionActive: Bool { machine.isFreeSessionInteractive }
 
     private var hasFreshScaleSignal: Bool { model.currentScaleSnapshot().hasFresh }
 
@@ -1386,7 +1389,7 @@ struct ExtractionRunningView: View {
     private func freehandUnifiedCard(compact: Bool) -> some View {
         // 切维度/接管握手期间 runStatus 会短暂退回 idle，用 isFreeModeTransitioning 维持手滑激活态，避免数字掉0、按钮闪灰
         let isHostSess = isHostCurveSession
-        let isHandActive = (machine.runStatus == .freeVariable || machine.isFreeModeTransitioning) && !isHostSess
+        let isHandActive = (machine.isFreeSessionInteractive || machine.isFreeModeTransitioning) && !isHostSess
         let isCurveRunning = machine.runStatus == .profile || machine.runStatus == .manual || isHostSess
         let rawMode: StagePriority = pendingSwitchTargetMode ?? (isHostSess ? machine.hostCurvePrimary : (isHandActive ? machine.freeSessionMode : fhSwitchMode))
         let mode: StagePriority = (rawMode == .flow && !machine.capabilities.supportsFlowControl) ? .pressure : rawMode
@@ -1672,7 +1675,7 @@ struct ExtractionRunningView: View {
         .accessibilityIdentifier("freehandPreset_\(label)")
     }
 
-    private var effectiveFreehandPref: Bool { freehandModePref && machine.supportsLiveFreeSession }
+    private var effectiveFreehandPref: Bool { freehandModePref && machine.supportsFreehandSlider }
     @State private var lastLitaHandNoticeAt: Date = .distantPast
     private func notifyLITALiveUnsupported() {
         let now = Date()
@@ -1682,13 +1685,13 @@ struct ExtractionRunningView: View {
     }
 
     private func applyFreeTargetOrTakeover(mode: StagePriority, target: Double) {
-        if !machine.supportsLiveFreeSession { notifyLITALiveUnsupported(); return }
+        if !machine.supportsFreehandSlider { notifyLITALiveUnsupported(); return }
         if mode == .flow && !machine.capabilities.supportsFlowControl {
             model.showToast("\(machine.machineModel.displayName) 为单泵机型，仅支持变压")
             return
         }
         let clamped = FreehandLiveLogic.clampTarget(mode: mode, value: target, maxPressureBar: model.settings.maxAutoPressure)
-        if machine.runStatus == .freeVariable && !machine.isHostCurveActive && !machine.isFreeModeTransitioning {
+        if machine.isFreeSessionInteractive && !machine.isHostCurveActive && !machine.isFreeModeTransitioning {
             machine.setFreeTargetLive(mode: mode, target: clamped, userMaxPressureBar: model.settings.maxAutoPressure, immediate: true)
         } else if machine.runStatus == .profile || machine.runStatus == .manual || machine.isHostCurveActive {
             fhSwitchMode = mode
@@ -1704,11 +1707,11 @@ struct ExtractionRunningView: View {
     }
 
     private func handleTakeoverDrag(value: Double, editing: Bool, modeHint: StagePriority? = nil) {
-        if !machine.supportsLiveFreeSession { notifyLITALiveUnsupported(); return }
+        if !machine.supportsFreehandSlider { notifyLITALiveUnsupported(); return }
         let activeMode = modeHint ?? fhSwitchMode
         if activeMode == .flow && !machine.capabilities.supportsFlowControl { return }
         // 1. 已在自由手滑运行中：推到哪里压力就实时给到哪里（线性跟随手指，松手只是停在当前位置）
-        if machine.runStatus == .freeVariable && !machine.isHostCurveActive && !machine.isFreeModeTransitioning {
+        if machine.isFreeSessionInteractive && !machine.isHostCurveActive && !machine.isFreeModeTransitioning {
             machine.setFreeTargetLive(mode: machine.freeSessionMode, target: value, userMaxPressureBar: model.settings.maxAutoPressure, immediate: !editing)
             fhDragValue = editing ? value : nil
             return
@@ -1745,7 +1748,7 @@ struct ExtractionRunningView: View {
     }
 
     private func performTakeover(mode: StagePriority, target: Double, fromDrag: Bool = false) {
-        if !machine.supportsLiveFreeSession { notifyLITALiveUnsupported(); return }
+        if !machine.supportsFreehandSlider { notifyLITALiveUnsupported(); return }
         guard !takeoverInFlight else { return }
         if mode == .flow && !machine.capabilities.supportsFlowControl {
             if !fromDrag { model.showToast("\(machine.machineModel.displayName) 为单泵机型，不支持变流") }
@@ -1787,7 +1790,7 @@ struct ExtractionRunningView: View {
     }
 
     private func switchFreeDimension(to newMode: StagePriority) {
-        if !machine.supportsLiveFreeSession { notifyLITALiveUnsupported(); return }
+        if !machine.supportsFreehandSlider { notifyLITALiveUnsupported(); return }
         guard !fhActionBusy, !machine.isFreeModeTransitioning else { return }
         if newMode == .flow && !machine.capabilities.supportsFlowControl {
             model.showToast("\(machine.machineModel.displayName) 为单泵机型，仅支持变压")
@@ -1841,7 +1844,7 @@ struct ExtractionRunningView: View {
     }
 
     private func startFreeHandBrew() {
-        if !machine.supportsLiveFreeSession { notifyLITALiveUnsupported(); return }
+        if !machine.supportsFreehandSlider { notifyLITALiveUnsupported(); return }
         guard !isStarting, !fhActionBusy else { return }
         if let blocker = freeHandStartBlocker {
             model.showToast(blocker)
@@ -1883,6 +1886,7 @@ struct ExtractionRunningView: View {
                     // 用户主动停止触发的取消：静默复位，不插红字、不弹误导 Toast
                 } else {
                     freeSessionLocked = false
+                    if machine.runStatus == .idle { sessionWasFreeHand = false }
                     startError = error.localizedDescription
                     model.showToast("自由手滑启动未完成：\(error.localizedDescription)")
                 }
@@ -1892,7 +1896,7 @@ struct ExtractionRunningView: View {
 
     /// 待机免点曲线直接开萃手滑：由滑轨松手、预设或微调触发，复用自动去皮归零与手滑会话状态复位，不覆盖卡上的到量停萃开关
     private func startFreeHandDirect(mode: StagePriority, target: Double) {
-        if !machine.supportsLiveFreeSession { notifyLITALiveUnsupported(); return }
+        if !machine.supportsFreehandSlider { notifyLITALiveUnsupported(); return }
         guard !isStarting, !fhActionBusy, !takeoverInFlight, !machine.isFreeModeTransitioning else { return }
         let clamped = FreehandLiveLogic.clampTarget(mode: mode, value: target, maxPressureBar: model.settings.maxAutoPressure)
         if clamped < 0.15 {
@@ -1953,6 +1957,7 @@ struct ExtractionRunningView: View {
                     // 用户主动停止：静默退出，不设 startError、不弹取消 Toast，避免插红字和提示闪
                 } else {
                     freeSessionLocked = false
+                    if machine.runStatus == .idle { sessionWasFreeHand = false }
                     startError = error.localizedDescription
                     model.showToast("自由手滑启动未完成：\(error.localizedDescription)")
                 }
@@ -2099,7 +2104,7 @@ struct ExtractionRunningView: View {
             model.pourOverLaunchProfile = profile
             return
         }
-        if freehandModePref && machine.supportsLiveFreeSession {
+        if freehandModePref && machine.supportsFreehandSlider {
             startFreeHandBrew()
             return
         }
@@ -2620,7 +2625,7 @@ struct ManualControlSheet: View {
                     if !machine.capabilities.supportsFlowControl && freeMode == .flow { freeMode = .pressure }
                 }
                 .onChange(of: freeMode) { m in
-                    if !machine.supportsLiveFreeSession {
+                    if !machine.supportsFreehandSlider {
                         freeMode = machine.freeSessionMode
                         model.showToast(LITAControlPolicy.freehandUnsupportedMessage)
                         return
@@ -2630,8 +2635,8 @@ struct ManualControlSheet: View {
                         model.showToast("\(machine.machineModel.displayName) 为单泵机型，仅支持变压")
                         return
                     }
-                    freeTarget = machine.runStatus == .freeVariable ? (m == .pressure ? machine.freeTargetPressure : machine.freeTargetFlow) : 0.0
-                    guard machine.runStatus == .freeVariable else { return }
+                    freeTarget = machine.isFreeSessionInteractive ? (m == .pressure ? machine.freeTargetPressure : machine.freeTargetFlow) : 0.0
+                    guard machine.isFreeSessionInteractive else { return }
                     let blocker = FreehandLiveLogic.switchBlockerReason(
                         isConnected: machine.isConnected || machine.isMockMode, isMockMode: machine.isMockMode,
                         isReady: machine.isReady || machine.isMockMode, status: machine.runStatus,
@@ -2660,15 +2665,15 @@ struct ManualControlSheet: View {
                         .font(.subheadline.bold()).foregroundColor(ink)
                     Slider(value: Binding(get: { freeTarget }, set: { v in
                         freeTarget = v
-                        if !machine.supportsLiveFreeSession { return }
+                        if !machine.supportsFreehandSlider { return }
                         let m: StagePriority = (freeMode == .flow && !machine.capabilities.supportsFlowControl) ? .pressure : freeMode
-                        if machine.runStatus == .freeVariable {
+                        if machine.isFreeSessionInteractive {
                             machine.setFreeTargetLive(mode: m, target: v, userMaxPressureBar: model.settings.maxAutoPressure, immediate: false)
                         } else if machine.runStatus == .idle && !isStartingManual && v >= 0.3 {
                             startManualFreeLinear(target: v, mode: m)
                         }
                     }), in: freeLower...freeUpper, step: 0.1) { editing in
-                        if !editing && machine.runStatus == .freeVariable {
+                        if !editing && machine.isFreeSessionInteractive {
                             machine.setFreeTargetLive(mode: freeMode, target: freeTarget, userMaxPressureBar: model.settings.maxAutoPressure, immediate: true)
                         }
                     }
@@ -2678,7 +2683,7 @@ struct ManualControlSheet: View {
                     secondaryButton(title: "− 减少") { adjustFreeTarget(-1) }
                     secondaryButton(title: "+ 增加") { adjustFreeTarget(1) }
                 }
-                if machine.runStatus == .freeVariable {
+                if machine.isFreeSessionInteractive {
                     Button {
                         Task { @MainActor in
                             do { try await machine.stopBrewing() } catch {
@@ -2697,7 +2702,7 @@ struct ManualControlSheet: View {
                     .buttonStyle(.plain)
                 } else {
                     primaryButton(title: "启动自由模式", icon: "play.fill", enabled: !isStartingManual) {
-                        if !machine.supportsLiveFreeSession {
+                        if !machine.supportsFreehandSlider {
                             model.showToast(LITAControlPolicy.freehandUnsupportedMessage)
                             return
                         }
@@ -2798,7 +2803,7 @@ struct ManualControlSheet: View {
     private func adjustFreeTarget(_ dir: Int) {
         let step: Double = 0.5
         freeTarget = min(freeUpper, max(freeLower, freeTarget + Double(dir) * step))
-        if machine.runStatus == .freeVariable {
+        if machine.isFreeSessionInteractive {
             machine.setFreeTargetLive(mode: freeMode, target: freeTarget, userMaxPressureBar: model.settings.maxAutoPressure, immediate: true)
         }
     }
@@ -2898,7 +2903,7 @@ struct ManualControlSheet: View {
             .onAppear {
                 manualSeconds = machine.config.manualBrewTimeS
                 manualBar = machine.config.manualBrewPressureBar
-                if machine.runStatus == .freeVariable {
+                if machine.isFreeSessionInteractive {
                     freeMode = (!machine.capabilities.supportsFlowControl && machine.freeSessionMode == .flow) ? .pressure : machine.freeSessionMode
                     freeTarget = freeMode == .pressure ? machine.freeTargetPressure : machine.freeTargetFlow
                 } else {
