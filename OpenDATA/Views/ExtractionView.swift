@@ -250,7 +250,7 @@ struct ExtractionRunningView: View {
         // 手滑切维度/接管切换全程锁定连续运行：退泵重启空窗绝不掉回开始按钮（防「立即停止」闪）
         if dimensionSwitchInFlight || takeoverInFlight { return true }
         if machine.isFreeModeTransitioning { return true }
-        if freeSessionLocked && machine.runStatus != .cleaning && machine.runStatus != .flushing { return true }
+        if freeSessionLocked { return true }
         if finished { return false }
         if sawRunning || machine.isBrewingLikeState { return true }
         if let launched = launchedAt { return Date().timeIntervalSince(launched) < 15 }
