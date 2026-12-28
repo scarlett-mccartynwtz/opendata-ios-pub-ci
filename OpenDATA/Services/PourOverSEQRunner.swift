@@ -171,7 +171,7 @@ final class PourOverSEQRunner: ObservableObject {
             if idx == 0 {
                 do {
                     try await machine.ensureBrewTemperatureReady(targetC: currentTempC, toleranceC: 2.5, allowSetTarget: true, timeoutSec: 120) { [weak self] cur in
-                        self?.statusText = String(format: "预热锅炉至 %d°C（当前 %.1f°C）…", currentTempC, cur)
+                        self?.statusText = String(format: "预热锅炉至 %d°C（当前 %.1f°C）…", self?.currentTempC ?? Int(cur.rounded()), cur)
                     }
                 } catch {
                     isRunning = false

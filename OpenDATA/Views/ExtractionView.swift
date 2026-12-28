@@ -2079,8 +2079,9 @@ struct ExtractionRunningView: View {
                     if reviewText.isEmpty {
                         let shot = s
                         Task { @MainActor in
-                            let t = await model.requestAutoReviewIfNeeded(for: shot)
-                            if !t.isEmpty, reviewText.isEmpty { reviewText = t }
+                            if let t = await model.requestAutoReviewIfNeeded(for: shot), !t.isEmpty, reviewText.isEmpty {
+                                reviewText = t
+                            }
                         }
                     }
                 }
@@ -2162,8 +2163,9 @@ struct ExtractionRunningView: View {
             if reviewText.isEmpty {
                 let shot = s
                 Task { @MainActor in
-                    let t = await model.requestAutoReviewIfNeeded(for: shot)
-                    if !t.isEmpty, reviewText.isEmpty { reviewText = t }
+                    if let t = await model.requestAutoReviewIfNeeded(for: shot), !t.isEmpty, reviewText.isEmpty {
+                        reviewText = t
+                    }
                 }
             }
         }
