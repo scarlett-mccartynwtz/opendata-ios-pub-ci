@@ -263,7 +263,6 @@ enum CupLabelRenderer {
 
 // MARK: - CoreBluetooth 打印传输（独立于咖啡机/秤/磨豆机，绝不在萃取时抢链路）
 
-@MainActor
 private final class PrinterBLETransport: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     var onDiscover: ((PrinterCandidate) -> Void)?
     var onReady: ((Bool) -> Void)? // true = 已连接就绪
@@ -536,10 +535,6 @@ final class PrinterManager: ObservableObject {
                 self.statusMessage = "打印机已断开"
             }
         }
-    }
-
-    private func transportActiveNameMatches(_ c: PrinterCandidate) -> Bool {
-        return c.id == lastCandidateIDs.last
     }
 
     static func isLikelyPrinterName(_ name: String) -> Bool {

@@ -124,7 +124,7 @@ final class PourOverSEQRunner: ObservableObject {
             skipFlag = false
             deliveredInStepMl = 0
             let step = steps[idx]
-            currentTempC = Int(step.temperatureC.rounded())
+            currentTempC = step.temperatureC
             let targetMl = Double(step.volumeMl)
             let flow = min(10.0, max(1.0, step.flowMlS))
 
@@ -235,7 +235,7 @@ final class PourOverSEQRunner: ObservableObject {
             skipFlag = false
             deliveredInStepMl = 0
             let step = steps[idx]
-            currentTempC = Int(step.temperatureC.rounded())
+            currentTempC = step.temperatureC
             let targetMl = Double(step.volumeMl)
             let startWeight = currentScaleWeightSafe()
             statusText = "请注水到 \(step.volumeMl)ml · 建议水温 \(currentTempC)°C"

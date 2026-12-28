@@ -474,7 +474,6 @@ struct PourOverSEQView: View {
     }
 
     private func copyWaterFromProfile(_ p: BrewProfile) {
-        let total = p.stages.reduce(0.0) { $0 + $1.duration }.max(12)
         let count = min(10, max(3, p.stages.count))
         var arr: [PourOverStepSpec] = []
         let tempsRaw: [Int] = (0..<count).map { i in
@@ -487,7 +486,6 @@ struct PourOverSEQView: View {
             arr.append(PourOverStepSpec(label: "第\(i + 1)段", volumeMl: max(30, share), temperatureC: temps[i],
                                         flowMlS: 4.0, restAfterSeconds: (i == 0 ? 30 : (i == count - 1 ? 0 : 15))))
         }
-        _ = total
         steps = arr
     }
 

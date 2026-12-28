@@ -520,47 +520,67 @@ struct DefaultCurveBindingSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    Button {
-                        apply(nil)
-                    } label: {
-                        HStack {
-                            Text("不绑定（选豆保持当前选中曲线）").foregroundColor(Theme.ink)
-                            Spacer()
-                            if bean.defaultCurveIdString == nil || bean.defaultCurveIdString?.isEmpty == true {
-                                Image(systemName: "checkmark").foregroundColor(Theme.readyGreen)
-                            }
-                        }
-                    }
-                } footer: {
-                    Text("绑定后：在「今日豆单」或豆库点「准备本杯」会自动选中该曲线（不会自动开泵）；外部 MCP 也可通过 bind_bean_default_curve 安全修改。")
-                }
-
-                Section("选择默认曲线") {
-                    ForEach(model.allProfiles) { p in
-                        Button {
-                            apply(p)
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(p.name).font(.system(size: 14, weight: .medium)).foregroundColor(Theme.ink)
-                                    Text("\(p.stages.count) 段 · \(p.brewTempC)°C · \(p.priority == .pressure ? "变压优先" : "变流优先")")
-                                        .font(.system(size: 11)).foregroundColor(Theme.muted)
-                                }
-                                Spacer()
-                                if bean.defaultCurveIdString == p.id.uuidString {
-                                    Image(systemName: "checkmark.circle.fill").foregroundColor(Theme.readyGreen)
-                                }
-                            }
-                        }
-                    }
-                }
+                unbindSection
+                curvePickSection
             }
             .navigationTitle("绑定「\(bean.name)」默认曲线")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("取消") { dismiss() }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var unbindSection: some View {
+        Section {
+            Button {
+                apply(nil)
+            } label: {
+                HStack {
+                    Text("不绑定（选豆保持当前选中曲线）").foregroundColor(Theme.ink)
+                    Spacer()
+                    if isUnbound {
+                        Image(systemName: "checkmark").foregroundColor(Theme.readyGreen)
+                    }
+                }
+            }
+        } footer: {
+            Text("绑定后：在「今日豆单」或豆库点「准备本杯」会自动选中该曲线（不会自动开泵）；外部 MCP 也可通过 bind_bean_default_curve 安全修改。")
+        }
+    }
+
+    @ViewBuilder
+    private var curvePickSection: some View {
+        Section("选择默认曲线") {
+            ForEach(model.allProfiles) { p in
+                curveRow(p)
+            }
+        }
+    }
+
+    private var isUnbound: Bool {
+        guard let s = bean.defaultCurveIdString else { return true }
+        return s.isEmpty
+    }
+
+    private func curveRow(_ p: BrewProfile) -> some View {
+        let prioText = p.priority == .pressure ? "变压优先" : "变流优先"
+        let subText = "\(p.stages.count) 段 · \(p.brewTempC)°C · \(prioText)"
+        let selected = bean.defaultCurveIdString == p.id.uuidString
+        return Button {
+            apply(p)
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(p.name).font(.system(size: 14, weight: .medium)).foregroundColor(Theme.ink)
+                    Text(subText).font(.system(size: 11)).foregroundColor(Theme.muted)
+                }
+                Spacer()
+                if selected {
+                    Image(systemName: "checkmark.circle.fill").foregroundColor(Theme.readyGreen)
                 }
             }
         }
