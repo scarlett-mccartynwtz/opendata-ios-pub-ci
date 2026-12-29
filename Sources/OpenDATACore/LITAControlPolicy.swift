@@ -119,8 +119,12 @@ public enum LITAControlPolicy {
         guard status == .idle || status == .unknown else { return false }
         if let e = errorCode, e != 0 { return false }
         if shotClockAdvanced(elapsedNow: elapsedNow, baseElapsed: baseElapsed, minDelta: 0.15) { return false }
-        if let p = pressureBar, p >= 0.4 { return false }
-        if let v = volumeMl, let bv = baseVolumeMl, v - bv >= 2.0 { return false }
+        // v0.10.15：待机热膨胀/冲煮头保压残压 0.4–4.0 bar 属常见正常状态（与 BrewSafetyPolicy 残压硬上限一致），
+        // 不应卡死 35/70ms 补试梯度；仅残压超 4.0 bar 硬上限或读数非有限时阻断。计时/水量推进判据保持原样。
+        if let p = pressureBar {
+            if !p.isFinite || p > BrewSafetyPolicy.residualPressureHardLimitBar { return false }
+        }
+        if let v = volumeMl, let bv = baseVolumeMl, (!v.isFinite || !bv.isFinite || v - bv >= 2.0) { return false }
         return true
     }
     public static let seqAutoUnsupportedMessage = "LITA 不支持 DATA-S 的 App 实时变流会话手冲；可使用「手动壶冲 App 引导」或机身原生曲线。"

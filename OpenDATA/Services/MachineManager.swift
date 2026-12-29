@@ -891,7 +891,7 @@ final class MachineManager: ObservableObject {
                 litaIdleFirstShotClockS = nil
             }
             // 待机状态下若仍有未恢复的 reg15（例如机身物理键自停、157 补停路径提前返回等），自动兜底恢复，绝不把 reg15=4 留在机身上
-            if s == .idle && !litaFreeSessionLive && !isFreeModeTransitioning && !isLITAHandshakeInFlight && litaReg15BeforeFreeSession != nil {
+            if s == .idle && !litaFreeSessionLive && !isFreeModeTransitioning && !isLITAHandshakeInFlight && (litaReg15BeforeFreeSession != nil || persistedLITAPendingReg15Restore != nil) {
                 await restoreLITAReg15AfterSessionIfNeeded()
             }
             return s
@@ -2140,13 +2140,23 @@ final class MachineManager: ObservableObject {
             log("LITA 回滚确认：机身处于待机（\(st.label)），未发送任何启停脉冲")
         }
         // 清理自由模式请求态残留（reg 15 = 4 会让后续实体 M 键 / 150 响应异常），仅在当前确为 >=4 或有待恢复快照时写回安全值
+        let fallback15 = LITAControlPolicy.safeRestoredReg15(litaReg15BeforeFreeSession)
+        let hadMemSnapshot15 = litaReg15BeforeFreeSession != nil
+        var reg15RestoredOK = false
         if let cur15 = try? await readSingleRegister(WDG.regFreeVarPrepare, timeout: 0.8) {
-            if cur15 >= 4 || litaReg15BeforeFreeSession != nil {
-                let target15 = LITAControlPolicy.safeRestoredReg15(litaReg15BeforeFreeSession)
-                try? await writeSingle(WDG.regFreeVarPrepare, value: target15)
+            if cur15 >= 4 || hadMemSnapshot15 {
+                do {
+                    try await writeSingle(WDG.regFreeVarPrepare, value: fallback15)
+                    reg15RestoredOK = true
+                } catch {
+                    log("LITA 回滚恢复 reg 15 暂未成功（已保留持久化待恢复记录）：\(error.localizedDescription)")
+                }
+            } else {
+                reg15RestoredOK = true
             }
         }
         litaReg15BeforeFreeSession = nil
+        persistLITAPendingReg15Restore(reg15RestoredOK ? nil : fallback15)
         try? await writeSingle(WDG.profileModeRegister, value: lastLITAModeWord)
         _ = try? await refreshStatusNow()
     }
@@ -2173,6 +2183,8 @@ final class MachineManager: ObservableObject {
         let origReg15Raw = (try? await readSingleRegister(WDG.regFreeVarPrepare, timeout: 0.6)) ?? 0
         let origReg15 = LITAControlPolicy.safeRestoredReg15(origReg15Raw)
         litaReg15BeforeFreeSession = origReg15
+        // 在写 reg15=4 到机身之前先把安全恢复目标持久化：此后即使 App 被杀或蓝牙断连，下次连接待机时仍能补恢复
+        persistLITAPendingReg15Restore(origReg15)
         lastLITAModeWord = LITAControlPolicy.stageRealMode(isWeight: false, isLita: true)
         isLITAHandshakeInFlight = true
         defer { isLITAHandshakeInFlight = false }
@@ -2185,13 +2197,20 @@ final class MachineManager: ObservableObject {
             // 先关闭外部 1419 实时写入，再按泵活实据确认停机，最后恢复安全 reg15（绝不把 4 写回机身）
             litaFreeSessionLive = false
             await rollbackLITAUnconfirmedStart(reason: reason, shotClockAdvanced: sawClockAdvance)
-            try? await writeSingle(WDG.regFreeVarPrepare, value: origReg15)
+            var extra15OK = false
+            do {
+                try await writeSingle(WDG.regFreeVarPrepare, value: origReg15)
+                extra15OK = true
+            } catch {
+                log("LITA 回滚补写 reg15=\(origReg15) 暂未成功，保留持久化恢复记录")
+            }
             try? await writeSingle(WDG.profileModeRegister, value: lastLITAModeWord)
             litaFreeSessionLive = false
             litaSessionIdleStopTicks = 0
             litaIdleFirstShotClockS = nil
             litaIdleWatchdog.reset()
             litaReg15BeforeFreeSession = nil
+            if extra15OK { persistLITAPendingReg15Restore(nil) }
             _ = try? await refreshStatusNow()
         }
 
@@ -2505,23 +2524,48 @@ final class MachineManager: ObservableObject {
         }
     }
 
-    /// 自由手滑结束后恢复进入前的 reg 15（只有确认恢复写入成功才清除待恢复记录；状态非 idle 时保留记录，由后台轮询下拍自动重试，绝不永久丢失恢复机会）。
+    private var litaPendingReg15RestoreKey: String { "opendata.lita.pendingReg15Restore.v1" }
+
+    private var persistedLITAPendingReg15Restore: Int? {
+        guard let raw = UserDefaults.standard.object(forKey: litaPendingReg15RestoreKey) as? Int else { return nil }
+        return LITAControlPolicy.safeRestoredReg15(raw)
+    }
+
+    private func persistLITAPendingReg15Restore(_ value: Int?) {
+        if let value {
+            UserDefaults.standard.set(LITAControlPolicy.safeRestoredReg15(value), forKey: litaPendingReg15RestoreKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: litaPendingReg15RestoreKey)
+        }
+    }
+
+    /// 自由手滑结束后恢复进入前的 reg 15（只有确认恢复写入成功才清除待恢复记录；状态非 idle 时保留记录，由后台轮询下拍自动重试）。
+    /// v0.10.15 增加持久化兜底防 App 被杀/断连丢恢复（残留 reg15=4 会让实体 M 键失灵）：
+    /// - 内存快照仍在（本次会话刚结束）：恢复为进入前原值；
+    /// - 仅有持久化快照（重连后补恢复）：仅当机身当前仍卡在 reg15 >= 4 时才写回安全值；若机身已被官方 App/机身键切回 0...3 正常模式，只清理过期记录、绝不覆盖用户当前模式。
     private func restoreLITAReg15AfterSessionIfNeeded() async {
-        guard usesLITAStageProtocol, !isMockMode, let snapshot = litaReg15BeforeFreeSession else { return }
+        guard usesLITAStageProtocol, !isMockMode else { return }
         guard !restoringLITAReg15, !litaFreeSessionLive, !isFreeModeTransitioning, !isLITAHandshakeInFlight else { return }
-        let restoreVal = LITAControlPolicy.safeRestoredReg15(snapshot)
         guard runStatus == .idle else { return }
+        let memSnapshot = litaReg15BeforeFreeSession
+        let persistedSnapshot = persistedLITAPendingReg15Restore
+        guard memSnapshot != nil || persistedSnapshot != nil else { return }
+        let restoreVal = LITAControlPolicy.safeRestoredReg15(memSnapshot ?? persistedSnapshot)
         restoringLITAReg15 = true
         defer { restoringLITAReg15 = false }
         do {
             let cur = try await readSingleRegister(WDG.regFreeVarPrepare, timeout: 0.8)
-            if cur == restoreVal {
-                litaReg15BeforeFreeSession = nil
+            if memSnapshot == nil, cur < 4 {
+                persistLITAPendingReg15Restore(nil)
+                log("LITA 重连 reg15 检查：机身当前已是正常模式 \(cur)（非 4 残留），仅清理过期恢复记录、不覆盖机身模式")
                 return
             }
-            try await writeSingle(WDG.regFreeVarPrepare, value: restoreVal)
+            if cur != restoreVal {
+                try await writeSingle(WDG.regFreeVarPrepare, value: restoreVal)
+                log("LITA 已将模式寄存器 reg 15 从 \(cur) 恢复为安全值 \(restoreVal)（内存快照=\(memSnapshot != nil)）")
+            }
             litaReg15BeforeFreeSession = nil
-            log("LITA 会话结束后已将模式寄存器 reg 15 从 \(cur) 恢复为安全值 \(restoreVal)")
+            persistLITAPendingReg15Restore(nil)
         } catch {
             log("LITA 恢复 reg 15 暂未成功（已保留记录，待机身待机下拍自动重试）：\(error.localizedDescription)")
         }

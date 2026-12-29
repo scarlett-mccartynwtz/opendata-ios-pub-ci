@@ -45,6 +45,23 @@ jobs:
           xcodegen generate
           xcodebuild -list -project OpenDATA.xcodeproj
 
+      - name: Check version strings agree
+        run: |
+          python3 - << 'PY'
+          import re
+          py = open("project.yml", encoding="utf-8").read()
+          ver = re.search(r'MARKETING_VERSION:\s*"([^"]+)"', py).group(1)
+          build = re.search(r'CURRENT_PROJECT_VERSION:\s*"([^"]+)"', py).group(1)
+          sv = open("OpenDATA/Views/SettingsView.swift", encoding="utf-8").read()
+          ai = open("Sources/OpenDATACore/AITools.swift", encoding="utf-8").read()
+          first_line = open("README.md", encoding="utf-8").readline()
+          assert ('?? "' + ver + '"') in sv, "SettingsView version mismatch"
+          assert ('?? "' + build + '"') in sv, "SettingsView build mismatch"
+          assert ver in ai, "AITools serverInfo version mismatch"
+          assert ("v" + ver) in first_line, "README title version mismatch"
+          print("Version strings agree:", ver, build)
+          PY
+
       - name: Build unsigned Release app
         run: |
           mkdir -p build

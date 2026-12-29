@@ -1,6 +1,16 @@
-# OpenDATA 温豆季联合版（v0.10.14）
+# OpenDATA 温豆季联合版（v0.10.15）
 
-## v0.10.14 LITA 真机新 bug 根因修复 + 源码审查高价值项合入（DATA-S 已验证控制链保持不变）
+## v0.10.15 LITA 防 M 键失灵持久化恢复与残压补试加固（构建号 54，基于已 CI 全绿的 v0.10.14 增量）
+
+本版**基于已通过 Core 单测与 Release 编译的 `v0.10.14`（commit `0418811`）增量加固**，未合并任何未经编译/真机验证的外部分支大改；完整保留 v0.10.14 已验证的 LITA `reg15` 不强写 / 失败安全回滚、`157` 后 1419 宽限期实时下发与 coil 193 mode 2 分段读、单字 FC10 写温+回读、自动设温、`110–240mL` 保险丝与全部 DATA-S 链路。新增三项加固：
+
+1. **`reg15` 待恢复值持久化，防 App 被杀/断连导致机身 M 键失灵**：进入自由手滑、写 `reg15=4` 前先把进入前的安全原值（`0...3`）持久化到 `UserDefaults`；回滚/恢复写失败也保留记录。下次连接 LITA 且机身确认 `.idle`、非握手/过渡期时自动补恢复——**仅在机身仍卡在 `reg15>=4` 自由模式残留时才写回**；若机身已被官方 App 或机身按键切回正常曲线模式（`0...3`），只清理过期记录、绝不覆盖用户当前模式。恢复目标绝不包含 `4`。
+2. **补试梯度允许正常热膨胀待机残压**：LITA 补发 `150/157` 前的「确认仍待机」判据，压力上限从 `<0.4 bar` 放宽到与机身残压硬上限一致的 `≤4.0 bar`（`BrewSafetyPolicy.residualPressureHardLimitBar`），避免机器待机残压 0.8–2 bar 时第 2/3 档 `35/70ms` 补试被残压卡死不执行；`1405` 计时推进、`1411` 水量增量（≥2mL）、报警非零、非待机状态仍一律禁止补试，NaN/Inf 一律阻断（fail-closed）。仅作用于 LITA 两处补试分支，DATA-S 不调用该函数。
+3. **CI 版本一致性自动校验**：新增轻量检查步骤核对 `project.yml`、`SettingsView.swift` 兜底版本、`AITools` `serverInfo` 版本与 `README.md` 首行版本一致，防漏改。
+
+---
+
+## v0.10.14 LITA 真机新 bug 根因修复 + 源码审查高价值项合入（构建号 53，DATA-S 已验证控制链保持不变）
 
 对照用户实测可跑的 v0.10.6（`6b851a9`）、Exact Extract 真机源码与 GeeFlow / LitaLite 交叉验证，针对群友固件 22419 LITA 实测反馈修复：
 
@@ -125,7 +135,7 @@
 
 基于 [boolean93/openhoyi](https://github.com/boolean93/openhoyi)（GPL-2.0-only）默认 **STUDIO**（xBloom/Braun 风格）界面移植并适配温豆季 DATA-S 的 iOS App（SwiftUI，未签名 IPA）。
 
-## 历史版本记录存档（原 v0.10.5 构建号 44 说明，最新版本以顶部 v0.10.14 为准）
+## 历史版本记录存档（原 v0.10.5 构建号 44 说明，最新版本以顶部 v0.10.15 为准）
 - **新增 Acaia 电子秤手机直连（Acaia Open Protocol 官方开放协议）**：
   - 支持 **Lunar（含 Lunar 2021）、Pearl（含 Pearl 2021）、Pearl S、Pyxis / Pyxis 2（Pyxis Black）、Onyx、Cinco、Cosmo、Umbra / Umbra Duo** 等官方开放协议机型，按广播名严格前缀识别（不 trim、支持大小写差异）+ 连接后按设备实际 GATT 服务自动匹配。
   - 完整支持官方三组 GATT 服务组合（按 `1820` → ISSC `49535343` → `FE40` 优先级匹配，含 `1820` 下 `2A80` 单特征双向收发），写入优先 **Write Without Response** 并遵循 `canSendWriteWithoutResponse` 背压。

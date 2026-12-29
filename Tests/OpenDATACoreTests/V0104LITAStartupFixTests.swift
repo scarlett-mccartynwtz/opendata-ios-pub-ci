@@ -80,9 +80,19 @@ final class V0104LITAStartupFixTests: XCTestCase {
         XCTAssertFalse(LITAControlPolicy.litaMachineConfirmedStillIdle(
             status: .idle, elapsedNow: 31.0, baseElapsed: 30.0,
             pressureBar: 0.0, volumeMl: 0.0, baseVolumeMl: 0.0, errorCode: 0))
-        XCTAssertFalse(LITAControlPolicy.litaMachineConfirmedStillIdle(
+        // v0.10.15：0.4–4.0 bar 热膨胀待机残压允许补试；超过 4.0 bar 硬上限或 NaN 阻断
+        XCTAssertTrue(LITAControlPolicy.litaMachineConfirmedStillIdle(
             status: .idle, elapsedNow: 30.0, baseElapsed: 30.0,
             pressureBar: 0.8, volumeMl: 0.0, baseVolumeMl: 0.0, errorCode: 0))
+        XCTAssertTrue(LITAControlPolicy.litaMachineConfirmedStillIdle(
+            status: .idle, elapsedNow: 30.0, baseElapsed: 30.0,
+            pressureBar: 3.8, volumeMl: 0.0, baseVolumeMl: 0.0, errorCode: 0))
+        XCTAssertFalse(LITAControlPolicy.litaMachineConfirmedStillIdle(
+            status: .idle, elapsedNow: 30.0, baseElapsed: 30.0,
+            pressureBar: 4.5, volumeMl: 0.0, baseVolumeMl: 0.0, errorCode: 0))
+        XCTAssertFalse(LITAControlPolicy.litaMachineConfirmedStillIdle(
+            status: .idle, elapsedNow: 30.0, baseElapsed: 30.0,
+            pressureBar: Double.nan, volumeMl: 0.0, baseVolumeMl: 0.0, errorCode: 0))
         XCTAssertFalse(LITAControlPolicy.litaMachineConfirmedStillIdle(
             status: .idle, elapsedNow: 30.0, baseElapsed: 30.0,
             pressureBar: 0.0, volumeMl: 5.0, baseVolumeMl: 0.0, errorCode: 0))
