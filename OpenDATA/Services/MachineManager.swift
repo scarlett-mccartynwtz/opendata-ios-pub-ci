@@ -2577,16 +2577,22 @@ final class MachineManager: ObservableObject {
     }
 
     func refreshAccessories() async throws {
-        try await sendControlFrame(FF55Codec.scaleSearchQuery)
         if isMockMode {
+            try await sendControlFrame(FF55Codec.scaleSearchQuery)
             integrationFlags |= 0x05
             return
         }
-        if integrationFlags & 0x04 != 0 || integrationFlags & 0x01 != 0 {
-            try await sendControlFrame(FF55Codec.scaleScan)
-            try await sendControlFrame(FF55Codec.scaleStatusRequest)
+        // 修复旧版 0ms race：旧代码刚发完 0x9A 查询就立刻判 integrationFlags（此时默认 0、机身回包还没到），导致冷启动首次连机从不发 0x8B，
+        // connectedScaleName 一直是 nil，桥接秤在线也读不到名字。现先等最多 1.2s 收 0x9A 回包，且无条件发一次 0x8B 秤状态查询。
+        try? await sendControlFrame(FF55Codec.scaleSearchQuery)
+        for _ in 0..<6 where integrationFlags == 0 {
+            try? await Task.sleep(nanoseconds: 200_000_000)
         }
-        log("已查询机身附件集成标志并刷新状态")
+        if integrationFlags & 0x04 != 0 || integrationFlags & 0x01 != 0 {
+            try? await sendControlFrame(FF55Codec.scaleScan)
+        }
+        try? await sendControlFrame(FF55Codec.scaleStatusRequest)
+        log("已查询机身附件集成标志与秤在线状态")
     }
 
     func scanMachineScales() async throws {

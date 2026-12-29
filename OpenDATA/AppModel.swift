@@ -102,6 +102,7 @@ final class AppModel: ObservableObject {
     private var autoReviewAttemptedIDs: Set<UUID> = []
     private var trackerScaleLossTicks = 0
     private var scaleFlowEstimator = ScaleWeightFlowEstimator(windowSeconds: 0.8)
+    private var bridgeScalePresence = BridgeScalePresenceTracker(latchHoldSeconds: 15.0)
     private var lastScaleFlowSampleAtS: TimeInterval = 0
     private var trackerLastSampleDate: Date? = nil
     private var trackerWasInBrewMode = false
@@ -464,7 +465,36 @@ final class AppModel: ObservableObject {
 
     // MARK: - 非闭环萃取自动追踪
 
-    /// 统一电子秤快照：直连秤优先（查新鲜度 1.5s），否则机身桥接秤（需有秤信号且遥测新鲜），与闭环判定一致。
+    /// 机身桥接秤是否在线：复用纯逻辑判定器（秤名 / 1423 秤流速 / 有效秤重 / 动态重量变化 + 15s 活动锁存），
+    /// 既保证真桥接秤在去皮 0g 或秤名未推送时仍被识别，又排除无秤时的静态 0.1g 残漂。
+    private func isBridgeScalePresent() -> Bool {
+        let m = machine
+        guard m.isConnected else {
+            if bridgeScalePresence.lastActivityAt != nil || bridgeScalePresence.hasLastWeightSample {
+                bridgeScalePresence.reset()
+            }
+            return false
+        }
+        let age = m.telemetryAgeSeconds
+        let fresh = age.isFinite && age >= 0 && age <= 1.5
+        return bridgeScalePresence.update(
+            connectedScaleName: m.connectedScaleName,
+            telemetryFresh: fresh,
+            weightG: rawBridgeWeightG(),
+            weightRateG: m.telemetry.weightRateG,
+            now: Date().timeIntervalSince1970
+        )
+    }
+
+    /// 机身桥接秤原始净重寄存器值（1415 优先，1412 次优），不依赖任何秤名开关门控。
+    private func rawBridgeWeightG() -> Double {
+        let t = machine.telemetry
+        if abs(t.weight1415G) > 0.01 { return t.weight1415G }
+        if abs(t.weight1412G) > 0.01 { return t.weight1412G }
+        return t.weightG
+    }
+
+    /// 统一电子秤快照：直连秤优先（查新鲜度 1.5s），否则机身桥接秤（需真实在线且遥测新鲜），与闭环判定一致。
     func currentScaleSnapshot() -> (hasFresh: Bool, age: Double, weight: Double, canTare: Bool) {
         if scale.isConnected {
             let age = scale.sampleAgeSeconds
@@ -472,20 +502,18 @@ final class AppModel: ObservableObject {
             return (fresh, age, scale.weightG, true)
         }
         let m = machine
-        // 机身桥接秤存在与否只看机身 FF55 真实上报的 connectedScaleName（或演示模式）：
-        // 不再看 1415/1412 重量寄存器绝对值，避免秤早已断开但历史残留 0.1g 被当成「有新鲜秤」，导致秤重卡 0.1g、流量误走桥接通道。
-        let hasScaleSignal = m.connectedScaleName != nil || m.isMockMode
+        let hasScaleSignal = isBridgeScalePresent() || m.isMockMode
         if hasScaleSignal {
             let age = m.telemetryAgeSeconds
             let fresh = m.isConnected && age.isFinite && age >= 0 && age <= 1.5
-            return (fresh, age, m.telemetry.weightG, false)
+            return (fresh, age, rawBridgeWeightG(), false)
         }
         return (false, 999, 0, false)
     }
 
     // MARK: - 电子秤流速统一入口（变流参考、流速显示与曲线流量统计）
 
-    private func sampleScaleFlowState() -> Double {
+    private func sampleScaleFlowState() -> (flowMlS: Double, isScaleFlow: Bool) {
         let nowT = Date().timeIntervalSince1970
         let s = currentScaleSnapshot()
         if s.hasFresh, nowT - lastScaleFlowSampleAtS >= 0.06 {
@@ -493,25 +521,29 @@ final class AppModel: ObservableObject {
             scaleFlowEstimator.addSample(time: nowT, weightG: s.weight)
         }
         let m = machine
-        let hasBridge = m.connectedScaleName != nil || m.isMockMode
+        let hasBridge = !scale.isConnected && (isBridgeScalePresent() || m.isMockMode)
         let pumpFallback = m.estimatedFlowMlS > 0.05 ? m.estimatedFlowMlS : m.telemetry.flowMlS
-        let res = ScaleFlowReference.resolve(
+        return ScaleFlowReference.resolve(
             directConnected: scale.isConnected,
             directFresh: s.hasFresh && scale.isConnected,
             directScaleFlowMlS: scale.flowMlS,
-            bridgeScalePresent: !scale.isConnected && hasBridge,
+            bridgeScalePresent: hasBridge,
             bridgeTelemetryFresh: s.hasFresh && !scale.isConnected,
             bridgeWeightRateG: m.telemetry.weightRateG,
             weightDerivedFlowMlS: scaleFlowEstimator.latestFlowMlS,
             machinePumpFallbackFlowMlS: pumpFallback
         )
-        return res.flowMlS
     }
 
-    /// 实时展示与曲线统计流量：有新鲜电子秤一律用秤的出液流速；秤在但数据不新鲜返回 0（不用机器泵流量冒充）；
+    /// 实时展示与曲线统计流量：有电子秤一律用秤的出液流速；秤在但数据不新鲜返回 0（不用机器泵流量冒充）；
     /// 完全没连任何秤时才回退机器泵流量估算，保证无秤用户曲线不全为 0。
     func currentDisplayFlowMlS() -> Double {
-        sampleScaleFlowState()
+        sampleScaleFlowState().flowMlS
+    }
+
+    /// 当前流速读数到底是不是电子秤出液流速（true=秤流速，false=无秤回退的机器泵流量），供界面标签如实标注。
+    func isCurrentFlowScaleMeasured() -> Bool {
+        sampleScaleFlowState().isScaleFlow
     }
 
     @discardableResult

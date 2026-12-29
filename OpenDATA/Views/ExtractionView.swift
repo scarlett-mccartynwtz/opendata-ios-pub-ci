@@ -648,7 +648,7 @@ struct ExtractionRunningView: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 14) {
                 readoutDot(color: CurveMetric.water.color(scheme), label: String(format: "累计注水 %.1f mL", samples.last?.volume ?? 0))
-                readoutDot(color: CurveMetric.flow.color(scheme), label: String(format: "流速 %.1f mL/s", model.currentDisplayFlowMlS()))
+                readoutDot(color: CurveMetric.flow.color(scheme), label: String(format: "%@ %.1f mL/s", model.isCurrentFlowScaleMeasured() ? "秤流速" : "泵流量", model.currentDisplayFlowMlS()))
                 readoutDot(color: CurveMetric.temperature.color(scheme), label: String(format: "温度 %.1f °C", machine.telemetry.brewTempC))
             }
             if let startError {
@@ -1270,7 +1270,7 @@ struct ExtractionRunningView: View {
         return HStack(spacing: 0) {
             handStatCell(label: "手滑计时", value: timeStr, color: Theme.studioInk(scheme))
             handStatCell(label: "实测压力 bar", value: String(format: "%.1f", t.pressureBar), color: Theme.pressureBlue)
-            handStatCell(label: "流速 ml/s", value: String(format: "%.1f", model.currentDisplayFlowMlS()), color: Theme.readyGreen)
+            handStatCell(label: model.isCurrentFlowScaleMeasured() ? "秤流速 ml/s" : "泵流量 ml/s", value: String(format: "%.1f", model.currentDisplayFlowMlS()), color: Theme.readyGreen)
             handStatCell(label: "秤重 g", value: weightDisplay, color: Theme.studioInk(scheme))
         }
         .padding(.vertical, 7)
@@ -1281,7 +1281,7 @@ struct ExtractionRunningView: View {
 
     private func handStatCell(label: String, value: String, color: Color) -> some View {
         VStack(spacing: 2) {
-            Text(label).font(.system(size: 9.5)).foregroundColor(Theme.studioMuted(scheme))
+            Text(label).font(.system(size: 9.5)).foregroundColor(Theme.studioMuted(scheme)).lineLimit(1).minimumScaleFactor(0.85)
             Text(value).font(.system(size: 15, weight: .bold, design: .rounded).monospacedDigit()).foregroundColor(color).lineLimit(1).minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity)
@@ -1512,9 +1512,16 @@ struct ExtractionRunningView: View {
                     ? String(format: "限流保护中（上限 %.1f ml/s）：正常推滑控制压力，超流才自动收压。", machine.freeFlowLimitMlS)
                     : String(format: "限压保护中（上限 %.1f bar）：正常推滑控制流量，超压才自动收流。", machine.freePressureLimitBar)
             }
-            return isHandActive
-                ? (machine.capabilities.supportsFlowControl ? "按住滑轨拖动实时变压/变流，松手保持当前设定目标。" : "按住滑轨拖动实时变压，松手保持当前设定压力。")
-                : (isCurveRunning ? "按住滑轨推动即可实时接管，压力随手位置线性变化。" : "从 0 向右推滑轨压力随手实时线性上升，左推降压，停在哪保持哪。")
+            if isHandActive {
+                if mode == .flow && machine.capabilities.supportsFlowControl {
+                    return "目标为泵端流量设定(ml/s)，实测处为杯口秤流速参考；推滑轨实时变流，松手保持。"
+                }
+                return machine.capabilities.supportsFlowControl ? "按住滑轨拖动实时变压/变流，松手保持当前设定目标。" : "按住滑轨拖动实时变压，松手保持当前设定压力。"
+            }
+            if mode == .flow && !isCurveRunning && machine.capabilities.supportsFlowControl {
+                return "从 0 向右推滑轨设定流量目标（泵端 ml/s），实测处显示杯口秤流速作参考。"
+            }
+            return isCurveRunning ? "按住滑轨推动即可实时接管，压力随手位置线性变化。" : "从 0 向右推滑轨压力随手实时线性上升，左推降压，停在哪保持哪。"
         }()
 
         return VStack(alignment: .leading, spacing: compact ? 6 : 9) {
@@ -1564,10 +1571,12 @@ struct ExtractionRunningView: View {
                     .foregroundColor(Theme.studioMuted(scheme))
                 Spacer(minLength: 4)
                 VStack(alignment: .trailing, spacing: 1) {
-                    Text("实测 \(String(format: "%.1f", measuredVal)) \(unit)")
+                    Text(mode == .pressure
+                         ? "实测 \(String(format: "%.1f", measuredVal)) bar"
+                         : "\(model.isCurrentFlowScaleMeasured() ? "秤流速" : "泵流量") \(String(format: "%.1f", measuredVal)) ml/s")
                         .font(.system(size: compact ? 10.5 : 12, weight: .semibold).monospacedDigit())
                         .foregroundColor(Theme.pressureBlue)
-                    Text("\(mode == .pressure ? "流速" : "压力") \(String(format: "%.1f", secondaryVal)) \(secondaryUnit)")
+                    Text("\(mode == .pressure ? (model.isCurrentFlowScaleMeasured() ? "秤流速" : "泵流量") : "压力") \(String(format: "%.1f", secondaryVal)) \(secondaryUnit)")
                         .font(.system(size: compact ? 9.5 : 10).monospacedDigit())
                         .foregroundColor(Theme.studioMuted(scheme))
                 }

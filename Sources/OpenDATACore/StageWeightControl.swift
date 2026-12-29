@@ -355,6 +355,67 @@ public enum ScaleFlowReference {
     }
 }
 
+/// 机身桥接电子秤在线状态判定器（纯值类型，供单测覆盖所有边界）：
+/// 目标只有一个——只要秤真的在称重/在线，对外流速、变流参考与曲线流量就始终用秤的出液流速；
+/// 绝不因为去皮净重为 0、秤名推送迟到或寄存器单拍归零而中途偷偷回退成「机器泵流量」。
+public struct BridgeScalePresenceTracker: Equatable {
+    public private(set) var lastActivityAt: TimeInterval?
+    public private(set) var lastWeightG: Double = 0
+    public private(set) var hasLastWeightSample = false
+    /// 活动锁存保持窗口（秒）：最后一次见到明确秤活动后，窗口内持续认定为有秤。
+    public var latchHoldSeconds: TimeInterval
+
+    public init(latchHoldSeconds: TimeInterval = 15.0) {
+        self.latchHoldSeconds = latchHoldSeconds
+    }
+
+    public mutating func reset() {
+        lastActivityAt = nil
+        lastWeightG = 0
+        hasLastWeightSample = false
+    }
+
+    /// 更新并返回当前是否认定桥接秤在线：
+    /// 1. FF55 明确上报 connectedScaleName：在线；
+    /// 2. 寄存器 1423 秤重量速率 weightRateG > 0.08：在线（机器泵流量不写这个秤专属寄存器）；
+    /// 3. 新鲜遥测秤重 > 5.0g（秤上放着杯/咖啡液，绝非无秤时的 0.1g 零点残漂）：在线；
+    /// 4. 相邻两次秤重变化 ≥ 0.3g（重量在动态增减，证明秤正在工作）：在线；
+    /// 5. 以上任一活动发生过后的 latchHoldSeconds 内（即使刚去皮变 0g、或 1423 暂时为 0）：仍在线，保证变流中途不跳成泵流量。
+    @discardableResult
+    public mutating func update(connectedScaleName: String?,
+                                telemetryFresh: Bool,
+                                weightG: Double,
+                                weightRateG: Double,
+                                now: TimeInterval) -> Bool {
+        let cleanName = (connectedScaleName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let namePresent = !cleanName.isEmpty
+
+        if telemetryFresh {
+            let rateActivity = weightRateG.isFinite && weightRateG > 0.08
+            let weightActivity = weightG.isFinite && weightG > 5.0
+            var dynamicActivity = false
+            if hasLastWeightSample, weightG.isFinite {
+                let delta = abs(weightG - lastWeightG)
+                if delta >= 0.3 && (weightG > 0.05 || lastWeightG > 0.05) {
+                    dynamicActivity = true
+                }
+            }
+            if namePresent || rateActivity || weightActivity || dynamicActivity {
+                lastActivityAt = now
+            }
+            lastWeightG = weightG
+            hasLastWeightSample = true
+        } else if namePresent {
+            // 遥测短暂卡住但机身明确上报秤名：视为活动证据（流量侧仍会因 bridgeTelemetryFresh=false 返回 0，不用泵流量冒充）
+            lastActivityAt = now
+        }
+
+        if namePresent { return true }
+        if let t = lastActivityAt, now >= t, now - t <= latchHoldSeconds { return true }
+        return false
+    }
+}
+
 // MARK: - 萃取工作台运行态同步策略（纯函数，防止自由锁自锁与残压复活）
 
 public enum BrewSessionSyncPolicy {
