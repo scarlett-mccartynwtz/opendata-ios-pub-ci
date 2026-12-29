@@ -60,7 +60,7 @@ public enum InputSafety {
     public static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
         let ab = Array(a.utf8)
         let bb = Array(b.utf8)
-        var diff: UInt = ab.count ^ bb.count
+        var diff: UInt = UInt(ab.count ^ bb.count)
         let n = Swift.max(ab.count, bb.count)
         guard n > 0 else { return true }
         for i in 0..<n {
