@@ -117,7 +117,7 @@ final class V0112LITAComprehensiveFixTests: XCTestCase {
         // Legacy 数据段写入与回读 1:1 同源；reg 87 按协议刻意不做 FC03 强回读校验（FC06 写回显已确认）
         for w in noScalePlan.writes where w.address != WDG.profileModeRegister {
             XCTAssertTrue(noScalePlan.readback.contains(where: { $0.address == w.address && $0.expected == w.values }), "数据写入块 \(w.address) 的回读校验值必须与写入值一致")
-        )
+        }
         XCTAssertTrue(noScalePlan.readback.contains(where: { $0.address == noScalePlan.base && $0.expected == [1, 1, 1, 1, 76, 0, 0] }))
 
         // 有新鲜秤：保险丝加大到 92mL 让位给 App 按秤重提前停（35.6g 停），不再被 41mL 机身泵水抢先切泵
