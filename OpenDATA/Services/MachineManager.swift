@@ -2135,11 +2135,13 @@ final class MachineManager: ObservableObject {
 
         case .freeVariable:
             // 对齐 GeeFlow：写零后不做多余中间状态读取，直接点动 157 退出；最后统一刷新确认退出结果。
-            for _ in 0..<2 {
+            for attempt in 0..<2 {
                 do {
                     try await writeBlock(WDG.regFreeVarTargetBase, values: [0, 0])
                     break
-                } catch { }
+                } catch {
+                    log("自由模式归零写入失败（第 \(attempt + 1) 次）：\(error.localizedDescription)")
+                }
             }
             liveFreeLastSentValues = [0, 0]
             do {

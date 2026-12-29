@@ -150,10 +150,25 @@ final class LocalMCPServer: ObservableObject {
                 headers[k] = v
             }
         }
-        let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+        if let te = headers["transfer-encoding"]?.lowercased(), te.contains("chunked") {
+            sendAndClose(connection: conn, id: id, status: 400, text: "Bad Request", data: Data()); return true
+        }
+        let maxBodyBytes = 2_000_000
+        let contentLength: Int
+        if let rawCL = headers["content-length"] {
+            guard let parsed = Int(rawCL), parsed >= 0 else {
+                sendAndClose(connection: conn, id: id, status: 400, text: "Bad Request", data: Data()); return true
+            }
+            guard parsed <= maxBodyBytes else {
+                sendAndClose(connection: conn, id: id, status: 413, text: "Payload Too Large", data: Data()); return true
+            }
+            contentLength = parsed
+        } else {
+            contentLength = 0
+        }
         let bodyStart = range.upperBound
-        let expectedTotal = bodyStart + max(0, contentLength)
-        guard buffer.count >= expectedTotal else { return false }
+        guard buffer.count - bodyStart >= contentLength else { return false }
+        let expectedTotal = bodyStart + contentLength
         let body = contentLength > 0 ? buffer.subdata(in: bodyStart..<expectedTotal) : Data()
         if buffer.count > expectedTotal { buffer = buffer.subdata(in: expectedTotal..<buffer.count) } else { buffer = Data() }
         buffers[id] = buffer
@@ -223,7 +238,14 @@ final class LocalMCPServer: ObservableObject {
             let params = request.params
             let name = params["name"]?.stringValue ?? ""
             let allowedNames = toolsProvider?().compactMap { $0["name"] as? String }
-            if allowedNames == nil && !OpenDATAITools.specs.contains(where: { $0.name == name }) {
+            let isAllowed: Bool
+            if let allowedNames {
+                isAllowed = allowedNames.contains(name)
+            } else {
+                // 兜底同样查 Open MCP 自身的 23 个工具描述，不用 App 内 AI 对话的 OpenDATAITools.specs（两套不同工具表）
+                isAllowed = OHToolSchemas.mcpDescriptors().contains { ($0["name"] as? String) == name }
+            }
+            if !isAllowed {
                 sendJSONData(connection: conn, id: id, status: 200, data: MCPProtocolCodec.success(id: request.id ?? .null, result: MCPProtocolCodec.toolResult(.object(["error": .string("未知工具 \(name)")]), isError: true)))
                 return
             }
@@ -287,11 +309,15 @@ final class LocalMCPServer: ObservableObject {
         var current = interfaces
         while let ptr = current {
             let interface = ptr.pointee
-            let family = Int32(interface.ifa_addr.pointee.sa_family)
-            if family == AF_INET {
-                let name = String(cString: interface.ifa_name)
+            guard let ifaAddr = interface.ifa_addr else {
+                current = interface.ifa_next
+                continue
+            }
+            let family = Int32(ifaAddr.pointee.sa_family)
+            if family == AF_INET, let ifaName = interface.ifa_name {
+                let name = String(cString: ifaName)
                 if name == "en0" || name.hasPrefix("en") {
-                    var addr = interface.ifa_addr.pointee
+                    var addr = ifaAddr.pointee
                     var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
                     if getnameinfo(&addr, socklen_t(MemoryLayout<sockaddr_in>.size), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
                         let s = String(cString: host)

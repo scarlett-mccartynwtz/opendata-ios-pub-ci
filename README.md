@@ -1,4 +1,17 @@
-# OpenDATA 温豆季联合版（v0.10.10）
+# OpenDATA 温豆季联合版（v0.10.11）
+
+## v0.10.11 工程安全加固与代码审查修订（完整保留 v0.10.10 秤流速修复与全部功能）
+
+本版合入外部代码审查补丁并补正其中一处兜底逻辑，不涉及任何 UI 骨架、萃取控制协议或变流/变压策略改动：
+
+1. **电子秤采样去重（`AppModel`）**：`sampleScaleFlowState()` 同一拍只计算一次桥接秤在线判定（`isBridgeScalePresent()`），通过私有重载 `currentScaleSnapshot(bridgePresent:)` 复用结果，避免在同一采样周期内重复更新 `BridgeScalePresenceTracker` 状态机；行为与 v0.10.10 完全一致。
+2. **局域网 Open MCP 加固（`LocalMCPServer`）**：
+   - HTTP 请求体解析：拒绝 `Transfer-Encoding: chunked`（旧版不支持 chunked 会把分块字节残留进缓冲区污染后续请求）；`Content-Length` 必须为 `0...2_000_000` 的非负整数，非法返回 400、超限返回 413——消除旧版 `bodyStart + contentLength` 在超大数值下 **Int 溢出闪退** 和负数长度解析错位的隐患。
+   - `tools/call` 工具白名单修复：旧代码 `allowedNames == nil` 恒为 false 导致该层校验从未生效；现当 `toolsProvider` 存在时严格检查当前对外暴露的 23 个 MCP 工具（与 `executeMCPTool` 的 23 个 switch 分支逐一核对一致），**并修正补丁的兜底分支**：当 `toolsProvider` 为空时也查 Open MCP 自身的 `OHToolSchemas.mcpDescriptors()`，而不是 App 内 AI 对话专用的 `OpenDATAITools.specs`（7 个工具，与 Open MCP 是两套表）。`executeMCPTool` 原有的 Scope 授权拦截与「AI 不可启停萃取/改加热」底线不变。
+   - `getifaddrs` 网卡枚举增加 `ifa_addr` / `ifa_name` 空指针保护，避免特殊 VPN/隧道接口导致崩溃。
+3. **防御性细节**：`PourOverSEQ` 配方导入 URL 强解包改为 `guard let` 抛出 `invalidLink`；`MachineManager` 自由模式退出写 `1419=[0,0]` 失败增加诊断日志；`SettingsView` 版本兜底字符串同步为当前版本。
+
+---
 
 ## v0.10.10 变流流量源修复：恢复 v0.10.6 的秤出液流速参考，彻底分开「秤流量」与「机器泵流量」（含 v0.10.9 / v0.10.8 全部功能）
 

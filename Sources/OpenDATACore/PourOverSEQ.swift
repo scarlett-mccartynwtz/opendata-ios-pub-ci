@@ -276,7 +276,8 @@ public enum XBloomImporter {
             shareTarget = try await resolveCollective(communityRecipeId: cid)
         }
         guard case .shareId(let shareId, _) = shareTarget else { throw XBloomImportError.invalidLink }
-        var req = URLRequest(url: URL(string: shareTarget.recipeDetailEndpoint)!)
+        guard let detailURL = URL(string: shareTarget.recipeDetailEndpoint) else { throw XBloomImportError.invalidLink }
+        var req = URLRequest(url: detailURL)
         req.httpMethod = "POST"
         req.timeoutInterval = 10
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -295,7 +296,8 @@ public enum XBloomImporter {
     }
 
     private static func resolveCollective(communityRecipeId: Int64) async throws -> XBloomLinkTarget {
-        var req = URLRequest(url: URL(string: collectiveEndpoint)!)
+        guard let endpointURL = URL(string: collectiveEndpoint) else { throw XBloomImportError.invalidLink }
+        var req = URLRequest(url: endpointURL)
         req.httpMethod = "POST"
         req.timeoutInterval = 10
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")

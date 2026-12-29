@@ -496,14 +496,18 @@ final class AppModel: ObservableObject {
 
     /// 统一电子秤快照：直连秤优先（查新鲜度 1.5s），否则机身桥接秤（需真实在线且遥测新鲜），与闭环判定一致。
     func currentScaleSnapshot() -> (hasFresh: Bool, age: Double, weight: Double, canTare: Bool) {
+        let hasBridge = !scale.isConnected && (isBridgeScalePresent() || machine.isMockMode)
+        return currentScaleSnapshot(bridgePresent: hasBridge)
+    }
+
+    private func currentScaleSnapshot(bridgePresent: Bool) -> (hasFresh: Bool, age: Double, weight: Double, canTare: Bool) {
         if scale.isConnected {
             let age = scale.sampleAgeSeconds
             let fresh = age.isFinite && age >= 0 && age <= 1.5
             return (fresh, age, scale.weightG, true)
         }
-        let m = machine
-        let hasScaleSignal = isBridgeScalePresent() || m.isMockMode
-        if hasScaleSignal {
+        if bridgePresent {
+            let m = machine
             let age = m.telemetryAgeSeconds
             let fresh = m.isConnected && age.isFinite && age >= 0 && age <= 1.5
             return (fresh, age, rawBridgeWeightG(), false)
@@ -515,13 +519,13 @@ final class AppModel: ObservableObject {
 
     private func sampleScaleFlowState() -> (flowMlS: Double, isScaleFlow: Bool) {
         let nowT = Date().timeIntervalSince1970
-        let s = currentScaleSnapshot()
+        let m = machine
+        let hasBridge = !scale.isConnected && (isBridgeScalePresent() || m.isMockMode)
+        let s = currentScaleSnapshot(bridgePresent: hasBridge)
         if s.hasFresh, nowT - lastScaleFlowSampleAtS >= 0.06 {
             lastScaleFlowSampleAtS = nowT
             scaleFlowEstimator.addSample(time: nowT, weightG: s.weight)
         }
-        let m = machine
-        let hasBridge = !scale.isConnected && (isBridgeScalePresent() || m.isMockMode)
         let pumpFallback = m.estimatedFlowMlS > 0.05 ? m.estimatedFlowMlS : m.telemetry.flowMlS
         return ScaleFlowReference.resolve(
             directConnected: scale.isConnected,
