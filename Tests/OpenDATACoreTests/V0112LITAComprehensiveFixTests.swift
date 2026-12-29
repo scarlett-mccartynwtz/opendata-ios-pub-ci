@@ -110,16 +110,18 @@ final class V0112LITAComprehensiveFixTests: XCTestCase {
 
         // 曲线 buildPlan：LITA 无秤默认 litaScaleAssisted=false → 76mL 写入 values[4]，表头仍为水量模式 1 + reg87=2
         let p = makeWeightProfile(g: 36)
-        let noScalePlan = try ProfileCompiler.buildPlan(profile: p, format: .packed, isLita: true)
+        let noScalePlan = try ProfileCompiler.buildPlan(profile: p, format: .legacy, isLita: true)
         XCTAssertEqual(noScalePlan.writes.first?.values, [1, 1, 1, 1, 76, 0, 0])
         XCTAssertEqual(noScalePlan.writes.last?.address, WDG.profileModeRegister)
         XCTAssertEqual(noScalePlan.writes.last?.values, [2])
-        for w in noScalePlan.writes {
-            XCTAssertTrue(noScalePlan.readback.contains(where: { rb in w.address >= rb.address && w.address + w.values.count <= rb.address + rb.expected.count }), "每个写入块均应有覆盖它的回读校验块")
-        }
+        // Legacy 数据段写入与回读 1:1 同源；reg 87 按协议刻意不做 FC03 强回读校验（FC06 写回显已确认）
+        for w in noScalePlan.writes where w.address != WDG.profileModeRegister {
+            XCTAssertTrue(noScalePlan.readback.contains(where: { $0.address == w.address && $0.expected == w.values }), "数据写入块 \(w.address) 的回读校验值必须与写入值一致")
+        )
+        XCTAssertTrue(noScalePlan.readback.contains(where: { $0.address == noScalePlan.base && $0.expected == [1, 1, 1, 1, 76, 0, 0] }))
 
         // 有新鲜秤：保险丝加大到 92mL 让位给 App 按秤重提前停（35.6g 停），不再被 41mL 机身泵水抢先切泵
-        let scalePlan = try ProfileCompiler.buildPlan(profile: p, format: .packed, isLita: true, litaScaleAssisted: true, litaDoseG: 20)
+        let scalePlan = try ProfileCompiler.buildPlan(profile: p, format: .legacy, isLita: true, litaScaleAssisted: true, litaDoseG: 20)
         XCTAssertEqual(scalePlan.writes.first?.values[4], 92)
         // 无秤小杯量也不低于最小下限 40mL
         let tiny = LITAControlPolicy.curveWeightFuseMl(forWeightG: 10, scaleAssisted: false, doseG: 12)
@@ -127,12 +129,12 @@ final class V0112LITAComprehensiveFixTests: XCTestCase {
 
         // M 档（finishKind=.volume）泵水量保险丝保持原公式，v0.10.9 真机出水成果零回归
         let mp = LITAControlPolicy.manualPressureProfile(timeS: 15, pressureBar: 9.0, brewTempC: 93)
-        let mpPlan = try ProfileCompiler.buildPlan(profile: mp, format: .packed, isLita: true, litaScaleAssisted: true, litaDoseG: 20)
+        let mpPlan = try ProfileCompiler.buildPlan(profile: mp, format: .legacy, isLita: true, litaScaleAssisted: true, litaDoseG: 20)
         XCTAssertEqual(mpPlan.writes[0].values[4], Int(mp.finishValue.rounded()))
         XCTAssertEqual(mpPlan.writes[0].values[0], 1)
 
         // DATA-S 原称重模式表头完全不变
-        let dsPlan = try ProfileCompiler.buildPlan(profile: p, format: .packed, isLita: false, litaScaleAssisted: true, litaDoseG: 20)
+        let dsPlan = try ProfileCompiler.buildPlan(profile: p, format: .legacy, isLita: false, litaScaleAssisted: true, litaDoseG: 20)
         XCTAssertEqual(dsPlan.writes.first?.values[0], 0)
         XCTAssertEqual(dsPlan.writes.first?.values[4], 0)
         XCTAssertEqual(dsPlan.writes.first?.values[5], 36)
