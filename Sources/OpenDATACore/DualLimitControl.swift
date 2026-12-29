@@ -257,7 +257,8 @@ public enum DualCurveRouter {
     public static func plan(for profile: BrewProfile, supportsFlowControl: Bool = true, supportsLiveFreeSession: Bool = true) -> CurveExecutionPlan {
         guard isNormalStageProfile(profile) else { return .nativeSingle }
         let hasLimit = profile.stages.contains { stageHasLimit($0) }
-        guard hasLimit else { return .nativeSingle }
+        let hasStageWeight = profile.hasStageWeightLimits
+        guard hasLimit || hasStageWeight else { return .nativeSingle }
         // LITA 不支持 1419 实时自由会话外环：限幅不启动 App 托管，回落为机身原生分段执行。
         guard supportsLiveFreeSession else { return .nativeMixedLimitsIgnored }
 
@@ -272,8 +273,14 @@ public enum DualCurveRouter {
     }
 
     /// 短标签（用于曲线库卡片角标/详情顶部横幅）
-    public static func executionBadge(_ plan: CurveExecutionPlan, supportsLiveFreeSession: Bool = true) -> (text: String, detail: String)? {
+    public static func executionBadge(_ plan: CurveExecutionPlan, supportsLiveFreeSession: Bool = true, hasStageWeights: Bool = false) -> (text: String, detail: String)? {
         if !supportsLiveFreeSession, case .nativeMixedLimitsIgnored = plan { return nil }
+        if hasStageWeights, case .hostLimited = plan {
+            return ("App 托管 · 阶段液重跳段", "每段达到设定时间或本段秤液重目标（先到为准）即推进下一段参数，末段完成后自动停泵；流量参考优先用电子秤实测流速。需保持蓝牙与电子秤连接。")
+        }
+        if hasStageWeights, case .nativeMixedLimitsIgnored = plan, supportsLiveFreeSession {
+            return ("阶段液重未生效 · 方向混排", "已填本段液重目标，但各段压力/流量主控方向不一致；请在编辑器统一为全压力或全流量主控后再运行。")
+        }
         switch plan {
         case .nativeSingle:
             return nil

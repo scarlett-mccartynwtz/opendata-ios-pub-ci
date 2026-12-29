@@ -64,7 +64,7 @@ public enum FreehandLiveLogic {
         }
         if effectiveErrorCode != 0 { return "存在缺水或故障报警（码 \(effectiveErrorCode)），请先处理后再萃取" }
         if !brewBoilerEnabled && !isMockMode { return "冲泡锅炉未开启，请先开启锅炉并等温度达标" }
-        if !isMockMode && status == .idle && pressureBar > 1.5 { return "机身残压偏高（\(String(format: "%.1f", pressureBar)) bar），请稍候泄压后再启动" }
+        if status == .idle, let pBlock = BrewSafetyPolicy.residualPressureBlocker(pressureBar: pressureBar, isMockMode: isMockMode) { return pBlock }
         if autoStopEnabled && !hasFreshScale {
             return "已开启「到液重自动停萃」，但未检测到新鲜电子秤读数；请连接电子秤或关闭自动停萃"
         }

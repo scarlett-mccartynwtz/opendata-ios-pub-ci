@@ -17,7 +17,12 @@ struct ScaleView: View {
     }
 
     private var liveFlowText: String {
-        let f = useDirect ? scale.flowMlS : machine.telemetry.flowMlS
+        let f: Double
+        if useDirect {
+            f = (scale.sampleAgeSeconds.isFinite && scale.sampleAgeSeconds <= 1.5) ? max(0, scale.flowMlS) : 0
+        } else {
+            f = model.currentDisplayFlowMlS()
+        }
         return String(format: "%.2f", f)
     }
 

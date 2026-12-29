@@ -63,6 +63,7 @@ final class MachineManager: ObservableObject {
     private var litaIdleClearTicks: Int = 0
     /// LITA 自由会话期间连续读到 .idle 的拍数（防止 1–2 拍状态位抖动误清 litaFreeSessionLive 导致滑杆被吞；连续 6 拍才认定机身自停）。
     private var litaSessionIdleStopTicks: Int = 0
+    private var litaIdleFirstShotClockS: Double? = nil
     /// 最近一次 LITA 状态线圈原始字节（用于启动失败诊断回传）。
     private(set) var lastLITACoilDebug: String = "A:-- B:--"
     /// LITA 最近一次启动失败的精简诊断串（供报错文案附加，方便真机截图一次定位）。
@@ -187,9 +188,13 @@ final class MachineManager: ObservableObject {
     @Published private(set) var hostCurveDesiredMain: Double = 0
     @Published private(set) var hostCurveCommandedMain: Double = 0
     @Published private(set) var hostCurveActiveLimit: Double = 0
+    @Published private(set) var hostCurveActiveStageIndex: Int = 0
+    @Published private(set) var hostCurveStageYieldG: Double = 0
+    @Published private(set) var hostCurveStagePumpElapsedS: Double = 0
     @Published private(set) var hostCurveStatusNote: String = ""
 
     var isHostCurveActive: Bool { activeHostProfile != nil }
+
     var onDualLimitSafetyStop: ((String) -> Void)?
     var scaleSnapshotProvider: (() -> (hasFresh: Bool, weightG: Double))?
     var preDripCompensationProvider: (() -> Double)?
@@ -289,10 +294,11 @@ final class MachineManager: ObservableObject {
     }
 
     var isBrewingLikeState: Bool {
-        if isFreeModeTransitioning { return true }
+        // 残压（热膨胀保压 / 传感器零漂）绝不等于正在萃取：只看运行状态线圈、切维度过渡或 App 托管激活
+        if isFreeModeTransitioning || isHostCurveActive { return true }
         switch runStatus {
         case .profile, .manual, .freeVariable: return true
-        default: return telemetry.pressureBar > 1.0
+        default: return false
         }
     }
 
@@ -479,6 +485,7 @@ final class MachineManager: ObservableObject {
         litaFreeSessionLive = false
         litaIdleClearTicks = 0
         litaSessionIdleStopTicks = 0
+        litaIdleFirstShotClockS = nil
         if !isMockMode { connectedDeviceName = "未连接咖啡机" }
     }
 
@@ -758,19 +765,31 @@ final class MachineManager: ObservableObject {
         let s = try await readRunStatusWithFallback(isBackgroundPoll: isBackgroundPoll)
         runStatus = s
         if usesLITAStageProtocol {
-            // LITA：自由会话位由 157 沿触发、由机内 60s 计时或物理按键管理，部分固件线圈位返回稀疏；
-            // 绝不能连续 1–2 拍 idle 就清 litaFreeSessionLive（否则 updateFreeVariableTarget 会把后续滑杆 1419 全部静默吞掉）。
-            // 只有显式停止/失败回滚/断连，或连续 6 拍均报 .idle 才认定机身已自停并清除。
+            // LITA：自由会话位由 157 沿触发、由机内计时或物理按键管理。为防止单拍线圈抖动吞滑杆，同时保证机身真停时及时停萃：
+            // 结合 1405 机内计时器（0.1s 单位）判定：连续 2 拍 .idle 且 1405 计时器停走（差值 ≤0.05s）才认定机身已自停并清除；
+            // 若计时器仍在走，说明泵还在抽（只是状态位抖动），刷新时钟基准保持会话不清。清洗/水流态也立即清除。
             if s == .freeVariable || s == .profile || s == .manual {
                 litaSessionIdleStopTicks = 0
+                litaIdleFirstShotClockS = nil
+            } else if s == .cleaning || s == .waterFlow {
+                litaFreeSessionLive = false
+                litaSessionIdleStopTicks = 0
+                litaIdleFirstShotClockS = nil
             } else if s == .idle && litaFreeSessionLive {
+                if litaSessionIdleStopTicks == 0 { litaIdleFirstShotClockS = telemetry.elapsedSeconds }
                 litaSessionIdleStopTicks += 1
-                if litaSessionIdleStopTicks >= 6 {
+                let baseClock = litaIdleFirstShotClockS ?? telemetry.elapsedSeconds
+                if (telemetry.elapsedSeconds - baseClock) > 0.05 {
+                    litaIdleFirstShotClockS = telemetry.elapsedSeconds
+                    litaSessionIdleStopTicks = 1
+                } else if litaSessionIdleStopTicks >= 2 {
                     litaFreeSessionLive = false
                     litaSessionIdleStopTicks = 0
+                    litaIdleFirstShotClockS = nil
                 }
             } else {
                 litaSessionIdleStopTicks = 0
+                litaIdleFirstShotClockS = nil
             }
             return s
         }
@@ -1020,7 +1039,7 @@ final class MachineManager: ObservableObject {
                     if idleQueue {
                         _ = try? await self.refreshStatusNow(isBackgroundPoll: true)
                         self.lastHostStatusRefreshAt = Date()
-                    } else if hostActive && now.timeIntervalSince(self.lastHostStatusRefreshAt) >= 0.75 {
+                    } else if (hostActive || manualLimActive || self.litaFreeSessionLive || self.runStatus == .freeVariable || self.runStatus == .profile || self.runStatus == .manual) && now.timeIntervalSince(self.lastHostStatusRefreshAt) >= 0.65 {
                         _ = try? await self.refreshStatusNow(isBackgroundPoll: true)
                         self.lastHostStatusRefreshAt = Date()
                     }
@@ -1219,6 +1238,7 @@ final class MachineManager: ObservableObject {
             }
             litaFreeSessionLive = false
             litaSessionIdleStopTicks = 0
+            litaIdleFirstShotClockS = nil
             try await writeSingleFC10(WDG.regManualBrewTime, value: preset.timeRaw)
             try await writeSingleFC10(WDG.regManualBrewPressure, value: preset.pressureRaw)
             if let rt = try? await readSingleRegister(WDG.regManualBrewTime, timeout: 0.6),
@@ -1246,6 +1266,7 @@ final class MachineManager: ObservableObject {
             litaLastPumpChannel = WDG.coilManualToggle
             litaFreeSessionLive = false
             litaSessionIdleStopTicks = 0
+            litaIdleFirstShotClockS = nil
             config.manualBrewTimeS = timeS
             config.manualBrewPressureBar = pressureBar
             log("LITA 原生 M 档手动定压已启动：\(timeS)s / \(String(format: "%.1f", pressureBar)) bar（reg 17/19 + coil 154）")
@@ -1776,6 +1797,7 @@ final class MachineManager: ObservableObject {
             }
             litaFreeSessionLive = false
             litaSessionIdleStopTicks = 0
+            litaIdleFirstShotClockS = nil
             litaLastPumpChannel = 150
             log("LITA 停泵已确认（按实时状态/启动通道选停止线圈，机身已退出运行态）")
         case .cleaning:
@@ -1783,6 +1805,7 @@ final class MachineManager: ObservableObject {
             _ = try? await refreshStatusNow()
             litaFreeSessionLive = false
             litaSessionIdleStopTicks = 0
+            litaIdleFirstShotClockS = nil
             log("已发送 LITA 清洁停止脉冲（155）")
         case .idle:
             if litaFreeSessionLive {
@@ -1797,6 +1820,7 @@ final class MachineManager: ObservableObject {
                     if !(await litaShotClockStillRunning()) {
                         litaFreeSessionLive = false
                         litaSessionIdleStopTicks = 0
+                        litaIdleFirstShotClockS = nil
                         litaLastPumpChannel = 150
                         log("LITA 自由会话已通过 157 短脉冲关闭（1405 计时器停走确认，第 \(pass + 1) 次）")
                         return
@@ -1809,6 +1833,7 @@ final class MachineManager: ObservableObject {
             }
             litaFreeSessionLive = false
             litaSessionIdleStopTicks = 0
+            litaIdleFirstShotClockS = nil
             log("LITA 停止请求到达时已是待机且机内计时未走，未发送脉冲（防误开泵）")
         default:
             log("LITA 停止请求：机身处于「\(s.label)」，未盲目发送 toggle 脉冲")
@@ -1874,6 +1899,7 @@ final class MachineManager: ObservableObject {
         log("LITA \(reason)：开始安全回滚检查")
         litaFreeSessionLive = false
         litaSessionIdleStopTicks = 0
+        litaIdleFirstShotClockS = nil
         // 自由会话目标先尝试清零（只写 1419 不是 toggle，不会启动待机泵）
         try? await writeBlock(WDG.regFreeVarTargetBase, values: [0, 0])
         var st: MachineRunStatus = .unknown
@@ -1921,6 +1947,7 @@ final class MachineManager: ObservableObject {
             try? await writeSingle(WDG.profileModeRegister, value: lastLITAModeWord)
             litaFreeSessionLive = false
             litaSessionIdleStopTicks = 0
+            litaIdleFirstShotClockS = nil
         }
 
         let baseTelemetry = try? await readTelemetryNow()
@@ -1968,6 +1995,7 @@ final class MachineManager: ObservableObject {
                 // 进入启动宽限期（参考 exact-extract freeRunStartGrace）：握手未完成也开放 1419 实时目标下发
                 litaFreeSessionLive = true
                 litaSessionIdleStopTicks = 0
+                litaIdleFirstShotClockS = nil
                 freeSessionMode = mode
 
                 try? await writeBlock(WDG.regFreeVarTargetBase, values: [0, 0])
@@ -2009,6 +2037,7 @@ final class MachineManager: ObservableObject {
                     if confirmed {
                         litaFreeSessionLive = true
                         litaSessionIdleStopTicks = 0
+                        litaIdleFirstShotClockS = nil
                         litaLastPumpChannel = WDG.coilFreeVarToggle
                         freeSessionMode = mode
                         lastLITAStartDiagnostics = ""
@@ -2138,8 +2167,10 @@ final class MachineManager: ObservableObject {
                        finishOverride: (kind: FinishKind, value: Double)? = nil) async throws -> Bool {
         if !isBinding { litaFreeSessionLive = false }
         litaSessionIdleStopTicks = 0
-        if isBinding, DualCurveRouter.plan(for: profile, supportsFlowControl: capabilities.supportsFlowControl, supportsLiveFreeSession: supportsLiveFreeSession).usesHostExecution {
-            throw ModbusProtocolError.invalidArgument("含限幅的托管曲线需由 App 实时执行，不能绑定到机身按键离线运行（机身按键只执行机身寄存器段表，不含 App 限幅）。如需绑定按键，请把各段非主控值设为 0 另存为纯单目标曲线。")
+        litaIdleFirstShotClockS = nil
+        let uploadPlan = DualCurveRouter.plan(for: profile, supportsFlowControl: capabilities.supportsFlowControl, supportsLiveFreeSession: supportsLiveFreeSession)
+        if isBinding, profile.hasStageWeightLimits || uploadPlan.usesHostExecution {
+            throw ModbusProtocolError.invalidArgument("含限幅或本段液重目标的曲线需由 App 实时执行，不能绑定到机身按键离线运行（机身按键只执行机身寄存器段表，不含 App 限幅与阶段液重跳段）。如需绑定按键，请把各段限幅与液重目标清 0 另存为纯定时曲线。")
         }
         if let blocker = capabilities.profileBlocker(profile) {
             throw ModbusProtocolError.invalidArgument(blocker)
@@ -2267,6 +2298,7 @@ final class MachineManager: ObservableObject {
 
         litaFreeSessionLive = false
         litaSessionIdleStopTicks = 0
+        litaIdleFirstShotClockS = nil
         lastLITAStartDiagnostics = ""
         let t0 = try? await readTelemetryNow()
         if let err = t0?.errorCode, err != 0 {
@@ -2328,6 +2360,14 @@ final class MachineManager: ObservableObject {
     func startProfileBrew(_ profile: BrewProfile) async throws {
         if !isMockMode, !config.brewBoilerEnabled {
             throw ModbusProtocolError.deviceNotReady("冲泡锅炉未开启，已阻止开泵冷萃；请先开启冲泡锅炉并等待水温达标")
+        }
+        if profile.hasStageWeightLimits {
+            guard supportsLiveFreeSession else {
+                throw ModbusProtocolError.deviceNotReady("「\(profile.name)」设置了本段液重跳段目标，需要 App 实时推进自由会话（1419 托管外环）；\(machineModel.displayName) 当前未开放该托管外环（支持机型：DATA-S）。可改用各段计时 + 整杯液重目标，或连接 DATA-S 运行。")
+            }
+            guard Set(profile.stages.map { $0.priority }).count == 1 else {
+                throw ModbusProtocolError.invalidArgument("「\(profile.name)」含本段液重目标，但各段压力/流量主控方向混排。请在曲线编辑器点「全流量主控」或「全压力主控」统一后再启动。")
+            }
         }
         let plan = DualCurveRouter.plan(for: profile, supportsFlowControl: capabilities.supportsFlowControl, supportsLiveFreeSession: supportsLiveFreeSession)
         if case .hostLimited(let primary) = plan {
@@ -2592,6 +2632,9 @@ final class MachineManager: ObservableObject {
         hostCurveDesiredMain = 0
         hostCurveCommandedMain = 0
         hostCurveActiveLimit = 0
+        hostCurveActiveStageIndex = 0
+        hostCurveStageYieldG = 0
+        hostCurveStagePumpElapsedS = 0
         hostCurveStatusNote = ""
         limitEngagedNow = false
     }
@@ -2756,8 +2799,11 @@ final class MachineManager: ObservableObject {
         let now = Date()
         uploadedWorkingProfile = profile
         lastUploadedProfileID = profile.id
-        lastUploadSummary = "App 托管曲线运行中：\(profile.name)（\(primaryMode == .pressure ? "定压限流" : "定流限压")，全程不切维度）"
-        log("启动托管曲线「\(profile.name)」：主控 \(primaryMode.label)，主目标曲线+限幅曲线实时下发，锁 \(primaryMode.label) 维度")
+        let modeLabel = primaryMode == .pressure ? "定压限流" : "定流限压"
+        lastUploadSummary = profile.hasStageWeightLimits
+            ? "App 托管阶段液重跳段运行中：\(profile.name)（\(modeLabel)，每段达时间或本段秤液重即跳下一段）"
+            : "App 托管曲线运行中：\(profile.name)（\(modeLabel)，全程不切维度）"
+        log("启动托管曲线「\(profile.name)」：主控 \(primaryMode.label)，含阶段液重目标=\(profile.hasStageWeightLimits)，锁 \(primaryMode.label) 维度")
 
         flowEstimator.reset()
         estimatedFlowMlS = 0
@@ -2766,6 +2812,9 @@ final class MachineManager: ObservableObject {
         hostCurveDesiredMain = HostedCurveTimeline.point(at: 0, stages: profile.stages, primaryMode: primaryMode).mainTarget
         hostCurveCommandedMain = 0
         hostCurveActiveLimit = 0
+        hostCurveActiveStageIndex = 0
+        hostCurveStageYieldG = 0
+        hostCurveStagePumpElapsedS = 0
         hostCurveStatusNote = "托管曲线启动，外环限幅就绪"
         limitEngagedNow = false
         lastHostStatusRefreshAt = now
@@ -2800,6 +2849,8 @@ final class MachineManager: ObservableObject {
         let baselineScaleW = scaleAtStart.hasFresh ? scaleAtStart.weightG : 0.0
         let preDrip = preDripCompensationProvider?() ?? 0.0
         let wallTimeout = HostedCurveTimeline.wallTimeoutSeconds(plannedWallDuration: profile.plannedWallDuration)
+        var weightStepper: StageWeightStepper? = profile.hasStageWeightLimits ? StageWeightStepper(stages: profile.stages, primaryMode: primaryMode, wallTimeoutS: wallTimeout) : nil
+        var lastStepTickAt: Date = startedAt
 
         func clearIfOwner() {
             self.clearHostCurvePublishedState()
@@ -2843,7 +2894,7 @@ final class MachineManager: ObservableObject {
             }
 
             // 2. 机身被实体键手动停止 / 自动退回待机：识别为自然结束，不盲目补发运行脉冲
-            if !isFreeModeTransitioning && activeStopTask == nil && t > 3.0 {
+            if !isFreeModeTransitioning && activeStopTask == nil && t > (profile.hasStageWeightLimits ? 1.5 : 3.0) {
                 if runStatus == .idle {
                     hostCurveGeneration &+= 1
                     clearIfOwner()
@@ -2864,29 +2915,58 @@ final class MachineManager: ObservableObject {
             prevRawVol = rawNow
             let netPumped = max(0, rawNow - startRawVolume + rawVolOffset)
 
-            // 4. 全局结束条件（与 GeeFlow global_goal 一致，优先于阶段时间结束）
+            // 4. 全局结束目标与阶段推进（有阶段液重目标时由 StageWeightStepper 统一处理「时间/本段秤液重先到先跳 + 末段停机」）
             let sSnap = scaleSnapshotProvider?() ?? (hasFresh: isMockMode || connectedScaleName != nil, weightG: telemetry.weight1415G)
             let netWeight = sSnap.hasFresh ? max(0, sSnap.weightG - baselineScaleW) : 0.0
-            if t >= 1.5 {
-                if profile.finishKind == .weight, profile.finishValue > 0, sSnap.hasFresh,
-                   netWeight >= max(5.0, profile.finishValue - preDrip) {
-                    await finishNaturally(String(format: "已达目标液重 %.0fg（实测净液重 %.1fg），托管曲线自动停萃", profile.finishValue, netWeight))
+            let desired: Double
+            let lim: Double
+            let isSoakNow: Bool
+            let stageIdxOut: Int
+            var stepNote: String? = nil
+
+            if weightStepper != nil {
+                let dt = min(0.4, max(0.02, now.timeIntervalSince(lastStepTickAt)))
+                lastStepTickAt = now
+                var ws = weightStepper!
+                let d = ws.step(dt: dt, netWeightG: netWeight, scaleFresh: sSnap.hasFresh, netPumpedMl: netPumped,
+                                finishKind: profile.finishKind, finishValue: profile.finishValue, preDripG: preDrip, wallElapsedS: t)
+                weightStepper = ws
+                if d.shouldStopBrew {
+                    await finishNaturally(d.finishReason)
                     return
                 }
-                if profile.finishKind == .volume, profile.finishValue > 0, netPumped >= profile.finishValue {
-                    await finishNaturally(String(format: "已达目标泵水量 %.0fmL，托管曲线自动停萃", profile.finishValue))
-                    return
+                desired = d.mainTarget
+                lim = d.limitTarget
+                isSoakNow = d.isSoak
+                stageIdxOut = d.stageIndex
+                stepNote = d.statusNote
+                hostCurveStageYieldG = d.stageYieldG
+                hostCurveStagePumpElapsedS = d.pumpElapsedS
+            } else {
+                if t >= 1.5 {
+                    if profile.finishKind == .weight, profile.finishValue > 0, sSnap.hasFresh,
+                       netWeight >= max(5.0, profile.finishValue - preDrip) {
+                        await finishNaturally(String(format: "已达目标液重 %.0fg（实测净液重 %.1fg），托管曲线自动停萃", profile.finishValue, netWeight))
+                        return
+                    }
+                    if profile.finishKind == .volume, profile.finishValue > 0, netPumped >= profile.finishValue {
+                        await finishNaturally(String(format: "已达目标泵水量 %.0fmL，托管曲线自动停萃", profile.finishValue))
+                        return
+                    }
+                    if t >= wallTimeout {
+                        await finishNaturally(String(format: "托管曲线达到墙钟保护上限 %.0fs，已自动停萃", wallTimeout))
+                        return
+                    }
                 }
-                if t >= wallTimeout {
-                    await finishNaturally(String(format: "托管曲线达到墙钟保护上限 %.0fs，已自动停萃", wallTimeout))
-                    return
-                }
+                let pt = HostedCurveTimeline.point(at: t, stages: profile.stages, primaryMode: primaryMode)
+                desired = pt.mainTarget
+                lim = pt.isSoak ? 0.0 : pt.limitTarget
+                isSoakNow = pt.isSoak
+                stageIdxOut = pt.stageIndex
+                hostCurveStagePumpElapsedS = pt.stageElapsed
             }
 
-            // 5. 推进曲线时间轴 + 外环限幅
-            let pt = HostedCurveTimeline.point(at: t, stages: profile.stages, primaryMode: primaryMode)
-            let desired = pt.mainTarget
-            let lim = pt.isSoak ? 0.0 : pt.limitTarget
+            // 5. 外环限幅（限流器内部反馈沿用经整定的泵流量估算，防止预浸粉饼吸水时杯口流速为 0 引起积分超压；对外展示与变流参考统一用秤流速）
             let cmd = limiter.tick(mainTarget: desired, limitTarget: lim,
                                    measuredPressureBar: telemetry.pressureBar,
                                    measuredFlowMlS: estimatedFlowMlS,
@@ -2895,16 +2975,21 @@ final class MachineManager: ObservableObject {
             hostCurveDesiredMain = desired
             hostCurveCommandedMain = cmd
             hostCurveActiveLimit = lim
-            let cappingNow = !pt.isSoak && lim >= DualCurveRouter.minimumLimitValue && cmd < desired - 0.06
+            hostCurveActiveStageIndex = min(max(0, stageIdxOut), max(0, profile.stages.count - 1))
+            let cappingNow = !isSoakNow && lim >= DualCurveRouter.minimumLimitValue && cmd < desired - 0.06
             limitEngagedNow = cappingNow
-            if pt.isSoak {
-                hostCurveStatusNote = "段后浸泡（第 \(pt.stageIndex + 1) 段后）：泵目标归 0"
+            if let note = stepNote, !note.isEmpty {
+                hostCurveStatusNote = cappingNow
+                    ? String(format: "%@ · 限幅已介入（下发 %.2f）", note, cmd)
+                    : note
+            } else if isSoakNow {
+                hostCurveStatusNote = "段后浸泡（第 \(stageIdxOut + 1) 段后）：泵目标归 0"
             } else if cappingNow {
                 hostCurveStatusNote = primaryMode == .pressure
                     ? String(format: "限流介入：压住压力（下发 %.1f bar）以守住流量上限 %.1f ml/s", cmd, lim)
                     : String(format: "限压介入：收住流量（下发 %.1f ml/s）以守住压力上限 %.1f bar", cmd, lim)
             } else {
-                hostCurveStatusNote = String(format: "第 %d 段托管推进：目标 %.1f · 下发 %.1f%@", pt.stageIndex + 1, desired, cmd, primaryMode == .pressure ? " bar" : " ml/s")
+                hostCurveStatusNote = String(format: "第 %d 段托管推进：目标 %.1f · 下发 %.1f%@", stageIdxOut + 1, desired, cmd, primaryMode == .pressure ? " bar" : " ml/s")
             }
 
             // 6. 写目标：变化才写，最小写间隔 100ms（GeeFlow DATA-S 实测下限），心跳 0.8s 一次

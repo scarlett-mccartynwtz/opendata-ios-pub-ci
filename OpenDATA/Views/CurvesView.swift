@@ -524,7 +524,7 @@ struct CurveDetailView: View {
                     }
 
                     // 执行方式标识（原生分段 / App 托管限幅 / 原生混合忽略限幅）
-                    if let badge = DualCurveRouter.executionBadge(DualCurveRouter.plan(for: p, supportsFlowControl: machine.capabilities.supportsFlowControl, supportsLiveFreeSession: machine.supportsLiveFreeSession), supportsLiveFreeSession: machine.supportsLiveFreeSession) {
+                    if let badge = DualCurveRouter.executionBadge(DualCurveRouter.plan(for: p, supportsFlowControl: machine.capabilities.supportsFlowControl, supportsLiveFreeSession: machine.supportsLiveFreeSession), supportsLiveFreeSession: machine.supportsLiveFreeSession, hasStageWeights: p.hasStageWeightLimits) {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "slider.horizontal.3").font(.system(size: 14, weight: .semibold))
                                 .foregroundColor(badgeColor(for: badge.text))
@@ -747,7 +747,7 @@ struct CurveDetailView: View {
                 .foregroundColor(accentColor)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
-            Text("运行 \(Int(st.duration))s" + (st.waitAfter > 0 ? " · 浸泡 \(Int(st.waitAfter))s" : ""))
+            Text((st.effectiveStageWeightG.map { String(format: "液重 %.0fg / %ds", $0, st.duration) } ?? "运行 \(Int(st.duration))s") + (st.waitAfter > 0 ? " · 浸泡 \(Int(st.waitAfter))s" : ""))
                 .font(.system(size: 12))
                 .foregroundColor(Theme.studioMuted(scheme))
         }
@@ -990,8 +990,12 @@ struct ProfileEditorView: View {
                         Text("下一步你可以直接下发到咖啡机，或进入本杯萃取流程：").font(.caption).foregroundStyle(Theme.adaptiveMuted)
                         HStack(spacing: 10) {
                             Button(draftExecPlan.usesHostExecution ? "托管说明" : "下发到工作槽") {
-                                if draftExecPlan.usesHostExecution {
-                                    model.showToast("含限幅曲线由 App 托管执行，单纯写入机身工作槽不会带限幅逻辑。请直接点右侧「用于本杯 →」由 App 启动。")
+                                if draft.hasStageWeightLimits && !machine.supportsLiveFreeSession {
+                                    model.showToast("本段液重跳段需 App 实时托管，当前机型未开放该外环（DATA-S 支持）。请把本段液重清 0 后下发，或连接 DATA-S 使用。")
+                                } else if draftExecPlan.usesHostExecution {
+                                    model.showToast(draft.hasStageWeightLimits
+                                        ? "含本段液重目标的曲线由 App 实时托管按秤跳段，写入机身工作槽不会带跳段逻辑。请直接点右侧「用于本杯 →」由 App 启动。"
+                                        : "含限幅曲线由 App 托管执行，单纯写入机身工作槽不会带限幅逻辑。请直接点右侧「用于本杯 →」由 App 启动。")
                                 } else {
                                     model.runAsyncAction("下发曲线") {
                                         _ = try await machine.uploadProfile(draft)
@@ -1116,6 +1120,14 @@ private struct StageEditorCard: View {
         return stage.priority == .pressure ? "纯压力目标（未设限流）" : "纯流量目标（未设限压）"
     }
 
+    private var stageWeightHelpText: String {
+        guard let w = stage.effectiveStageWeightG else {
+            return "仅按运行秒数推进本段；填写液重后由 App 按电子秤净增液重控制（需连接电子秤，DATA-S 托管执行）。"
+        }
+        let nextDesc = isLast ? "本杯完成并自动停泵" : (stage.waitAfter > 0 ? "先浸泡 \(stage.waitAfter)s 再进下一段" : "立即切到下一段参数萃取")
+        return "本段出液增加 \(Int(w))g 或运行满 \(stage.duration)s（谁先到算谁）→ \(nextDesc)。"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -1198,8 +1210,27 @@ private struct StageEditorCard: View {
             .frame(minHeight: 20, alignment: .leading)
 
             HStack(spacing: 12) {
-                Stepper("运行 \(stage.duration)s", value: $stage.duration, in: 1...120).font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+                Stepper("运行 \(stage.duration)s（时间上限）", value: $stage.duration, in: 1...120).font(.caption).frame(maxWidth: .infinity, alignment: .leading)
             }
+
+            // 本段液重限制（除时间外的第二个限制：本段秤液重增量达到设定克重即提前跳段，0 为不限）
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text("本段液重目标（g，0 为不限）")
+                    Spacer()
+                    Text((stage.effectiveStageWeightG ?? 0) > 0 ? String(format: "%.0f g", stage.effectiveStageWeightG ?? 0) : "不限")
+                        .font(.subheadline.bold())
+                        .foregroundStyle((stage.effectiveStageWeightG ?? 0) > 0 ? Theme.pressureBlue : Theme.adaptiveMuted)
+                }.font(.caption)
+                Slider(value: Binding(
+                    get: { stage.stageWeightG ?? 0 },
+                    set: { stage.stageWeightG = $0 < 0.5 ? nil : $0 }
+                ), in: 0...100, step: 1)
+                    .tint(Theme.pressureBlue)
+                Text(stageWeightHelpText)
+                    .font(.caption2).foregroundStyle(Theme.adaptiveMuted).fixedSize(horizontal: false, vertical: true)
+            }
+
             if isLast {
                 Text("末段浸泡等待固定为 0 秒（安全规则）").font(.caption2).foregroundStyle(Theme.adaptiveMuted)
             } else {

@@ -539,14 +539,14 @@ final class ClosedLoopController: ObservableObject {
 
         if scale.hasFresh || m.telemetryAgeSeconds < 2 {
             let s = BrewSample(seq: shotSamples.count, time: elapsed, machineTime: t.elapsedSeconds,
-                               pressure: t.pressureBar, flow: t.flowMlS,
+                               pressure: t.pressureBar, flow: app.currentDisplayFlowMlS(),
                                weight: yield, volume: t.volumeMl,
                                temp: t.brewTempC)
             shotSamples.append(s)
             liveSamples = shotSamples
         }
 
-        if m.runStatus == .profile || m.runStatus == .manual || m.runStatus == .freeVariable || t.pressureBar > 0.7 {
+        if m.runStatus == .profile || m.runStatus == .manual || m.runStatus == .freeVariable {
             sawBrewActivity = true
         }
 
@@ -579,11 +579,16 @@ final class ClosedLoopController: ObservableObject {
             }
         }
 
-        if sawBrewActivity && m.runStatus == .idle && t.pressureBar < 0.8 {
-            idleTicks += 1
-        } else if !sawBrewActivity && elapsed > 6 && m.runStatus == .idle {
-            // 极短程序或点动后立即结束
-            idleTicks += 1
+        // 机身回 .idle（或进入清洗/水流态）且非 App 切维度过渡即判定停萃，不再要求管路残压降到 <0.8 bar
+        if !m.isFreeModeTransitioning {
+            if sawBrewActivity && (m.runStatus == .idle || m.runStatus == .cleaning || m.runStatus == .waterFlow) {
+                idleTicks += 1
+            } else if !sawBrewActivity && elapsed > 6 && m.runStatus == .idle {
+                // 极短程序或点动后立即结束
+                idleTicks += 1
+            } else {
+                idleTicks = 0
+            }
         } else {
             idleTicks = 0
         }

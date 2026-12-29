@@ -185,6 +185,7 @@ struct ExtractionRunningView: View {
     @State private var freeSessionLocked = false
     @State private var dimensionSwitchInFlight = false
     @State private var sessionWasFreeHand = false
+    @State private var bodyIdleTicks = 0
     @State private var completedShot: ShotRecord? = nil
     @State private var reviewText = ""
     @State private var isReviewLoading = false
@@ -242,32 +243,28 @@ struct ExtractionRunningView: View {
 
     /// 切维度/接管重启泵握手期间机身物理上短暂退回 idle 泄压再重启；UI 会话视同连续运行，绝不当作已结束或待机。
     private var benchRunStatus: MachineRunStatus {
-        if isHostCurveSession { return .profile }
-        if !userStopRequested {
-            if machine.isFreeModeTransitioning {
-                return machine.preFreeTransitionStatus != .idle ? machine.preFreeTransitionStatus : .freeVariable
-            }
-            if (freeSessionLocked || sessionWasFreeHand) && machine.runStatus == .idle {
-                return .freeVariable
-            }
-            if machine.litaFreeSessionLive {
-                return .freeVariable
-            }
+        if userStopRequested || stopping { return machine.runStatus }
+        // 切维度/接管过渡窗口：机身短暂回 idle 泄压期间保持原运行态呈现，绝不闪回待机
+        if machine.isFreeModeTransitioning || dimensionSwitchInFlight || takeoverInFlight {
+            return machine.preFreeTransitionStatus != .idle ? machine.preFreeTransitionStatus : .freeVariable
         }
+        if isHostCurveSession { return .profile }
+        if machine.runStatus == .freeVariable { return .freeVariable }
+        // LITA 自由会话偶发状态线圈报 .profile：仅机身未回 .idle 且会话存活时按自由手滑处理；机身一旦回 .idle 立即按 .idle
+        if machine.litaFreeSessionLive && machine.runStatus != .idle { return .freeVariable }
         return machine.runStatus
     }
 
     private var isLiveRunning: Bool {
-        // 用户点停止或停泵中优先级最高：残压未泄尽、迟到状态回包绝不把运行态/停止按钮复活
-        if stopping || userStopRequested || stopUnconfirmed { return false }
-        // 手滑切维度/接管切换全程锁定连续运行：退泵重启空窗绝不掉回开始按钮（防「立即停止」闪）
-        if dimensionSwitchInFlight || takeoverInFlight { return true }
-        if machine.isFreeModeTransitioning { return true }
-        if freeSessionLocked { return true }
-        if finished { return false }
-        if sawRunning || machine.isBrewingLikeState { return true }
-        if let launched = launchedAt { return Date().timeIntervalSince(launched) < 15 }
-        return false
+        BrewSessionSyncPolicy.isLiveRunning(
+            stopping: stopping, userStopRequested: userStopRequested, stopUnconfirmed: stopUnconfirmed,
+            finished: finished, isStarting: false,
+            isTransitioning: machine.isFreeModeTransitioning || dimensionSwitchInFlight || takeoverInFlight,
+            isBodyRunning: BrewSessionSyncPolicy.isBodyRunning(runStatus: machine.runStatus, isHostCurveActive: machine.isHostCurveActive),
+            bodyIdleTicks: bodyIdleTicks,
+            sawRunningOrLocked: sawRunning || freeSessionLocked,
+            startupElapsedS: launchedAt.map { Date().timeIntervalSince($0) }
+        )
     }
 
     var body: some View {
@@ -307,8 +304,14 @@ struct ExtractionRunningView: View {
             }
         }
         .onAppear {
-            startedAt = Date()
-            if machine.isBrewingLikeState { sawRunning = true }
+            bodyIdleTicks = 0
+            if BrewSessionSyncPolicy.isBodyRunning(runStatus: machine.runStatus, isHostCurveActive: machine.isHostCurveActive) {
+                sawRunning = true
+                startedAt = Date().addingTimeInterval(-max(0, machine.telemetry.elapsedSeconds))
+            } else {
+                // 机身已停但有残压时，仅因残压 >1 bar 不能误判为正在萃取
+                sawRunning = false
+            }
             ensurePressureOnlySelectionForSinglePump()
         }
         .onChange(of: machine.capabilities.supportsFlowControl) { _ in
@@ -317,26 +320,47 @@ struct ExtractionRunningView: View {
         .task {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 350_000_000)
-                let elapsed = Date().timeIntervalSince(startedAt)
-                if machine.isHostCurveActive {
-                    freeSessionLocked = false
-                    sessionWasFreeHand = false
-                } else if machine.runStatus == .freeVariable && !machine.isFreeModeTransitioning && !userStopRequested {
-                    freeSessionLocked = true
-                    sessionWasFreeHand = true
-                }
-                if !machine.isFreeModeTransitioning && !stopping && !userStopRequested && !stopUnconfirmed && (machine.isBrewingLikeState || machine.telemetry.pressureBar > 1.2) {
+                let elapsed = max(0.5, Date().timeIntervalSince(startedAt))
+                let transitioning = machine.isFreeModeTransitioning || dimensionSwitchInFlight || takeoverInFlight
+                let bodyActive = BrewSessionSyncPolicy.isBodyRunning(runStatus: machine.runStatus, isHostCurveActive: machine.isHostCurveActive)
+
+                if transitioning {
+                    // App 主动发起的切维度/接管过渡：机身退 idle 泄压是正常握手过程，连续运行不归档
+                    bodyIdleTicks = 0
+                    if machine.runStatus == .freeVariable && !machine.isHostCurveActive {
+                        freeSessionLocked = true
+                        sessionWasFreeHand = true
+                    }
+                } else if bodyActive {
+                    bodyIdleTicks = 0
                     if !sawRunning { startedAt = Date() }
                     sawRunning = true
                     launchedAt = nil
                     if finished { finished = false }
+                    if machine.isHostCurveActive {
+                        freeSessionLocked = false
+                        sessionWasFreeHand = false
+                    } else if machine.runStatus == .freeVariable {
+                        freeSessionLocked = true
+                        sessionWasFreeHand = true
+                    }
+                } else {
+                    // 机身已停（runStatus 回 .idle 等）且非过渡：不再要求残压 <0.6、不再受 freeSessionLocked 自锁或 >8s 限制
+                    bodyIdleTicks += 1
+                    if bodyIdleTicks >= BrewSessionSyncPolicy.idleConfirmTicks {
+                        let wasInSession = sawRunning || freeSessionLocked || sessionWasFreeHand
+                        freeSessionLocked = false
+                        if !finished && !stopping && !userStopRequested && !stopUnconfirmed && wasInSession {
+                            finishCup(elapsed: elapsed)
+                        } else {
+                            sawRunning = false
+                            sessionWasFreeHand = false
+                        }
+                    }
                 }
                 if !machine.isFreeModeTransitioning && completedShot == nil, let s = model.shots.first(where: { $0.startedAt.timeIntervalSince(startedAt) > -10 }) {
                     completedShot = s
                     if reviewText.isEmpty { reviewText = s.aiReview }
-                }
-                if !machine.isFreeModeTransitioning && !dimensionSwitchInFlight && !freeSessionLocked && sawRunning && elapsed > 8 && machine.runStatus == .idle && machine.telemetry.pressureBar < 0.6 {
-                    finishCup(elapsed: elapsed)
                 }
             }
         }
@@ -392,6 +416,7 @@ struct ExtractionRunningView: View {
         stopUnconfirmed = false
         freeSessionLocked = false
         sessionWasFreeHand = false
+        bodyIdleTicks = 0
         completedShot = nil
         reviewText = ""
         startError = nil
@@ -427,6 +452,14 @@ struct ExtractionRunningView: View {
     private func activeStageInfo(elapsed: Double) -> (index: Int, progress: Double) {
         let stages = chartDisplayProfile.stages
         guard !stages.isEmpty else { return (0, 0) }
+        if machine.isHostCurveActive {
+            let idx = min(max(0, machine.hostCurveActiveStageIndex), stages.count - 1)
+            let st = stages[idx]
+            if let w = st.effectiveStageWeightG, w > 0 {
+                return (idx, max(0, min(1, machine.hostCurveStageYieldG / w)))
+            }
+            return (idx, max(0, min(1, machine.hostCurveStagePumpElapsedS / Double(max(1, st.duration)))))
+        }
         var t = 0.0
         for (i, st) in stages.enumerated() {
             let d = Double(max(1, st.duration))
@@ -551,7 +584,7 @@ struct ExtractionRunningView: View {
             if samples.isEmpty {
                 Text(isHostCurveSession ? "虚线=主目标 点线=限幅" : "虚线=目标 实线=实测").font(.system(size: 10)).foregroundColor(Theme.studioMuted(scheme))
             } else {
-                Text(String(format: "%.1f mL/s", machine.telemetry.flowMlS))
+                Text(String(format: "%.1f mL/s", model.currentDisplayFlowMlS()))
                     .font(.system(size: 10, weight: .medium).monospacedDigit()).foregroundColor(CurveMetric.flow.color(scheme))
             }
         }
@@ -587,7 +620,7 @@ struct ExtractionRunningView: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 14) {
                 readoutDot(color: CurveMetric.water.color(scheme), label: String(format: "累计注水 %.1f mL", samples.last?.volume ?? 0))
-                readoutDot(color: CurveMetric.flow.color(scheme), label: String(format: "流速 %.1f mL/s", machine.telemetry.flowMlS))
+                readoutDot(color: CurveMetric.flow.color(scheme), label: String(format: "流速 %.1f mL/s", model.currentDisplayFlowMlS()))
                 readoutDot(color: CurveMetric.temperature.color(scheme), label: String(format: "温度 %.1f °C", machine.telemetry.brewTempC))
             }
             if let startError {
@@ -1096,7 +1129,7 @@ struct ExtractionRunningView: View {
             HStack {
                 Text("水温 / 时长").font(.system(size: 10.5)).foregroundColor(Theme.studioMuted(scheme))
                 Spacer()
-                Text("\(Int(profile.brewTempC))°C · ~\(profile.plannedWallDuration)s").font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundColor(Theme.studioInk(scheme))
+                Text("\(Int(profile.brewTempC))°C · ~\(Int(profile.plannedWallDuration.rounded()))s").font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundColor(Theme.studioInk(scheme))
             }
             HStack {
                 Text("压力安全上限").font(.system(size: 10.5)).foregroundColor(Theme.studioMuted(scheme))
@@ -1209,7 +1242,7 @@ struct ExtractionRunningView: View {
         return HStack(spacing: 0) {
             handStatCell(label: "手滑计时", value: timeStr, color: Theme.studioInk(scheme))
             handStatCell(label: "实测压力 bar", value: String(format: "%.1f", t.pressureBar), color: Theme.pressureBlue)
-            handStatCell(label: "流速 ml/s", value: String(format: "%.1f", t.flowMlS), color: Theme.readyGreen)
+            handStatCell(label: "流速 ml/s", value: String(format: "%.1f", model.currentDisplayFlowMlS()), color: Theme.readyGreen)
             handStatCell(label: "秤重 g", value: weightDisplay, color: Theme.studioInk(scheme))
         }
         .padding(.vertical, 7)
@@ -1417,8 +1450,10 @@ struct ExtractionRunningView: View {
         let mode: StagePriority = (rawMode == .flow && !machine.capabilities.supportsFlowControl) ? .pressure : rawMode
         let unit = mode == .pressure ? "bar" : "ml/s"
         let upper = mode == .pressure ? FreehandLiveLogic.maxPressureLimit(userMaxPressureBar: model.settings.maxAutoPressure) : FreehandLiveLogic.maxFlowLimit()
-        let measuredVal = mode == .pressure ? machine.telemetry.pressureBar : (machine.estimatedFlowMlS > 0.05 || machine.telemetry.flowMlS < 0.05 ? machine.estimatedFlowMlS : machine.telemetry.flowMlS)
-        let secondaryVal = mode == .pressure ? (isHostSess || machine.freeLimitEnabled ? machine.estimatedFlowMlS : machine.telemetry.flowMlS) : machine.telemetry.pressureBar
+        // 变流时的实测流量参考（卡上「实测 ml/s」、滑轨参考标记点、接管前锚点）统一用电子秤出液流速，不用机器泵流量
+        let refScaleFlow = model.currentDisplayFlowMlS()
+        let measuredVal = mode == .pressure ? machine.telemetry.pressureBar : refScaleFlow
+        let secondaryVal = mode == .pressure ? refScaleFlow : machine.telemetry.pressureBar
         let secondaryUnit = mode == .pressure ? "ml/s" : "bar"
         let idleBaseTarget: Double = 0
         let targetVal = fhDragValue ?? (isHostSess ? machine.hostCurveCommandedMain : (isHandActive ? (mode == .pressure ? machine.freeTargetPressure : machine.freeTargetFlow) : (isCurveRunning ? max(0, min(upper, measuredVal)) : idleBaseTarget)))
@@ -1442,7 +1477,7 @@ struct ExtractionRunningView: View {
             if isHandActive && machine.freeLimitEnabled {
                 if machine.limitEngagedNow {
                     return mode == .pressure
-                        ? String(format: "限流介入：已自动收压以守住流量上限 %.1f ml/s（实测流量 %.1f）。", machine.freeFlowLimitMlS, machine.estimatedFlowMlS)
+                        ? String(format: "限流介入：已自动收压以守住上限 %.1f ml/s（泵流量 %.1f / 杯口秤流速 %.1f）。", machine.freeFlowLimitMlS, machine.estimatedFlowMlS, model.currentDisplayFlowMlS())
                         : String(format: "限压介入：已自动收流以守住压力上限 %.1f bar（实测压力 %.1f）。", machine.freePressureLimitBar, machine.telemetry.pressureBar)
                 }
                 return mode == .pressure
@@ -1877,6 +1912,7 @@ struct ExtractionRunningView: View {
             return
         }
         if finished { resetForNextCup() }
+        bodyIdleTicks = 0
         userStopRequested = false
         stopUnconfirmed = false
         freeSessionLocked = true
@@ -1943,6 +1979,7 @@ struct ExtractionRunningView: View {
             return
         }
         if finished { resetForNextCup() }
+        bodyIdleTicks = 0
         userStopRequested = false
         stopUnconfirmed = false
         freeSessionLocked = true
@@ -2071,6 +2108,7 @@ struct ExtractionRunningView: View {
         stopUnconfirmed = false
         freeSessionLocked = false
         sessionWasFreeHand = false
+        bodyIdleTicks = 0
         sawRunning = false
         completedShot = nil
         reviewText = ""
@@ -2089,6 +2127,7 @@ struct ExtractionRunningView: View {
         stopUnconfirmed = false
         dimensionSwitchInFlight = false
         freeSessionLocked = false
+        bodyIdleTicks = 0
         fhDragValue = nil
         let dur = max(1, Date().timeIntervalSince(startedAt))
         Task { @MainActor in
@@ -2097,6 +2136,7 @@ struct ExtractionRunningView: View {
                 stopping = false
                 stopUnconfirmed = false
                 freeSessionLocked = false
+                sessionWasFreeHand = false
                 pendingSwitchTargetMode = nil
                 pendingSwitchTarget = 0
                 sawRunning = false
@@ -2136,6 +2176,9 @@ struct ExtractionRunningView: View {
         }
         guard hasMachine, !isStarting else { return }
         if finished { resetForNextCup() }
+        finished = false
+        bodyIdleTicks = 0
+        sawRunning = false
         userStopRequested = false
         stopUnconfirmed = false
         freeSessionLocked = false
@@ -2182,10 +2225,12 @@ struct ExtractionRunningView: View {
     }
 
     private func finishCup(elapsed: Double) {
-        guard !machine.isFreeModeTransitioning else { return }
+        guard !machine.isFreeModeTransitioning || stopping || userStopRequested else { return }
         freeSessionLocked = false
+        sessionWasFreeHand = false
+        sawRunning = false
         guard !finished else { return }
-        lastFinishedDuration = max(1, elapsed)
+        lastFinishedDuration = max(0.5, elapsed)
         finished = true
         let s = completedShot ?? model.shots.first(where: { $0.startedAt.timeIntervalSince(startedAt) > -10 })
         completedShot = s
@@ -2853,7 +2898,8 @@ struct ManualControlSheet: View {
         guard freeRecording, let start = freeRecordStart else { return }
         let t = Date().timeIntervalSince(start)
         let temp = machine.telemetry
-        freeRecordedSamples.append(FreehandSample(t: t, pressure: temp.pressureBar, flow: temp.flowMlS))
+        // 保存为可回放泵曲线时保留泵流量目标通道（杯口秤流速含粉饼吸水差，不适合作为泵目标曲线回放）
+                freeRecordedSamples.append(FreehandSample(t: t, pressure: temp.pressureBar, flow: temp.flowMlS))
         if t >= 63 {
             stopRecording(save: true)
         }

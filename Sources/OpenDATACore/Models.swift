@@ -74,10 +74,13 @@ public struct BrewStage: Codable, Hashable, Identifiable, Sendable {
     public var tempC: Double?
     /// 手冲 SEQ 专用：本段目标注水量（mL）。nil 表示普通定时压力/流量段。
     public var targetWaterMl: Double?
+    /// 本阶段液重限制（g，按本段泵水开始后电子秤净增液重计算）。
+    /// nil 或 0 表示不设液重限制（仅按本段运行秒数推进）；设置后由 App 托管按「时间到或本段液重到，先到为准」跳段。
+    public var stageWeightG: Double?
 
     public init(id: UUID = UUID(), label: String, duration: Int, priority: StagePriority,
                 pressure: Double = 0, flow: Double = 0, waitAfter: Int = 0,
-                tempC: Double? = nil, targetWaterMl: Double? = nil) {
+                tempC: Double? = nil, targetWaterMl: Double? = nil, stageWeightG: Double? = nil) {
         self.id = id
         self.label = label
         self.duration = duration
@@ -87,6 +90,18 @@ public struct BrewStage: Codable, Hashable, Identifiable, Sendable {
         self.waitAfter = waitAfter
         self.tempC = tempC
         self.targetWaterMl = targetWaterMl
+        self.stageWeightG = stageWeightG
+    }
+
+    /// 生效的本段液重目标（nil 表示未设本段液重限制）
+    public var effectiveStageWeightG: Double? {
+        guard let w = stageWeightG, w.isFinite, w >= 1.0 else { return nil }
+        return min(200.0, w)
+    }
+
+    public var stageWeightBadgeText: String? {
+        guard let w = effectiveStageWeightG else { return nil }
+        return String(format: "液重 %.0fg", w)
     }
 
     /// 非主控限幅值（仅双目标限幅有效段返回，< 0.05 为不限）
@@ -426,6 +441,13 @@ public struct AccessoryDevice: Codable, Hashable, Identifiable, Sendable {
         self.isConnected = isConnected
         self.kind = kind
         self.operationStatus = operationStatus
+    }
+}
+
+public extension BrewProfile {
+    /// 是否包含任一本段液重限制（仅普通分段曲线支持；手滑录制轨迹曲线与手冲 SEQ 不使用此字段）
+    var hasStageWeightLimits: Bool {
+        !usesRecordingCurve && isPourOverSeq != true && stages.contains { $0.effectiveStageWeightG != nil }
     }
 }
 

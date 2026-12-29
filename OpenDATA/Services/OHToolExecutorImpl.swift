@@ -111,7 +111,7 @@ extension AppModel {
             "preparedBean": preparedBean.map { beanBrief($0) } as Any, "preparedDoseG": settings.preparedDoseG,
             "connectionState": m.linkRecoveryStage > 0 ? "recovering" : (m.isConnected ? "connected" : "disconnected"),
             "linkRecoveryStage": m.linkRecoveryStage,
-            "lifecycle": t.pressureBar > 0.5 || m.isBrewingLikeState ? "brewing" : "standby",
+            "lifecycle": m.isBrewingLikeState ? "brewing" : "standby",
             "alarms": t.errorCode != 0 ? [t.errorText] : [String](),
             "latestCompletedShotId": lastCompletedUnratedShotID?.uuidString as Any
         ]

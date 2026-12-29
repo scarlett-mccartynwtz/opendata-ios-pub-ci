@@ -67,9 +67,11 @@ public enum SafetyGate {
                                  detail: String(format: "当前 %.1f°C / 目标 %d°C（容差 ±%.1f°C）", snapshot.brewTempC, snapshot.targetBrewTempC, tempTol),
                                  passed: boilerOK))
 
-        let pressureOK = snapshot.pressureBar <= 0.8
-        items.append(SafetyCheck(id: "pressureZero", title: "萃取前残压已泄放",
-                                 detail: String(format: "当前压力 %.2f bar（需 ≤0.8）", snapshot.pressureBar), passed: pressureOK))
+        let pressureOK = BrewSafetyPolicy.residualPressureBlocker(pressureBar: snapshot.pressureBar, isMockMode: false) == nil
+        items.append(SafetyCheck(id: "pressureZero", title: "萃取前管路压力无异常",
+                                 detail: pressureOK
+                                     ? String(format: "当前压力 %.2f bar（≤4.0 bar 热膨胀残压可直接开萃，泵从 0 爬升）", snapshot.pressureBar)
+                                     : String(format: "当前静态压力 %.2f bar 异常偏高（需 ≤4.0 bar）", snapshot.pressureBar), passed: pressureOK))
 
         items.append(SafetyCheck(id: "curveBounds", title: "曲线满足自动闭环硬边界",
                                  detail: curveErrors.isEmpty ? "压力 ≤ \(String(format: "%.1f", maxPressureCap)) bar、流量 ≤ \(Int(ProfileCompiler.defaultMaxFlowMlS)) ml/s、段数与时长合规" : curveErrors.joined(separator: "；"),

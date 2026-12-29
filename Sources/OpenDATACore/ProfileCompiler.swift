@@ -80,6 +80,12 @@ public enum ProfileCompiler {
             if s.flow < 0 || s.flow > maxFlow { issues.append("\(label)流量超出 0–\(Int(maxFlow)) ml/s") }
             if s.priority == .pressure && (s.pressure * 10).rounded() > 255 { issues.append("\(label)压力编码超界") }
             if s.priority == .flow && (s.flow * 10).rounded() > 255 { issues.append("\(label)流量编码超界") }
+            if let sw = s.stageWeightG, sw != 0, (!sw.isFinite || sw < 1 || sw > 200) {
+                issues.append("\(label)本段液重目标需为 0（不限）或 1–200 g")
+            }
+        }
+        if profile.hasStageWeightLimits && Set(profile.stages.map { $0.priority }).count > 1 {
+            issues.append("已设置本段液重目标：主控方向需统一为全「压力主控」或全「流量主控」（可用上方一键统一），才能由 App 按秤液重逐段跳段")
         }
         if profile.plannedWallDuration < 5 || profile.plannedWallDuration > 180 {
             issues.append("整杯计划总时长需在 5–180 秒")
@@ -343,8 +349,10 @@ public enum ProfileShareCodec {
             let pressure = item["pressure"]?.doubleValue ?? item["pressureBar"]?.doubleValue ?? 0
             let flow = item["flow"]?.doubleValue ?? item["flowMlS"]?.doubleValue ?? item["flowMlPerSec"]?.doubleValue ?? 0
             let wait = item["waitAfter"]?.intValue ?? Int((item["wait"]?.doubleValue ?? item["soak"]?.doubleValue ?? 0).rounded())
+            let sw = item["stageWeightG"]?.doubleValue ?? item["stageWeight"]?.doubleValue ?? item["stageYieldG"]?.doubleValue
             stages.append(BrewStage(label: item["label"]?.stringValue ?? "阶段\(idx + 1)",
-                                    duration: dur, priority: priority, pressure: pressure, flow: flow, waitAfter: wait))
+                                    duration: dur, priority: priority, pressure: pressure, flow: flow, waitAfter: wait,
+                                    stageWeightG: sw))
         }
         return BrewProfile(name: name, notes: value["notes"]?.stringValue ?? value["reason"]?.stringValue ?? "",
                            roastTag: roast, brewTempC: temp, finishKind: kind, finishValue: finish,

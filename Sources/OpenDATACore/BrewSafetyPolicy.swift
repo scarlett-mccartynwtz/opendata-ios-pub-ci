@@ -9,6 +9,14 @@ public enum BrewPreheatDecision: Equatable, Sendable {
 
 /// 启动前水温与锅炉门禁纯策略（App / SEQ / 单测共用，禁止用「自动设温」掩盖锅炉关闭或跳过真实升温）。
 public enum BrewSafetyPolicy {
+    /// 待机静态残压异常硬上限（bar）：锅炉热膨胀 / 冲煮头保压常见的 0.8–4.0 bar 残压允许直接开萃（泵从 0 爬升），
+    /// 只有 >4.0 bar 才说明可能存在传感器异常、阀门卡死或异常管路高压，此时阻断启动并提示处理。
+    public static let residualPressureHardLimitBar: Double = 4.0
+
+    public static func residualPressureBlocker(pressureBar: Double, isMockMode: Bool = false) -> String? {
+        guard !isMockMode, pressureBar.isFinite, pressureBar > residualPressureHardLimitBar else { return nil }
+        return String(format: "机身静态压力异常偏高（%.1f bar > %.1f bar），非热膨胀残压，请按冲煮键泄压或重启机器后再试", pressureBar, residualPressureHardLimitBar)
+    }
     /// 与 SafetyGate 一致的温度容差判定（含 0.0001 浮点边界容差）。
     public static func heatReady(telemetryTempC: Double, targetTempC: Double, toleranceC: Double) -> Bool {
         abs(telemetryTempC - targetTempC) <= max(0.1, toleranceC) + 0.0001

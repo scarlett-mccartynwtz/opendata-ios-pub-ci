@@ -98,6 +98,8 @@ final class AppModel: ObservableObject {
     private var reviewInFlightIDs: Set<UUID> = []
     private var autoReviewAttemptedIDs: Set<UUID> = []
     private var trackerScaleLossTicks = 0
+    private var scaleFlowEstimator = ScaleWeightFlowEstimator(windowSeconds: 0.8)
+    private var lastScaleFlowSampleAtS: TimeInterval = 0
     private var trackerLastSampleDate: Date? = nil
     private var trackerWasInBrewMode = false
     private var trackerNonBrewTicks = 0
@@ -471,6 +473,37 @@ final class AppModel: ObservableObject {
         return (false, 999, 0, false)
     }
 
+    // MARK: - 电子秤流速统一入口（变流参考、流速显示与曲线流量统计）
+
+    private func sampleScaleFlowState() -> Double {
+        let nowT = Date().timeIntervalSince1970
+        let s = currentScaleSnapshot()
+        if s.hasFresh, nowT - lastScaleFlowSampleAtS >= 0.06 {
+            lastScaleFlowSampleAtS = nowT
+            scaleFlowEstimator.addSample(time: nowT, weightG: s.weight)
+        }
+        let m = machine
+        let hasBridge = m.connectedScaleName != nil || abs(m.telemetry.weight1415G) > 0.01 || abs(m.telemetry.weight1412G) > 0.01 || m.isMockMode
+        let pumpFallback = m.estimatedFlowMlS > 0.05 ? m.estimatedFlowMlS : m.telemetry.flowMlS
+        let res = ScaleFlowReference.resolve(
+            directConnected: scale.isConnected,
+            directFresh: s.hasFresh && scale.isConnected,
+            directScaleFlowMlS: scale.flowMlS,
+            bridgeScalePresent: !scale.isConnected && hasBridge,
+            bridgeTelemetryFresh: s.hasFresh && !scale.isConnected,
+            bridgeWeightRateG: m.telemetry.weightRateG,
+            weightDerivedFlowMlS: scaleFlowEstimator.latestFlowMlS,
+            machinePumpFallbackFlowMlS: pumpFallback
+        )
+        return res.flowMlS
+    }
+
+    /// 实时展示与曲线统计流量：有新鲜电子秤一律用秤的出液流速；秤在但数据不新鲜返回 0（不用机器泵流量冒充）；
+    /// 完全没连任何秤时才回退机器泵流量估算，保证无秤用户曲线不全为 0。
+    func currentDisplayFlowMlS() -> Double {
+        sampleScaleFlowState()
+    }
+
     @discardableResult
     func tareCurrentScale() async -> Bool {
         if scale.isConnected {
@@ -754,6 +787,7 @@ final class AppModel: ObservableObject {
             trackerHadFreeHand = ((mStatus == .freeVariable || machine.litaFreeSessionLive) && !machine.isHostCurveActive)
             trackerLastFreeMode = machine.freeSessionMode
             trackerScaleLossTicks = 0
+            scaleFlowEstimator.reset()
         }
         trackerWasInBrewMode = inBrewMode
 
@@ -807,7 +841,7 @@ final class AppModel: ObservableObject {
             trackerLastFreeMode = machine.freeSessionMode
         }
         trackerSamples.append(BrewSample(seq: trackerSamples.count, time: elapsed, machineTime: t.elapsedSeconds,
-                                         pressure: t.pressureBar, flow: t.flowMlS, weight: w, volume: vc.compensated, temp: t.brewTempC))
+                                         pressure: t.pressureBar, flow: currentDisplayFlowMlS(), weight: w, volume: vc.compensated, temp: t.brewTempC))
         trackerLastSampleDate = Date()
         liveCurveSamples = trackerSamples
         trackerPeakP = max(trackerPeakP, t.pressureBar)

@@ -1,0 +1,334 @@
+import Foundation
+
+// MARK: - 按阶段液重/时间推进的托管步进器（纯逻辑、可单测）
+//
+// 规则（与用户确认的整体逻辑一致）：
+// 1. 每段限制 = 原有运行时间 duration + 新增可选「本段液重目标 stageWeightG」（本段泵水开始后的秤净增液重）。
+// 2. 本段计时达到 duration 或本段净增液重达到 stageWeightG，任一先到即结束本段出水：
+//    - 有配置段后浸泡 waitAfter（>0 且非末段）：先泵目标归 0 浸泡 waitAfter 秒，再进入下一段；
+//    - 未配置浸泡：立刻以当前这一拍下发下一段参数（零空拍延迟）。
+// 3. 最后一段到达其液重目标或时间上限：直接判定本杯完成并停机（shouldStopBrew = true，目标归零），
+//    不进入「过了末段保持最后目标空等整杯目标」的状态。
+// 4. 整杯全局结束目标（finishKind/finishValue，按秤液重或泵水量）与墙钟保护上限始终优先于分段目标。
+// 5. 电子秤数据不新鲜时绝不触发按液重跳段，退回按本段 duration 时间推进，保证可预测且不超萃。
+
+public struct StageWeightStepper: Equatable, Sendable {
+    public struct Decision: Equatable, Sendable {
+        public let stageIndex: Int
+        public let isSoak: Bool
+        public let mainTarget: Double
+        public let limitTarget: Double
+        public let pumpElapsedS: Double
+        public let stageYieldG: Double
+        public let shouldStopBrew: Bool
+        public let finished: Bool
+        public let advancedThisTick: Bool
+        public let finishReason: String
+        public let statusNote: String
+
+        init(stageIndex: Int, isSoak: Bool, mainTarget: Double, limitTarget: Double,
+             pumpElapsedS: Double, stageYieldG: Double, shouldStopBrew: Bool, finished: Bool,
+             advancedThisTick: Bool, finishReason: String, statusNote: String) {
+            self.stageIndex = stageIndex
+            self.isSoak = isSoak
+            self.mainTarget = mainTarget
+            self.limitTarget = limitTarget
+            self.pumpElapsedS = pumpElapsedS
+            self.stageYieldG = stageYieldG
+            self.shouldStopBrew = shouldStopBrew
+            self.finished = finished
+            self.advancedThisTick = advancedThisTick
+            self.finishReason = finishReason
+            self.statusNote = statusNote
+        }
+    }
+
+    public let stages: [BrewStage]
+    public let primaryMode: StagePriority
+    public let wallTimeoutS: TimeInterval
+
+    public private(set) var stageIndex: Int = 0
+    public private(set) var soakRemainingS: TimeInterval = 0
+    public private(set) var pumpElapsedS: TimeInterval = 0
+    public private(set) var stageStartNetWeightG: Double = 0
+    public private(set) var finished: Bool = false
+    public private(set) var finishReason: String = ""
+    private var lastKnownNetWeightG: Double = 0
+
+    public init(stages: [BrewStage], primaryMode: StagePriority, wallTimeoutS: TimeInterval = 120) {
+        self.stages = stages
+        self.primaryMode = primaryMode
+        self.wallTimeoutS = max(15.0, wallTimeoutS)
+    }
+
+    private static func f1(_ v: Double) -> String { String(format: "%.1f", v) }
+    private static func f0(_ v: Double) -> String { String(format: "%.0f", v) }
+
+    private func targets(for s: BrewStage) -> (main: Double, limit: Double) {
+        guard s.priority == primaryMode else { return (0, 0) }
+        let main = primaryMode == .pressure ? max(0, s.pressure) : max(0, s.flow)
+        let rawLim = primaryMode == .pressure ? max(0, s.flow) : max(0, s.pressure)
+        let lim = rawLim >= DualCurveRouter.minimumLimitValue ? rawLim : 0
+        return (main, lim)
+    }
+
+    private func pumpDecision(currentIndex: Int, yield: Double, advanced: Bool, prefixNote: String?) -> Decision {
+        let s = stages[currentIndex]
+        let t = targets(for: s)
+        let baseNote: String
+        if let w = s.effectiveStageWeightG {
+            baseNote = "第 \(currentIndex + 1)/\(stages.count) 段 · \(s.activeTargetText) · 本段液重 \(Self.f1(yield))/\(Self.f0(w))g · \(Int(pumpElapsedS))/\(s.duration)s"
+        } else {
+            baseNote = "第 \(currentIndex + 1)/\(stages.count) 段 · 目标 \(s.activeTargetText) · \(Int(pumpElapsedS))/\(s.duration)s"
+        }
+        let note = prefixNote.map { "\($0) → \(baseNote)" } ?? baseNote
+        return Decision(stageIndex: currentIndex, isSoak: false, mainTarget: t.main, limitTarget: t.limit,
+                        pumpElapsedS: pumpElapsedS, stageYieldG: yield, shouldStopBrew: false, finished: false,
+                        advancedThisTick: advanced, finishReason: "", statusNote: note)
+    }
+
+    public mutating func step(dt: TimeInterval,
+                              netWeightG: Double,
+                              scaleFresh: Bool,
+                              netPumpedMl: Double,
+                              finishKind: FinishKind,
+                              finishValue: Double,
+                              preDripG: Double,
+                              wallElapsedS: TimeInterval) -> Decision {
+        let d = min(max(dt.isFinite ? dt : 0.05, 0), 0.5)
+        guard !stages.isEmpty else {
+            finished = true
+            finishReason = "曲线无有效分段，已停止"
+            return Decision(stageIndex: 0, isSoak: true, mainTarget: 0, limitTarget: 0, pumpElapsedS: 0, stageYieldG: 0,
+                            shouldStopBrew: true, finished: true, advancedThisTick: false,
+                            finishReason: finishReason, statusNote: finishReason)
+        }
+        if finished {
+            return Decision(stageIndex: stageIndex, isSoak: true, mainTarget: 0, limitTarget: 0,
+                            pumpElapsedS: pumpElapsedS, stageYieldG: 0, shouldStopBrew: true, finished: true,
+                            advancedThisTick: false, finishReason: finishReason, statusNote: finishReason)
+        }
+
+        if scaleFresh, netWeightG.isFinite {
+            lastKnownNetWeightG = max(0, netWeightG)
+        }
+        let refNetW = lastKnownNetWeightG
+        let currentYield = max(0, refNetW - stageStartNetWeightG)
+
+        // 1. 全局结束目标与墙钟保险丝（优先级最高）
+        if wallElapsedS >= 1.5 {
+            if finishKind == .weight, finishValue > 0, scaleFresh {
+                let goal = max(5.0, finishValue - max(0, preDripG))
+                if netWeightG >= goal {
+                    finished = true
+                    finishReason = String(format: "已达整杯目标液重 %.0fg（当前净液重 %.1fg），自动停萃", finishValue, netWeightG)
+                }
+            } else if finishKind == .volume, finishValue > 0, netPumpedMl >= finishValue {
+                finished = true
+                finishReason = String(format: "已达目标泵水量 %.0fmL，自动停萃", finishValue)
+            }
+            if !finished, wallElapsedS >= wallTimeoutS {
+                finished = true
+                finishReason = String(format: "达到萃取墙钟保护上限 %.0fs，自动停萃", wallTimeoutS)
+            }
+            if finished {
+                return Decision(stageIndex: stageIndex, isSoak: true, mainTarget: 0, limitTarget: 0,
+                                pumpElapsedS: pumpElapsedS, stageYieldG: currentYield, shouldStopBrew: true, finished: true,
+                                advancedThisTick: false, finishReason: finishReason, statusNote: finishReason)
+            }
+        }
+
+        // 2. 段后浸泡阶段：泵目标保持 0；浸泡结束时以最新秤重作为下一段液重基准（不计入浸泡滴漏）
+        if soakRemainingS > 0 {
+            soakRemainingS = max(0, soakRemainingS - d)
+            if soakRemainingS > 0 {
+                return Decision(stageIndex: stageIndex, isSoak: true, mainTarget: 0, limitTarget: 0,
+                                pumpElapsedS: pumpElapsedS, stageYieldG: currentYield, shouldStopBrew: false, finished: false,
+                                advancedThisTick: false, finishReason: "",
+                                statusNote: "第 \(stageIndex + 1) 段后浸泡中（剩 \(Int(ceil(soakRemainingS)))s）· 秤读数 \(Self.f1(refNetW))g")
+            }
+            let nextIdx = min(stages.count - 1, stageIndex + 1)
+            stageIndex = nextIdx
+            pumpElapsedS = 0
+            stageStartNetWeightG = refNetW
+            return pumpDecision(currentIndex: nextIdx, yield: 0, advanced: true,
+                                prefixNote: "浸泡完成，进入第 \(nextIdx + 1) 段")
+        }
+
+        // 3. 正常出水阶段：时间限制 + 本段液重限制先到先跳
+        pumpElapsedS += d
+        let s = stages[stageIndex]
+        let wLim = s.effectiveStageWeightG
+        let timeReached = pumpElapsedS >= Double(max(1, s.duration))
+        let weightReached = scaleFresh && (wLim.map { (netWeightG - stageStartNetWeightG) >= $0 } ?? false)
+
+        if timeReached || weightReached {
+            let causeText: String
+            if weightReached, let w = wLim {
+                causeText = String(format: "本段液重达 %.0fg（实出 %.1fg）", w, currentYield)
+            } else {
+                causeText = "本段运行满 \(s.duration)s"
+            }
+
+            if stageIndex >= stages.count - 1 {
+                finished = true
+                finishReason = "末段（第 \(stageIndex + 1) 段）\(causeText)，本杯完成自动停泵"
+                return Decision(stageIndex: stageIndex, isSoak: true, mainTarget: 0, limitTarget: 0,
+                                pumpElapsedS: pumpElapsedS, stageYieldG: currentYield, shouldStopBrew: true, finished: true,
+                                advancedThisTick: false, finishReason: finishReason, statusNote: finishReason)
+            }
+
+            if s.waitAfter > 0 {
+                soakRemainingS = TimeInterval(s.waitAfter)
+                pumpElapsedS = 0
+                return Decision(stageIndex: stageIndex, isSoak: true, mainTarget: 0, limitTarget: 0,
+                                pumpElapsedS: 0, stageYieldG: currentYield, shouldStopBrew: false, finished: false,
+                                advancedThisTick: true, finishReason: "",
+                                statusNote: "第 \(stageIndex + 1) 段\(causeText)，先浸泡 \(s.waitAfter)s 再进下一段")
+            }
+
+            // 无浸泡：立即推进到下一段参数，且液重基准重置为当前净秤重
+            stageIndex += 1
+            pumpElapsedS = 0
+            stageStartNetWeightG = refNetW
+            return pumpDecision(currentIndex: stageIndex, yield: 0, advanced: true,
+                                prefixNote: "第 \(stageIndex) 段\(causeText) → 立即进入下一段")
+        }
+
+        // 未达跳段条件：继续本段参数；若设了液重限制但秤当前不新鲜，在提示里明确告知按时间推进
+        var noteOverride: String? = nil
+        if wLim != nil, !scaleFresh {
+            noteOverride = "第 \(stageIndex + 1)/\(stages.count) 段 · 秤数据不新鲜，本段暂按时间推进 \(Int(pumpElapsedS))/\(s.duration)s（未按液重跳段）"
+        }
+        if let n = noteOverride {
+            let t = targets(for: s)
+            return Decision(stageIndex: stageIndex, isSoak: false, mainTarget: t.main, limitTarget: t.limit,
+                            pumpElapsedS: pumpElapsedS, stageYieldG: currentYield, shouldStopBrew: false, finished: false,
+                            advancedThisTick: false, finishReason: "", statusNote: n)
+        }
+        return pumpDecision(currentIndex: stageIndex, yield: currentYield, advanced: false, prefixNote: nil)
+    }
+}
+
+// MARK: - 电子秤重量序列流速估算（OLS 滑动窗口斜率，g/s ≈ mL/s）
+
+public struct ScaleWeightFlowEstimator: Sendable {
+    public var windowSeconds: TimeInterval
+    public private(set) var latestFlowMlS: Double = 0
+    private var samples: [(t: TimeInterval, w: Double)] = []
+
+    public init(windowSeconds: TimeInterval = 0.8) {
+        self.windowSeconds = max(0.4, windowSeconds)
+    }
+
+    public mutating func reset() {
+        samples.removeAll()
+        latestFlowMlS = 0
+    }
+
+    public mutating func addSample(time t: TimeInterval, weightG w: Double) {
+        guard t.isFinite, w.isFinite else { return }
+        if let last = samples.last {
+            guard t > last.t else { return }
+            // 去皮、放杯/取杯等阶跃跳变：旧斜率作废，重新累计窗口，避免瞬时负数或尖峰
+            if abs(w - last.w) > 6.0 {
+                samples.removeAll()
+                latestFlowMlS = 0
+            }
+        }
+        samples.append((t: t, w: w))
+        let cutoff = t - windowSeconds
+        while samples.count > 2, let first = samples.first, first.t < cutoff {
+            samples.removeFirst()
+        }
+        if samples.count > 40 { samples.removeFirst(samples.count - 40) }
+
+        guard samples.count >= 3,
+              let first = samples.first, let last = samples.last,
+              last.t - first.t >= 0.25 else {
+            latestFlowMlS = 0
+            return
+        }
+        let n = Double(samples.count)
+        let meanT = samples.reduce(0.0) { $0 + $1.t } / n
+        let meanW = samples.reduce(0.0) { $0 + $1.w } / n
+        var num = 0.0, den = 0.0
+        for s in samples {
+            let dt = s.t - meanT
+            num += dt * (s.w - meanW)
+            den += dt * dt
+        }
+        guard den > 1e-6 else { latestFlowMlS = 0; return }
+        let slope = max(0.0, num / den)
+        latestFlowMlS = min(15.0, (slope * 100).rounded() / 100.0)
+    }
+}
+
+// MARK: - 流量参考来源决策（变流参考 / UI 流速 / 曲线流量）
+
+public enum ScaleFlowReference {
+    /// 计算当前对外展示与流量参考用的流速：
+    /// - 直连秤已连接：新鲜时用秤自身上报流速（过小时用秤重差分兜底），不新鲜返回 0（绝不用机器泵流量冒充）；
+    /// - 机身桥接秤存在：遥测新鲜时用桥接秤重量速率寄存器（1423）或秤重差分估算，不新鲜返回 0；
+    /// - 完全没有任何电子秤信号：回退机器泵流量估算（避免无秤用户曲线流量恒 0），并通过 isScaleFlow=false 标识。
+    public static func resolve(directConnected: Bool,
+                               directFresh: Bool,
+                               directScaleFlowMlS: Double,
+                               bridgeScalePresent: Bool,
+                               bridgeTelemetryFresh: Bool,
+                               bridgeWeightRateG: Double,
+                               weightDerivedFlowMlS: Double,
+                               machinePumpFallbackFlowMlS: Double) -> (flowMlS: Double, isScaleFlow: Bool) {
+        func clean(_ v: Double) -> Double { (v.isFinite && v > 0) ? min(15.0, v) : 0.0 }
+        if directConnected {
+            guard directFresh else { return (0.0, true) }
+            let sf = clean(directScaleFlowMlS)
+            let wf = clean(weightDerivedFlowMlS)
+            return ((sf < 0.08 && wf > 0.35) ? wf : sf, true)
+        }
+        if bridgeScalePresent {
+            guard bridgeTelemetryFresh else { return (0.0, true) }
+            let rate = clean(bridgeWeightRateG)
+            let wf = clean(weightDerivedFlowMlS)
+            return (rate > 0.05 ? rate : wf, true)
+        }
+        return (clean(machinePumpFallbackFlowMlS), false)
+    }
+}
+
+// MARK: - 萃取工作台运行态同步策略（纯函数，防止自由锁自锁与残压复活）
+
+public enum BrewSessionSyncPolicy {
+    public static let idleConfirmTicks = 2
+
+    /// 机身是否处于真实萃取运行状态（残压不参与判定：停泵后管路残压高不是“还在萃取”）。
+    public static func isBodyRunning(runStatus: MachineRunStatus, isHostCurveActive: Bool) -> Bool {
+        if isHostCurveActive { return true }
+        switch runStatus {
+        case .profile, .manual, .freeVariable: return true
+        case .idle, .unknown, .cleaning, .waterFlow: return false
+        }
+    }
+
+    /// 工作台是否仍在萃取运行态。
+    /// - App 主动发起的切维度/接管过渡（isTransitioning）保持连续运行，不闪回待机；
+    /// - 机身回 idle 等非运行状态后，仅允许极短 1–2 拍防抖桥接，随后必须由 finishCup 收尾，绝不靠 freeSessionLocked 永久自锁。
+    public static func isLiveRunning(stopping: Bool,
+                                     userStopRequested: Bool,
+                                     stopUnconfirmed: Bool,
+                                     finished: Bool,
+                                     isStarting: Bool,
+                                     isTransitioning: Bool,
+                                     isBodyRunning: Bool,
+                                     bodyIdleTicks: Int,
+                                     sawRunningOrLocked: Bool,
+                                     startupElapsedS: Double?,
+                                     startupGraceS: Double = 2.5) -> Bool {
+        if stopping || userStopRequested || stopUnconfirmed || finished { return false }
+        if isTransitioning || isBodyRunning { return true }
+        if isStarting { return true }
+        if sawRunningOrLocked && bodyIdleTicks < idleConfirmTicks { return true }
+        if !sawRunningOrLocked, let el = startupElapsedS, el.isFinite, el >= 0, el < startupGraceS { return true }
+        return false
+    }
+}
