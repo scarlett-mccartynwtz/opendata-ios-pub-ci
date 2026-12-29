@@ -944,6 +944,7 @@ final class MachineManager: ObservableObject {
     private var litaLastReg15WriteNote: String = ""
     private var litaProbePeakPressure: Double = 0
     private var litaProbeMaxClockRaw: Int = -1
+    private var litaProbeSawRunCoil: Bool = false
 
     /// 自由会话是否已被机身真实确认（区别于仅处于握手宽限可写 1419 的阶段）：UI 据此区分「启动确认中」与「停止自由萃取」。
     var isFreeSessionConfirmedLive: Bool {
@@ -2481,7 +2482,7 @@ final class MachineManager: ObservableObject {
         _ = (v1419, v1420)
         let pkS = litaProbeMaxClockRaw >= 0 ? String(format: "%.1f", Double(litaProbeMaxClockRaw) / 10.0) : "--"
         let pkP = String(format: "%.1f", litaProbePeakPressure)
-        return "fw\(fw) r15=\(r15)(\(litaLastReg15WriteNote)) m1465=\(m1465) 报\(err) [\(lastLITACoilDebug)] 钟\(bS)→\(lS)/峰\(pkS) 压峰\(pkP) \(litaLastPulseNote)"
+        return "fw\(fw) r15=\(r15)(\(litaLastReg15WriteNote)) m1465=\(m1465) 报\(err) [\(lastLITACoilDebug)] 钟\(bS)→\(lS)/峰\(pkS) 压峰\(pkP) 运行位:\(litaProbeSawRunCoil ? 1 : 0) \(litaLastPulseNote)"
     }
 
     private func stopBrewingInternal() async throws {
