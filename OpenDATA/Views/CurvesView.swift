@@ -1313,7 +1313,7 @@ struct ProfileTargetTimelineCard: View, Equatable {
     static func == (lhs: ProfileTargetTimelineCard, rhs: ProfileTargetTimelineCard) -> Bool {
         lhs.profile == rhs.profile
             && lhs.pressureOnly == rhs.pressureOnly
-            && lhs.focusMetric.wrappedValue == rhs.focusMetric.wrappedValue
+            && lhs.focusMetric == rhs.focusMetric
     }
     @Environment(\.colorScheme) private var scheme
 

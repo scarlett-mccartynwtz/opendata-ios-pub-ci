@@ -750,7 +750,7 @@ final class AppModel: ObservableObject {
         let clPhase = closedLoop.phase
         if clPhase == .extracting || clPhase == .taring {
             if trackerActive { trackerActive = false }
-            if clPhase == .extracting, liveCurveSamples != closedLoop.liveSamples { liveCurveSamples = closedLoop.liveSamples }
+            if clPhase == .extracting { liveCurveSamples = closedLoop.liveSamples }
             return
         }
 
