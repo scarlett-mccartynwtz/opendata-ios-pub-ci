@@ -9,7 +9,90 @@ import Foundation
 /// - LITA 液重计数安全红线：LitaLite 与 LitaPatch 均实测萃取中 1412/1415 重量寄存器恒为 0，机身按 g 停机不可靠；1411（mL）累加正常。故 LITA 曲线统一用水量模式停机，液重目标折算安全等效水量 mL 兜底，有电子秤时由 App 按秤重提前停。
 public enum LITAControlPolicy {
     public static let freehandUnsupportedMessage = "当前手滑通道暂不可用。LITA 可使用机身冲煮头顶部触摸拨环实时手动变压，或手动定压与分段变压曲线。"
-    public static let freehandHandshakeFailedMessage = "LITA 实时手滑（157/1419）本次握手未响应，已自动安全复位并恢复配置。部分 LITA 固件不吃这套序列；实时手动变压请直接滑动机身冲煮头顶部的触摸拨环，或使用「手动定压 / 分段变压曲线」。"
+    public static let freehandHandshakeFailedMessage = "LITA 实时手滑（157/1419）启动未确认，已自动安全复位并恢复原配置。"
+
+    // MARK: - LITA 真机启动时序与判活策略（v0.10.4，交叉验证自 exact-extract / Crema / LitaLite 官方抓包）
+
+    /// LITA 段表 time/await 秒×1000 后存进 STM32 16 位寄存器，65535ms 上限即单段最长 65 秒；超过会溢出回绕成更短时长。
+    public static let litaMaxStageSeconds = 65
+
+    /// DATA-S 原有点动脉冲保持时长（毫秒）：严格保持 100ms 不变。
+    public static let dataCoilHoldMs = 100
+    /// LITA 首次尝试脉冲保持时长（毫秒）：0ms 额外等待、ON echo 收到立即发 OFF（与 exact-extract 真机验证过的 pressCoil 一致，空中间隔约 20–35ms）。
+    public static let litaFirstPulseHoldMs = 0
+    /// LITA 受控二次尝试脉冲保持时长（毫秒）：35ms 额外等待（空中间隔约 40–50ms，对齐官方 App 抓包 ~50ms，避开 Crema 实测 >100ms 不稳定的区间）。
+    public static let litaRetryPulseHoldMs = 35
+    /// LITA 自由模式启动宽限（秒）：握手确认期间即允许写入实时目标 1419（参考 exact-extract SafetyPolicy.freeRunStartGrace）。
+    public static let litaFreeStartGraceSeconds: Double = 4.0
+    /// LITA 上传曲线后的 FC03 回读是否作为「不允许启动」的硬阻断：false（写帧 FC06/FC10 echo 已严格校验；exact-extract/Crema/GeeFlow 均不做回读相等硬门禁）。
+    public static let litaBlocksOnReadbackMismatch = false
+
+    /// 点动脉冲 ON 保持毫秒数（仅 LITA 分支使用；DATA-S 恒为 100ms）。
+    public static func coilHoldMs(isLita: Bool, overrideMs: Int?) -> Int {
+        if !isLita { return dataCoilHoldMs }
+        if let overrideMs { return max(0, min(80, overrideMs)) }
+        return litaFirstPulseHoldMs
+    }
+
+    /// 机内萃取计时器 1405（0.1s 单位）是否相对启动前基线走动（待机时 1405 冻结在上杯值，只有计时推进才证明机器会话在跑）。
+    public static func shotClockAdvanced(elapsedNow: Double?, baseElapsed: Double?, minDelta: Double = 0.15) -> Bool {
+        guard let now = elapsedNow, let base = baseElapsed, now.isFinite, base.isFinite else { return false }
+        return now > base && (now - base) >= minDelta
+    }
+
+    /// LITA 自由手滑会话是否已活（0 bar 起步时压力/水量本就不涨，不能只靠水压；状态线圈位或 1405 走时或压力/水量任一成立即可）。
+    public static func litaFreeRunConfirmed(
+        status: MachineRunStatus,
+        elapsedNow: Double?,
+        baseElapsed: Double?,
+        pressureBar: Double?,
+        volumeMl: Double?,
+        baseVolumeMl: Double?
+    ) -> Bool {
+        if status == .freeVariable || status == .profile || status == .manual { return true }
+        if status != .cleaning && status != .waterFlow && status != .unknown {
+            if shotClockAdvanced(elapsedNow: elapsedNow, baseElapsed: baseElapsed) { return true }
+            if let v = volumeMl, let bv = baseVolumeMl, v - bv >= 3.0 { return true }
+        }
+        if let p = pressureBar, p >= 0.5 { return true }
+        return false
+    }
+
+    /// LITA 原生曲线（Legacy + coil 150）启动是否已生效。
+    public static func litaProfileRunConfirmed(
+        status: MachineRunStatus,
+        elapsedNow: Double?,
+        baseElapsed: Double?,
+        pressureBar: Double?,
+        volumeMl: Double?,
+        baseVolumeMl: Double?
+    ) -> Bool {
+        if status == .profile || status == .freeVariable || status == .manual { return true }
+        if status != .cleaning && status != .waterFlow && status != .unknown {
+            if shotClockAdvanced(elapsedNow: elapsedNow, baseElapsed: baseElapsed) { return true }
+            if let v = volumeMl, let bv = baseVolumeMl, v - bv >= 3.0 { return true }
+        }
+        if let p = pressureBar, p >= 0.5 { return true }
+        return false
+    }
+
+    /// 在需要补发一次启动脉冲前，先确认机器确实仍处待机（防误把正在运行的机器 toggle 成停止）。
+    public static func litaMachineConfirmedStillIdle(
+        status: MachineRunStatus,
+        elapsedNow: Double?,
+        baseElapsed: Double?,
+        pressureBar: Double?,
+        volumeMl: Double?,
+        baseVolumeMl: Double?,
+        errorCode: Int?
+    ) -> Bool {
+        guard status == .idle || status == .unknown else { return false }
+        if let e = errorCode, e != 0 { return false }
+        if shotClockAdvanced(elapsedNow: elapsedNow, baseElapsed: baseElapsed, minDelta: 0.15) { return false }
+        if let p = pressureBar, p >= 0.4 { return false }
+        if let v = volumeMl, let bv = baseVolumeMl, v - bv >= 2.0 { return false }
+        return true
+    }
     public static let seqAutoUnsupportedMessage = "LITA 不支持 DATA-S 的 App 实时变流会话手冲；可使用「手动壶冲 App 引导」或机身原生曲线。"
 
     /// 已验证可用于 App 托管限幅曲线与机器自动变流手冲的实时会话（LITA 仍保持关闭，避免未握手的 1419 外环驱动曲线）。
@@ -52,7 +135,7 @@ public enum LITAControlPolicy {
 
     /// LITA 手动定压：用单段压力优先曲线走已验证的 Legacy 槽位 + coil 150 开/停，不使用 LITA 上语义为「触发已存配方/raw valve」的 154 线圈。
     public static func manualPressureProfile(timeS: Double, pressureBar: Double, brewTempC: Int) -> BrewProfile {
-        let dur = min(120, max(3, Int(timeS.rounded())))
+        let dur = min(litaMaxStageSeconds, max(3, Int(timeS.rounded())))
         let p = min(12.0, max(0.5, pressureBar))
         let vol = min(250.0, max(40.0, Double(Int((Double(dur) * 5.0).rounded(.up)))))
         let st = BrewStage(label: "手动定压", duration: dur, priority: .pressure, pressure: p, flow: 0, waitAfter: 0)
@@ -96,7 +179,7 @@ public enum LITAControlPolicy {
         var merged = rawStages.filter { $0.active || $0.dur > 0 }
         if merged.isEmpty || !merged.contains(where: { $0.active }) {
             let fbP = max(1.0, min(12.0, pts.map { $0.pressure }.max() ?? 9.0))
-            return [BrewStage(label: "轨迹", duration: min(120, max(5, totalSec)), priority: .pressure, pressure: fbP, flow: 0, waitAfter: 0)]
+            return [BrewStage(label: "轨迹", duration: min(litaMaxStageSeconds, max(5, totalSec)), priority: .pressure, pressure: fbP, flow: 0, waitAfter: 0)]
         }
         // 去掉非活动尾部段（避免无意义空泵时段超上限）
         while let lastItem = merged.last, !lastItem.active, merged.count > 1 { merged.removeLast() }
@@ -105,8 +188,8 @@ public enum LITAControlPolicy {
         for item in merged where item.active {
             let remaining = 180 - wallUsed
             guard remaining > 0, out.count < 12 else { break }
-            let d = max(1, min(min(120, item.dur), remaining))
-            let w = min(item.wait, min(120, max(0, remaining - d)))
+            let d = max(1, min(min(litaMaxStageSeconds, item.dur), remaining))
+            let w = min(item.wait, min(litaMaxStageSeconds, max(0, remaining - d)))
             let st: BrewStage
             if rec.mode == .flow {
                 st = BrewStage(label: "轨迹\(out.count + 1)", duration: d, priority: .flow, pressure: 0, flow: min(10.0, max(0.5, item.f)), waitAfter: w)

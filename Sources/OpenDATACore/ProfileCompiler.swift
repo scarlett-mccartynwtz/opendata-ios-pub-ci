@@ -184,6 +184,21 @@ public enum ProfileCompiler {
                            bindExtraWrite: bindExtra, commitCoil: commitCoil, usesRecordingTable: true)
     }
 
+    /// LITA 真机防溢出校验：段表 time 与 await 字会被固件乘以 1000 存入 16 位寄存器（最大 65535ms ≈ 65s），
+    /// 若编译后的 Legacy 写入计划中任一段时长或段间浸泡超过 65 秒则返回第几段（1 起），未超返回 nil。
+    /// DATA-S 不使用此限制（DATA-S 上限 120s 保持不变）。
+    public static func litaOverflowStageNumber(in plan: ProfilePlan) -> Int? {
+        let stageWrites = plan.writes.filter { $0.address >= plan.base + 8 && $0.values.count == 6 }
+        for (idx, w) in stageWrites.enumerated() {
+            let dur = w.values[0]
+            let wait = w.values[3]
+            if dur > LITAControlPolicy.litaMaxStageSeconds || wait > LITAControlPolicy.litaMaxStageSeconds || dur < 0 || wait < 0 {
+                return idx + 1
+            }
+        }
+        return nil
+    }
+
     public static func buildPlan(profile: BrewProfile, isBinding: Bool = false,
                                  format: ProfileFormat,
                                  finishOverride: (kind: FinishKind, value: Double)? = nil,
