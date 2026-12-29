@@ -33,7 +33,7 @@
 		<true/>
 	</dict>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>用于通过蓝牙连接温豆季 DATA-S 咖啡机、BOOKOO Motto80 磨豆机、黑镜 ESP / BOOKOO 电子秤，以及蓝牙小票机或硕方标签机打印杯贴。</string>
+	<string>用于通过蓝牙连接温豆季 DATA-S / LITA 咖啡机、BOOKOO Motto80 磨豆机、Acaia / 黑镜 ESP / BOOKOO 电子秤，以及蓝牙小票机或硕方标签机打印杯贴。</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
 	<string>用于连接温豆季 DATA-S 咖啡机、BOOKOO Motto80 磨豆机与蓝牙电子秤。</string>
 	<key>NSBonjourServices</key>

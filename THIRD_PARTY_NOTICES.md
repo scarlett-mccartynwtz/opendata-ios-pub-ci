@@ -19,3 +19,6 @@
 ## 电子秤协议
 - TIMEMORE Coffee `open-scale-protocol`（泰摩黑镜 ESP / DOT 公开蓝牙协议文档与实机抓包向量）。
 - BOOKOO 蓝牙秤社区公开协议格式（OpenHOYI `Protocol.kt` 测试向量核对）。
+- **Acaia Corp. —《Acaia Open Protocol》v1.0 与官方 AcaiaSDK**（https://github.com/acaia/AcaiaSDK）：
+  - 协议规范文档（`protocol/acaia-open-protocol.md`）：Copyright © 2026 Acaia Corp., licensed under **Creative Commons Attribution 4.0 International (CC BY 4.0)**（https://creativecommons.org/licenses/by/4.0/）。本仓库 `Sources/OpenDATACore/AcaiaScaleProtocol.swift` 依据该规范实现并保留署名。
+  - 协议测试向量（`protocol/vectors/*.json`）：Copyright © 2026 Acaia Corp., licensed under **Apache License, Version 2.0**（随本仓库 `LICENSE` 或 Apache-2.0 条款提供）。已按官方说明原样嵌入 `Tests/OpenDATACoreTests/V0105AcaiaScaleTests.swift` 用于回归校验。

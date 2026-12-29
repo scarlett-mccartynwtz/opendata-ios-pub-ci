@@ -4,12 +4,14 @@ public enum DirectScaleKind: String, Codable, CaseIterable, Sendable {
     case timemoreESP
     case timemoreStandard
     case bookoo
+    case acaia
 
     public var title: String {
         switch self {
         case .timemoreESP: return "泰摩黑镜 ESP"
         case .timemoreStandard: return "泰摩黑镜（DOT / 新版）"
         case .bookoo: return "BOOKOO 电子秤"
+        case .acaia: return "Acaia 电子秤"
         }
     }
 }
@@ -177,6 +179,11 @@ public enum DirectScaleClassifier {
     public static func classify(name: String, serviceUUIDs: [String], manufacturerData: Data?) -> DirectScaleKind? {
         let n = name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         let services = Set(serviceUUIDs.map { canonicalBLEUUID($0) })
+        // Acaia 官方协议型号前缀匹配：不 trim、严格按前缀（官方第 2.1 节）。
+        // 放在泰摩/BOOKOO 名称兜底之前，避免特殊名称误判；磨豆机名不会命中 Acaia 前缀。
+        if AcaiaModelProfile(advertisedName: name) != nil {
+            return .acaia
+        }
         // 关键防误识：BOOKOO MT80 / Motto80 磨豆机广播名同样含 "bookoo"，且只广播 FFFF 与名称、不含 0x0FFE。
         // 只要不是明确携带秤专属 0x0FFE 服务的设备，所有磨豆机名一律不得归类为电子秤，防止误连抢占磨豆机蓝牙。
         let isBookooScaleService = services.contains(BookooCodec.serviceUUID)

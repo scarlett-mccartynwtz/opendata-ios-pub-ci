@@ -116,6 +116,21 @@ private final class ScaleBLETransport: NSObject, CBCentralManagerDelegate, CBPer
 
     private func drain() {
         guard let p = active, let c = writeChar, !pendingWrites.isEmpty else { return }
+        if kind == .acaia {
+            // Acaia Open Protocol 2.2 要求优先 Write Without Response；canSendWriteWithoutResponse 为 false 时排队等待。
+            if c.properties.contains(.writeWithoutResponse) {
+                while !pendingWrites.isEmpty && p.canSendWriteWithoutResponse {
+                    let next = pendingWrites.removeFirst()
+                    p.writeValue(next, for: c, type: .withoutResponse)
+                }
+            } else if c.properties.contains(.write) {
+                guard !writeInFlight else { return }
+                let next = pendingWrites.removeFirst()
+                writeInFlight = true
+                p.writeValue(next, for: c, type: .withResponse)
+            }
+            return
+        }
         // 与 OpenHOYI DeviceSession 一致：优先 withResponse（特征声明支持 .write 时），否则 withoutResponse
         if c.properties.contains(.write) {
             guard !writeInFlight else { return }
@@ -161,7 +176,7 @@ private final class ScaleBLETransport: NSObject, CBCentralManagerDelegate, CBPer
         let mfg = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
         guard let k = DirectScaleClassifier.classify(name: name, serviceUUIDs: uuids, manufacturerData: mfg) else { return }
         peripherals[peripheral.identifier] = peripheral
-        let displayName = name.isEmpty ? "BOOKOO/电子秤" : name
+        let displayName = name.isEmpty ? k.title : name
         onDiscover?(DirectScaleCandidate(id: peripheral.identifier, name: displayName, kind: k, rssi: RSSI.intValue))
     }
 
@@ -225,6 +240,10 @@ private final class ScaleBLETransport: NSObject, CBCentralManagerDelegate, CBPer
 
     private func finishDiscovery(_ peripheral: CBPeripheral) {
         guard peripheral == active else { return }
+        if kind == .acaia {
+            finishAcaiaDiscovery(peripheral)
+            return
+        }
         let nCB = targetNotifyCBUUID()
         let wCB = targetWriteCBUUID()
         let nStr = kind == .bookoo ? BookooCodec.notifyUUID : TimemoreCodec.notifyUUID
@@ -267,6 +286,49 @@ private final class ScaleBLETransport: NSObject, CBCentralManagerDelegate, CBPer
         readyEmitted = true
         connectInProgress = false
         onReady?(kind)
+    }
+
+    private func finishAcaiaDiscovery(_ peripheral: CBPeripheral) {
+        let allServices = peripheral.services ?? []
+        let offeredUUIDs = allServices.map { $0.uuid.uuidString }
+        guard let spec = AcaiaScaleCodec.preferredService(in: offeredUUIDs),
+              let service = allServices.first(where: { canonicalBLEUUID($0.uuid.uuidString).lowercased() == spec.serviceUUID }) else {
+            let seen = diagnosticUUIDs.prefix(14).joined(separator: " ")
+            failSession("未发现 Acaia GATT 服务（官方支持 1820 / 49535343 / FE40）。已发现：\(seen)")
+            return
+        }
+        let chars = service.characteristics ?? []
+        let nCB = CBUUID(string: spec.notifyUUID)
+        let wCB = CBUUID(string: spec.writeUUID)
+        var foundW: CBCharacteristic?
+        var foundN: CBCharacteristic?
+        for c in chars {
+            if matchesUUID(c.uuid, expectedUUIDString: spec.writeUUID, expectedCB: wCB) { foundW = c }
+            if matchesUUID(c.uuid, expectedUUIDString: spec.notifyUUID, expectedCB: nCB) { foundN = c }
+        }
+        guard let wc = foundW, let nc = foundN else {
+            let hint = canonicalBLEUUID(nCB.uuidString) == canonicalBLEUUID(wCB.uuidString)
+                ? "需 \(shortID(nCB)) 单特征双向"
+                : "需 \(shortID(nCB)) 通知 / \(shortID(wCB)) 写入"
+            let seen = chars.map { "\($0.uuid.uuidString)(\($0.properties.rawValue))" }.joined(separator: " ")
+            failSession("Acaia 服务 \(shortID(service.uuid)) 下\(hint)；实际：\(seen)")
+            return
+        }
+        guard wc.properties.contains(.write) || wc.properties.contains(.writeWithoutResponse) else {
+            failSession("Acaia 写入特征 \(shortID(wc.uuid)) 不支持写操作")
+            return
+        }
+        writeChar = wc
+        notifyChar = nc
+        peripheral.setNotifyValue(true, for: nc)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard let self else { return }
+            if self.notifyChar === nc && nc.isNotifying && !self.readyEmitted {
+                self.notifyEnabled = true
+                self.completeReady()
+            }
+        }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
@@ -323,6 +385,11 @@ final class DirectScaleManager: ObservableObject {
 
     private let transport = ScaleBLETransport()
     private var timemoreStream = TimemoreStream()
+    private var acaiaSession: AcaiaSessionCore?
+    private var acaiaSessionTask: Task<Void, Never>?
+    private var acaiaFlow = AcaiaFlowEstimator()
+    private var pendingAdvertisedName = ""
+    private var acaiaLivenessNotice: String?
     private var lastTareAckSuccess = false
     private var tareCounter = 0
     private var demoCupWeightG = 0.0
@@ -361,7 +428,10 @@ final class DirectScaleManager: ObservableObject {
                 self.connectingCandidateID = nil
                 self.connectedName = ""
                 self.lastSampleAt = nil
-                if let err {
+                if let notice = self.acaiaLivenessNotice {
+                    self.acaiaLivenessNotice = nil
+                    self.statusText = notice
+                } else if let err {
                     self.statusText = "连接失败：\(err)"
                 } else {
                     self.statusText = "未连接直连电子秤"
@@ -413,6 +483,9 @@ final class DirectScaleManager: ObservableObject {
 
     func connect(candidate: DirectScaleCandidate) {
         disconnectDemoOnly()
+        stopAcaiaSession()
+        acaiaLivenessNotice = nil
+        pendingAdvertisedName = candidate.name
         connectAttempt += 1
         let myAttempt = connectAttempt
         isScanning = false
@@ -431,10 +504,11 @@ final class DirectScaleManager: ObservableObject {
             guard self.connectAttempt == myAttempt, !self.isConnected else { return }
             self.transport.disconnect()
             self.connectingCandidateID = nil
+            let brand = candidate.kind == .acaia ? "Acaia" : (candidate.kind == .bookoo ? "BOOKOO" : "泰摩")
             if candidate.rssi <= -85 {
-                self.statusText = "连接超时：信号偏弱（\(candidate.rssi) dBm）。请把手机靠近电子秤 1 米内、关闭 BOOKOO 官方 App 后重试"
+                self.statusText = "连接超时：信号偏弱（\(candidate.rssi) dBm）。请把手机靠近电子秤 1 米内、关闭 \(brand) 官方 App 后重试"
             } else {
-                self.statusText = "连接超时：请确认电子秤已开机、未连接 BOOKOO 官方 App 或其他手机（若弹出蓝牙配对框请点允许）"
+                self.statusText = "连接超时：请确认电子秤已开机、未连接 \(brand) 官方 App 或其他手机（若弹出蓝牙配对框请点允许）"
             }
         }
     }
@@ -442,13 +516,18 @@ final class DirectScaleManager: ObservableObject {
     func connectDemoScale(kind: DirectScaleKind = .bookoo) {
         connectAttempt += 1
         connectingCandidateID = nil
+        stopAcaiaSession()
         transport.disconnect()
         isDemoScale = true
         demoKind = kind
         self.kind = kind
         isConnected = true
         isScanning = false
-        connectedName = kind == .bookoo ? "BOOKOO 演示直连秤" : "黑镜 ESP 演示直连秤"
+        switch kind {
+        case .bookoo: connectedName = "BOOKOO 演示直连秤"
+        case .acaia: connectedName = "Acaia 演示直连秤"
+        default: connectedName = "黑镜 ESP 演示直连秤"
+        }
         weightG = 0
         demoCupWeightG = 0
         flowMlS = 0
@@ -460,6 +539,7 @@ final class DirectScaleManager: ObservableObject {
     func disconnect() {
         connectAttempt += 1
         connectingCandidateID = nil
+        stopAcaiaSession()
         if isDemoScale { disconnectDemoOnly(); return }
         transport.disconnect()
         isConnected = false
@@ -470,6 +550,7 @@ final class DirectScaleManager: ObservableObject {
     }
 
     private func disconnectDemoOnly() {
+        stopAcaiaSession()
         guard isDemoScale else { return }
         isDemoScale = false
         isConnected = false
@@ -486,6 +567,12 @@ final class DirectScaleManager: ObservableObject {
         connectingCandidateID = nil
         timemoreStream.reset()
         lastTareVerified = false
+        if kind == .acaia {
+            let prof = AcaiaModelProfile(advertisedName: pendingAdvertisedName) ?? .pearlOrLunar
+            statusText = "Acaia \(prof.shortTitle) 已连接，正在握手…"
+            startAcaiaSession()
+            return
+        }
         statusText = "\(kind.title) 已连接"
         let intervals = BookooCodec.initializationIntervals
         Task { [weak self] in
@@ -516,6 +603,11 @@ final class DirectScaleManager: ObservableObject {
             flowMlS = s.flowMlS
             if let b = s.batteryPercent { batteryPercent = b }
             lastSampleAt = Date()
+        } else if kind == .acaia {
+            guard var session = acaiaSession else { return }
+            let outs = session.receive(data, nowMs: Self.monotonicMs())
+            acaiaSession = session
+            emitAcaiaOutputs(outs)
         } else {
             for msg in timemoreStream.push(data) {
                 switch msg {
@@ -548,7 +640,20 @@ final class DirectScaleManager: ObservableObject {
         let mySeq = tareCounter
         lastTareAckSuccess = false
         let started = Date()
-        transport.write(kind == .timemoreESP ? TimemoreCodec.tareESP : (kind == .bookoo ? BookooCodec.tare : TimemoreCodec.tareStandard))
+        let tareCmd: Data
+        switch kind {
+        case .timemoreESP:
+            tareCmd = TimemoreCodec.tareESP
+        case .timemoreStandard:
+            tareCmd = TimemoreCodec.tareStandard
+        case .bookoo:
+            tareCmd = BookooCodec.tare
+        case .acaia:
+            acaiaFlow.reset()
+            flowMlS = 0
+            tareCmd = AcaiaScaleCodec.tare
+        }
+        transport.write(tareCmd)
 
         for _ in 0..<18 {
             try? await Task.sleep(nanoseconds: 150_000_000)
@@ -578,5 +683,73 @@ final class DirectScaleManager: ObservableObject {
         weightG = demoCupWeightG + Double.random(in: -0.03...0.03)
         flowMlS = max(0, real.flow)
         lastSampleAt = Date()
+    }
+
+    // MARK: - Acaia Open Protocol 会话驱动
+
+    private static func monotonicMs() -> Int {
+        Int(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+    }
+
+    private func startAcaiaSession() {
+        stopAcaiaSession()
+        acaiaFlow.reset()
+        let advName = pendingAdvertisedName
+        let profile = AcaiaModelProfile(advertisedName: advName) ?? .pearlOrLunar
+        var session = AcaiaSessionCore(model: profile,
+                                       sendsHeartbeat: AcaiaModelProfile.needsHeartbeat(advertisedName: advName))
+        let initial = session.start(nowMs: Self.monotonicMs())
+        acaiaSession = session
+        emitAcaiaOutputs(initial)
+
+        acaiaSessionTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                guard !Task.isCancelled, let self else { return }
+                guard self.isConnected, self.kind == .acaia, !self.isDemoScale else { return }
+                self.tickAcaiaSession()
+            }
+        }
+    }
+
+    private func tickAcaiaSession() {
+        guard kind == .acaia, isConnected, !isDemoScale, var session = acaiaSession else { return }
+        let outs = session.advance(nowMs: Self.monotonicMs())
+        acaiaSession = session
+        emitAcaiaOutputs(outs)
+    }
+
+    private func emitAcaiaOutputs(_ outputs: [AcaiaSessionOutput]) {
+        for out in outputs {
+            switch out {
+            case .send(let data):
+                transport.write(data)
+            case .weight(let reading):
+                let w = reading.weightG
+                weightG = w
+                flowMlS = acaiaFlow.addSample(time: Date().timeIntervalSince1970, weightG: w)
+                lastSampleAt = Date()
+            case .battery(let pct):
+                if pct >= 0 && pct <= 100 {
+                    batteryPercent = pct
+                }
+            case .lost:
+                // 官方规范第 4 节：连续 5 秒没有收到任何有效帧，视为连接丢失并主动断开。
+                let msg = "Acaia 超过 5 秒未收到数据已断开（请检查秤是否休眠关机、bt_SEt 蓝牙是否为 On，或被官方 App 占用）"
+                acaiaLivenessNotice = msg
+                statusText = msg
+                stopAcaiaSession()
+                transport.disconnect()
+                isConnected = false
+                return
+            }
+        }
+    }
+
+    private func stopAcaiaSession() {
+        acaiaSessionTask?.cancel()
+        acaiaSessionTask = nil
+        acaiaSession = nil
+        acaiaFlow.reset()
     }
 }

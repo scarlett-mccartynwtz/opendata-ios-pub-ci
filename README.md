@@ -2,7 +2,16 @@
 
 基于 [boolean93/openhoyi](https://github.com/boolean93/openhoyi)（GPL-2.0-only）默认 **STUDIO**（xBloom/Braun 风格）界面移植并适配温豆季 DATA-S 的 iOS App（SwiftUI，未签名 IPA）。
 
-## 当前版本 v0.4.1
+## 当前版本 v0.10.5（构建号 44）
+- **新增 Acaia 电子秤手机直连（Acaia Open Protocol 官方开放协议）**：
+  - 支持 **Lunar（含 Lunar 2021）、Pearl（含 Pearl 2021）、Pearl S、Pyxis / Pyxis 2（Pyxis Black）、Onyx、Cinco、Cosmo、Umbra / Umbra Duo** 等官方开放协议机型，按广播名严格前缀识别（不 trim、支持大小写差异）+ 连接后按设备实际 GATT 服务自动匹配。
+  - 完整支持官方三组 GATT 服务组合（按 `1820` → ISSC `49535343` → `FE40` 优先级匹配，含 `1820` 下 `2A80` 单特征双向收发），写入优先 **Write Without Response** 并遵循 `canSendWriteWithoutResponse` 背压。
+  - 连接序列严格按官方第 4 节：仅对 `PROCHBT` 前缀秤发送 2 秒心跳、立即 `IDENTIFY`、150ms 后 `NOTIFICATION_REQUEST`、1 秒无回包自动重发 `IDENTIFY`、连续 5 秒无有效帧判失联保护断开；并补发一次官方允许的 `STATUS_REQUEST` 立即获取电量与单位。
+  - 数据层统一处理官方型号差异：Cinco/Pyxis 小数位取状态消息单位、Onyx 4 字节计时器子项偏移、**盎司（小数位 3/4/5）自动精确换算为克**（`1 oz = 28.349523125 g`），保证全 App 重量、自动去皮归零、闭环到量停萃、AI/MCP 读数单位一致。
+  - Acaia 协议本身不推流速，内置滑动窗口最小二乘流速估算器（0.8s 窗口 + EMA 平滑，去皮瞬间重置窗口防负尖峰），萃取曲线可正常显示 Acaia 流速。
+  - 单元测试内嵌 Acaia 官方 6 组 JSON 测试向量全部用例（CC BY 4.0 / Apache 2.0 署名见 `THIRD_PARTY_NOTICES.md`）。
+
+## 历史版本 v0.4.1
 - **新增「水箱模式 / 上水模式」供水切换**：
   - 设置 →「咖啡机与安全保护」分段切换「水箱模式 / 上水模式」，萃取页「工具」弹窗内也可一键切换；模式自动本地持久保存。
   - **上水模式（外接水桶/净水器上水）下自动关闭缺水报警**：自动向机器写入寄存器 396 = 0 关闭官方缺水报警保护，开关显示为关闭且在上水模式下锁定；同时屏蔽 App 内 E1 缺水、E8 水位异常的报警横幅、启动拦截、安全检查拦截与闭环紧急停萃（E2–E7 等其他故障保护照常生效）。重连咖啡机后也会自动补写关闭缺水报警。

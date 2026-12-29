@@ -508,6 +508,7 @@ struct SettingsView: View {
                     Link("DATA-S 协议参考：Wendougee SDK", destination: URL(string: "https://github.com/Wendougee/wendougee-sdk")!)
                     Link("OpenHOYI 开源原型（GPL-2.0）", destination: URL(string: "https://github.com/boolean93/openhoyi")!)
                     Link("BOOKOO Motto80 官方 BLE 协议（MIT）", destination: URL(string: "https://github.com/BooKooCode/OpenSource")!)
+                    Link("Acaia Open Protocol 官方规范与 SDK", destination: URL(string: "https://github.com/acaia/AcaiaSDK")!)
                     HStack {
                         Text("版本").font(.subheadline)
                         Spacer()

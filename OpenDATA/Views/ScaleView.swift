@@ -200,7 +200,7 @@ struct ScaleView: View {
                 .buttonStyle(.plain)
             }
 
-            Text("支持泰摩黑镜 ESP / 泰摩标准款 / BOOKOO（公开协议）。连接时请关闭对应官方 App 以免抢占蓝牙；BOOKOO 若弹出系统配对框请点「允许/配对」。")
+            Text("支持 Acaia（Lunar / Pearl / Pearl S / Pyxis / Onyx / Cinco 等官方开放协议机型）、泰摩黑镜 ESP / 泰摩标准款、BOOKOO（公开协议）。连接时请关闭对应官方 App 以免抢占蓝牙；Acaia 秤需先在秤设置里把蓝牙 bt_SEt 设为 On；BOOKOO 若弹出系统配对框请点「允许/配对」。")
                 .font(.system(size: 12))
                 .foregroundColor(Theme.studioMuted(scheme))
                 .fixedSize(horizontal: false, vertical: true)
@@ -378,6 +378,7 @@ struct ScaleView: View {
         case .timemoreESP: return "泰摩黑镜 ESP"
         case .timemoreStandard: return "泰摩标准款"
         case .bookoo: return "BOOKOO"
+        case .acaia: return "Acaia"
         }
     }
 }
