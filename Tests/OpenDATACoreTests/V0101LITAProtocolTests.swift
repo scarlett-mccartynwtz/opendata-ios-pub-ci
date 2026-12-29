@@ -30,7 +30,7 @@ final class V0101LITAProtocolTests: XCTestCase {
         XCTAssertEqual(w.writes[1].address, 2056)
         XCTAssertEqual(w.writes[2].address, 2065)
         XCTAssertEqual(w.writes[0].values[0], 1, "LITA 表头统一水量模式（callswitch=1）")
-        XCTAssertEqual(w.writes[0].values[4], Int(LITAControlPolicy.equivalentVolumeMl(forWeightG: 36).rounded()))
+        XCTAssertEqual(w.writes[0].values[4], Int(LITAControlPolicy.curveWeightFuseMl(forWeightG: 36, scaleAssisted: false).rounded()))
         XCTAssertEqual(w.writes[0].values[5], 0, "LITA 不再写机身不会递减的称重目标字")
 
         let dsW = try ProfileCompiler.buildPlan(profile: sampleWeightProfile(), format: .legacy, isLita: false)
@@ -162,7 +162,7 @@ final class V0101LITAProtocolTests: XCTestCase {
         wp.finishValue = 36
         let wplan = try ProfileCompiler.buildPlan(profile: wp, isBinding: true, format: .packed, finishOverride: nil, isLita: true)
         XCTAssertEqual(wplan.base, 2560)
-        let eq36 = Int(LITAControlPolicy.equivalentVolumeMl(forWeightG: 36).rounded())
+        let eq36 = Int(LITAControlPolicy.curveWeightFuseMl(forWeightG: 36, scaleAssisted: false).rounded())
         XCTAssertEqual(wplan.writes.first?.values, [1, 1, 1, 1, eq36, 0, 0])
         XCTAssertEqual(wplan.writes.last?.address, 87)
         XCTAssertEqual(wplan.writes.last?.values, [2])

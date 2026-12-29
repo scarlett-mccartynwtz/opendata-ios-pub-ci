@@ -18,10 +18,11 @@ public enum LITAControlPolicy {
 
     /// DATA-S 原有点动脉冲保持时长（毫秒）：严格保持 100ms 不变。
     public static let dataCoilHoldMs = 100
-    /// LITA 首次尝试脉冲保持时长（毫秒）：0ms 额外等待、ON echo 收到立即发 OFF（与 exact-extract 真机验证过的 pressCoil 一致，空中间隔约 20–35ms）。
-    public static let litaFirstPulseHoldMs = 0
-    /// LITA 受控二次尝试脉冲保持时长（毫秒）：35ms 额外等待（空中间隔约 40–50ms，对齐官方 App 抓包 ~50ms，避开 Crema 实测 >100ms 不稳定的区间）。
-    public static let litaRetryPulseHoldMs = 35
+    /// LITA 首次尝试脉冲保持时长（毫秒）：配合单向写（ON 不等 ACK 回执，本地定时后写 OFF）实际 ON 保持 ~35–45ms，对齐官方 HCI 抓包 43ms（352→395ms）。
+    /// 旧实现 0ms 但走 await runModbus(ON) 等 ACK 再发 OFF，在 iOS 主线程调度+队列下实测被拉到 60–150ms，正落进 Crema 实测「~130ms 固件认不出短按」区间。
+    public static let litaFirstPulseHoldMs = 35
+    /// LITA 受控二次尝试脉冲保持时长（毫秒）：45ms 本地保持（总脉冲约 45–55ms，仍显著低于 Crema 实测失灵的 ~130ms）。
+    public static let litaRetryPulseHoldMs = 45
     /// LITA 自由模式启动宽限（秒）：握手确认期间即允许写入实时目标 1419（参考 exact-extract SafetyPolicy.freeRunStartGrace）。
     public static let litaFreeStartGraceSeconds: Double = 4.0
     /// LITA 上传曲线后的 FC03 回读是否作为「不允许启动」的硬阻断：false（写帧 FC06/FC10 echo 已严格校验；exact-extract/Crema/GeeFlow 均不做回读相等硬门禁）。
@@ -123,6 +124,33 @@ public enum LITAControlPolicy {
         guard weightG.isFinite, weightG > 0 else { return 60 }
         let raw = weightG * 1.12
         return min(250.0, max(20.0, Double(Int(raw.rounded(.up)))))
+    }
+
+    /// LITA 液重曲线写入 1411 泵水量保险丝的 mL 值。
+    /// 物理事实：1411 是泵端推水体积（PROTOCOL.md：体积累加 & 流量按 1411 差分），粉饼会吸走约 2.0–2.2 g/g 干咖啡粉的水。
+    /// 旧公式 g×1.12（36g 只给 41mL 泵水）会让机身在粉饼吸完水后只出约 10–18g 液就提前切泵（严重萃不足）！
+    public static func curveWeightFuseMl(forWeightG weightG: Double, scaleAssisted: Bool, doseG: Double = 20.0) -> Double {
+        guard weightG.isFinite, weightG > 0 else { return scaleAssisted ? 110 : 80 }
+        let d = doseG.isFinite && doseG > 0 ? min(40.0, max(12.0, doseG)) : 20.0
+        let raw = scaleAssisted
+            ? (weightG + 2.2 * d) * 1.15
+            : (weightG + 2.0 * d)
+        let lo = scaleAssisted ? 45.0 : 40.0
+        return min(250.0, max(lo, Double(Int(raw.rounded(.up)))))
+    }
+
+    /// LITA 状态读取候选顺序：GeeFlow 官方控制器对 DATA-S 与 LITA 统一用 readCoils(182, 24) 单帧（含 coil 193 自由位 byte1 0x08）。
+    public static func statusReadModeOrder(preferred: Int) -> [Int] {
+        let p = (0...2).contains(preferred) ? preferred : 0
+        var out = [p]
+        for m in [0, 1, 2] where !out.contains(m) { out.append(m) }
+        return out
+    }
+
+    /// LITA 固件版本寄存器（1441）号段特征：LITA 为三位数（如 212/213，GeeFlow LITA_AGILE_RING_MIN_FIRMWARE=212），DATA-S 为五位数（如 18706/18713）。
+    public static func isLITAFirmwareSignature(_ fw: Int?) -> Bool {
+        guard let fw else { return false }
+        return fw >= 100 && fw < 10000
     }
 
     /// 原生 M 档寄存器编码：reg 17 = 时间秒×10（FC10），reg 19 = 压力 bar×10（FC10）。允许 1–60s、0.5–12 bar。
@@ -305,33 +333,102 @@ public struct LITAManualTimerState {
 
 /// LITA 停止线圈选择器（纯逻辑，便于单测）：任何线圈脉冲仅在调用方已实时确认运行状态的前提下发出。
 public enum LITAStopSelector {
-    /// 首发停止线圈：手动 M 档状态(.manual)优先 154；自由模式状态(.freeVariable)或已确认自由手滑会话优先 157；其余优先 150 曲线。
+    /// 首发停止线圈（安全红线：LITA 停止链路绝不返回 154——Crema 实测 154 为裸三通阀 rawValveCoil，LITA 上绕过压力闭环；
+    /// 停止只使用官方 brew toggle 150 与自由会话线圈 157，且优先停「启动时的本通道」防止状态位延迟或报 .manual 时误点裸阀）。
     public static func primaryStopCoil(status: MachineRunStatus, lastChannel: Int, freeLive: Bool) -> Int {
-        switch status {
-        case .manual:
-            return WDG.coilManualToggle
-        case .freeVariable:
+        if freeLive && lastChannel == WDG.coilFreeVarToggle {
             return WDG.coilFreeVarToggle
-        default:
-            if freeLive && lastChannel == WDG.coilFreeVarToggle {
-                return WDG.coilFreeVarToggle
-            }
-            return WDG.coilProfileToggle
         }
+        if status == .freeVariable && lastChannel != WDG.coilProfileToggle {
+            return WDG.coilFreeVarToggle
+        }
+        return WDG.coilProfileToggle
     }
 
-    /// 补发停止线圈（仅在实时确认机器仍处于运行状态时调用）：若机器当前报 .profile 且首发不是 150，改用 150 对曲线状态收尾；否则按当前状态对应线圈。
+    /// 补发停止线圈：坚持同通道补停，绝不跨通道乱补——
+    /// 首发 157 后补发永远是 157（旧实现首发 157 后若状态还报 .profile 就补发 150，会把已停的自由会话重新启动成曲线！）；
+    /// 首发 150 后补发也保持 150（仅当状态明确进入自由会话时才用 157，绝不用 154）。
     public static func followUpStopCoil(firstCoil: Int, afterStatus: MachineRunStatus) -> Int {
-        switch afterStatus {
-        case .profile:
-            return WDG.coilProfileToggle
-        case .manual:
-            return WDG.coilManualToggle
-        case .freeVariable:
+        if firstCoil == WDG.coilFreeVarToggle {
             return WDG.coilFreeVarToggle
-        default:
-            return firstCoil
         }
+        if afterStatus == .freeVariable {
+            return WDG.coilFreeVarToggle
+        }
+        return WDG.coilProfileToggle
+    }
+}
+
+/// LITA 自由会话疑似自停看门狗：严格基于两次「独立读取的新鲜遥测」比较 1405 计时与 1411 水量，并要求墙钟跨度。
+/// 杜绝旧实现只读线圈不读遥测、拿陈旧缓存 1405 跟它比导致误清 litaFreeSessionLive（滑杆随后静默失效、泵继续跑）。
+public struct LITAIdleWatchdog: Equatable, Sendable {
+    public private(set) var lastSampleWallS: Double? = nil
+    public private(set) var baselineClockS: Double = 0
+    public private(set) var baselineVolumeMl: Double = 0
+    public private(set) var idleStreak: Int = 0
+
+    public init() {}
+
+    public mutating func reset() {
+        lastSampleWallS = nil
+        baselineClockS = 0
+        baselineVolumeMl = 0
+        idleStreak = 0
+    }
+
+    /// 返回 true 表示确认机身真自停（1405 不走且 1411 不涨，连续 3 次间隔 ≥0.45s 的有效采样，累计跨度 ≥0.9s）。
+    /// 任意一次采样看到 1405 推进 ≥0.1s 或 1411 增长 ≥1mL，立即判定泵仍在抽并重新计数。
+    public mutating func observe(nowWallS: Double, shotClockS: Double, volumeMl: Double) -> Bool {
+        guard let prevWall = lastSampleWallS else {
+            lastSampleWallS = nowWallS
+            baselineClockS = shotClockS
+            baselineVolumeMl = volumeMl
+            idleStreak = 1
+            return false
+        }
+        let dt = nowWallS - prevWall
+        if dt < 0.45 {
+            // 距上次基准太近（如 150ms 内连读状态），不重复累计也不移动基准
+            return false
+        }
+        let clockMoved = (shotClockS - baselineClockS) >= 0.1
+        let volumeMoved = (volumeMl - baselineVolumeMl) >= 1.0
+        if clockMoved || volumeMoved {
+            baselineClockS = shotClockS
+            baselineVolumeMl = volumeMl
+            lastSampleWallS = nowWallS
+            idleStreak = 1
+            return false
+        }
+        idleStreak += 1
+        lastSampleWallS = nowWallS
+        return idleStreak >= 3
+    }
+}
+
+/// LITA 停止前/后的泵活探测动作（避免「只凭线圈状态位延迟就补发 toggle 把刚停的泵重开」与「线圈漏报但泵还在转却不补停」两类故障）。
+public enum LITAStopProbeAction: Equatable, Sendable {
+    case confirmedStopped
+    case needPulseSameChannel
+    case needMoreObservation
+}
+
+public enum LITAStopProbe {
+    /// 联合 1405 计时增量、1411 泵水量增量与线圈状态判断下一步停止动作。
+    /// 泵还在转的铁证：1405 推进 ≥0.1s 或 1411 增长 ≥1mL（哪怕线圈漏报成 .idle 也算在转！）。
+    public static func evaluate(status: MachineRunStatus, clockDelta: Double?, volumeDelta: Double?) -> LITAStopProbeAction {
+        let clockMoving = (clockDelta ?? 0) >= 0.1
+        let volumeMoving = (volumeDelta ?? 0) >= 1.0
+        if clockMoving || volumeMoving {
+            return .needPulseSameChannel
+        }
+        if clockDelta != nil || volumeDelta != nil {
+            if status != .profile && status != .manual && status != .freeVariable {
+                return .confirmedStopped
+            }
+            return .needMoreObservation
+        }
+        return (status == .profile || status == .manual || status == .freeVariable) ? .needPulseSameChannel : .confirmedStopped
     }
 }
 

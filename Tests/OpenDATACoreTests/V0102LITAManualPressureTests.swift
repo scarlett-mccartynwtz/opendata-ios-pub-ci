@@ -46,22 +46,23 @@ final class V0102LITAManualPressureTests: XCTestCase {
     }
 
     func testLITAStopSelectorMatrix() {
-        // M 档 .manual 状态用 154 停
-        XCTAssertEqual(LITAStopSelector.primaryStopCoil(status: .manual, lastChannel: 154, freeLive: false), 154)
-        XCTAssertEqual(LITAStopSelector.primaryStopCoil(status: .manual, lastChannel: 150, freeLive: false), 154)
-        // .freeVariable 状态用 157 停
-        XCTAssertEqual(LITAStopSelector.primaryStopCoil(status: .freeVariable, lastChannel: 150, freeLive: false), 157)
+        // v0.10.12 安全红线：LITA 停止绝不返回 154 裸阀；M 档 .manual 也用 brew toggle 150 停，不走 154
+        XCTAssertEqual(LITAStopSelector.primaryStopCoil(status: .manual, lastChannel: 154, freeLive: false), 150)
+        XCTAssertEqual(LITAStopSelector.primaryStopCoil(status: .manual, lastChannel: 150, freeLive: false), 150)
+        // 150 启动的曲线即便状态报 .freeVariable 也用本通道 150 停；157 启动的用 157 停
+        XCTAssertEqual(LITAStopSelector.primaryStopCoil(status: .freeVariable, lastChannel: 150, freeLive: false), 150)
+        XCTAssertEqual(LITAStopSelector.primaryStopCoil(status: .freeVariable, lastChannel: 157, freeLive: false), 157)
         // 157 启动但状态位报 .profile 且已确认 litaFreeSessionLive -> 首发仍用 157
         XCTAssertEqual(LITAStopSelector.primaryStopCoil(status: .profile, lastChannel: 157, freeLive: true), 157)
-        // 154 启动但报 .profile -> 用 150 停曲线态，防止盲发 154
+        // 154 启动但报 .profile -> 用 150 停，绝不点 154
         XCTAssertEqual(LITAStopSelector.primaryStopCoil(status: .profile, lastChannel: 154, freeLive: false), 150)
         XCTAssertEqual(LITAStopSelector.primaryStopCoil(status: .profile, lastChannel: 150, freeLive: false), 150)
         // 未握手成功时 lastChannel=157 也不盲发 157
         XCTAssertEqual(LITAStopSelector.primaryStopCoil(status: .profile, lastChannel: 157, freeLive: false), 150)
 
-        // 补发：按实时读到的状态对症选择
-        XCTAssertEqual(LITAStopSelector.followUpStopCoil(firstCoil: 157, afterStatus: .profile), 150)
-        XCTAssertEqual(LITAStopSelector.followUpStopCoil(firstCoil: 150, afterStatus: .manual), 154)
+        // 补发坚持同通道：首发 157 后即使状态还报 .profile 也只补 157（旧逻辑补 150 会把刚停的机器重新开成曲线！）
+        XCTAssertEqual(LITAStopSelector.followUpStopCoil(firstCoil: 157, afterStatus: .profile), 157)
+        XCTAssertEqual(LITAStopSelector.followUpStopCoil(firstCoil: 150, afterStatus: .manual), 150)
         XCTAssertEqual(LITAStopSelector.followUpStopCoil(firstCoil: 150, afterStatus: .freeVariable), 157)
     }
 
@@ -69,7 +70,7 @@ final class V0102LITAManualPressureTests: XCTestCase {
         let p = BrewProfile(name: "Override", brewTempC: 93, finishKind: .volume, finishValue: 60,
                             stages: [BrewStage(label: "s", duration: 20, priority: .pressure, pressure: 8, flow: 0, waitAfter: 0)])
         let plan = try ProfileCompiler.buildPlan(profile: p, isBinding: true, format: .packed, finishOverride: (.weight, 40), isLita: true)
-        let eq40 = Int(LITAControlPolicy.equivalentVolumeMl(forWeightG: 40).rounded())
+        let eq40 = Int(LITAControlPolicy.curveWeightFuseMl(forWeightG: 40, scaleAssisted: false).rounded())
         XCTAssertEqual(plan.writes.first?.values, [1, 1, 1, 1, eq40, 0, 0])
         XCTAssertEqual(plan.writes.last?.address, 87)
         XCTAssertEqual(plan.writes.last?.values, [2])

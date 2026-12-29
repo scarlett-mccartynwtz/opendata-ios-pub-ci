@@ -793,7 +793,7 @@ struct MachineConnectSheet: View {
                                         Text("RSSI \(dev.rssi) dBm · \(dev.shortID)")
                                             .font(.caption2).foregroundColor(Theme.studioMuted(scheme))
                                         if resolved.isUncertain {
-                                            Text("广播名未含型号，默认 \(resolved.model.displayName)，点右侧可改")
+                                            Text("广播名未含型号，暂按 \(resolved.model.displayName)；连接后按固件核对，点右侧可指定")
                                                 .font(.caption2).foregroundColor(.orange).lineLimit(1)
                                         }
                                     }

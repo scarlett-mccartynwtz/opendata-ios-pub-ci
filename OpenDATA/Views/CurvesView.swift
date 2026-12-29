@@ -992,8 +992,10 @@ struct ProfileEditorView: View, Equatable {
                         Text("下一步你可以直接下发到咖啡机，或进入本杯萃取流程：").font(.caption).foregroundStyle(Theme.adaptiveMuted)
                         HStack(spacing: 10) {
                             Button(draftExecPlan.usesHostExecution ? "托管说明" : "下发到工作槽") {
-                                if draft.requiresStageWeightStepper && !machine.supportsLiveFreeSession {
-                                    model.showToast("含本段液重目标或时间上限 0（纯液重）的曲线需 DATA-S App 实时托管。请给各段设置大于 0 的运行秒数并清掉液重目标后下发，或连接 DATA-S 使用。")
+                                if draft.stages.contains(where: { $0.duration <= 0 }) && !machine.supportsLiveFreeSession {
+                                    model.showToast("时间上限为 0 的纯液重分段 LITA 不支持。请把各段运行时间改为大于 0 秒后再下发（本段液重目标可由 App 按原秒数兼容运行并保留整杯终点保护）。")
+                                } else if draft.requiresStageWeightStepper && !machine.supportsLiveFreeSession {
+                                    model.showToast("下发到机身工作槽会按各段设定秒数写入（机身不存本段液重跳段）；若直接点「用于本杯」启动，App 会在 LITA 上按原段秒数运行并保留整杯终点保护。")
                                 } else if draftExecPlan.usesHostExecution {
                                     model.showToast(draft.requiresStageWeightStepper
                                         ? "含液重跳段/纯液重（时间 0）分段的曲线由 App 实时托管按秤跳段，写入机身工作槽不会带跳段逻辑。请直接点右侧「用于本杯 →」由 App 启动。"

@@ -12,10 +12,10 @@ final class V0104LITAStartupFixTests: XCTestCase {
         XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: false, overrideMs: 35), 100)
         XCTAssertEqual(LITAControlPolicy.dataCoilHoldMs, 100)
 
-        // LITA 默认 0ms 额外保持（ON echo 后立即 OFF），受控重试用 35ms，且夹紧在 0...80ms 安全窗内
-        XCTAssertEqual(LITAControlPolicy.litaFirstPulseHoldMs, 0)
-        XCTAssertEqual(LITAControlPolicy.litaRetryPulseHoldMs, 35)
-        XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: nil), 0)
+        // LITA v0.10.12 改为单向直写 + 本地定时保持：首发 35ms、受控重试 45ms（对齐官方 43ms，避免等 ACK 拉到 ~130ms 不认短按），夹紧 0...80ms
+        XCTAssertEqual(LITAControlPolicy.litaFirstPulseHoldMs, 35)
+        XCTAssertEqual(LITAControlPolicy.litaRetryPulseHoldMs, 45)
+        XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: nil), 35)
         XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: 35), 35)
         XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: -10), 0)
         XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: 500), 80)

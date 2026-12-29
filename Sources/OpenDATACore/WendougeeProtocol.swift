@@ -596,7 +596,8 @@ public enum WendougeeDiscovery {
         if match("\\bLITA\\s+LR\\b") { return "LITA LR" }
         if lowerContainsLitaOnly(name) { return "LITA" }
         if match("\\bDATA\\s*S\\b") { return "DATA-S" }
-        if name.uppercased().hasPrefix("WDG") || name.uppercased().hasPrefix("WENDOUGEE") { return "DATA-S" }
+        // 仅带 WDG / Wendougee 通用前缀（如 LITA 常用的 WDG_Data_AA11BB22CC33）不能武断标为 DATA-S，避免误导用户未选机型就连错协议
+        if name.uppercased().hasPrefix("WDG") || name.uppercased().hasPrefix("WENDOUGEE") { return "温豆季机型" }
         return "温豆季"
     }
 

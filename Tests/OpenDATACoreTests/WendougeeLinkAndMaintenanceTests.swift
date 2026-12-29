@@ -19,7 +19,7 @@ final class WendougeeLinkAndMaintenanceTests: XCTestCase {
         XCTAssertEqual(WendougeeDiscovery.macSuffix("Wendougee_AABBCCDDEEFF"), "AA:BB:CC:DD:EE:FF")
         XCTAssertNil(WendougeeDiscovery.macSuffix("WDG_Data_Short"))
         XCTAssertEqual(WendougeeDiscovery.modelLabel("LITA_BA_ABCDEF012345"), "LITA BA")
-        XCTAssertEqual(WendougeeDiscovery.modelLabel("WDG_Data_004706"), "DATA-S")
+        XCTAssertEqual(WendougeeDiscovery.modelLabel("WDG_Data_004706"), "温豆季机型")
     }
 
     func testTelemetryMatchAccepts20And22WordsButRejectsWrongLength() throws {

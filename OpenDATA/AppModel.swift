@@ -201,6 +201,14 @@ final class AppModel: ObservableObject {
             let s = self.currentScaleSnapshot()
             return (hasFresh: s.hasFresh, weightG: s.weight)
         }
+        machine.litaScaleFreshProvider = { [weak self] in
+            self?.currentScaleSnapshot().hasFresh ?? false
+        }
+        machine.litaDoseGProvider = { [weak self] in
+            guard let self else { return 20.0 }
+            let d = self.preparedBean != nil ? self.settings.preparedDoseG : self.settings.beanInput.doseG
+            return (d.isFinite && d >= 10 && d <= 45) ? d : 20.0
+        }
         machine.preDripCompensationProvider = { [weak self] in
             self?.settings.preDripCompensation ?? 0.0
         }
@@ -752,7 +760,7 @@ final class AppModel: ObservableObject {
 
     private func tickGlobalShotTracker() {
         let st = machine.runStatus
-        let brewLike = st == .profile || st == .manual || st == .freeVariable || machine.isFreeModeTransitioning
+        let brewLike = st == .profile || st == .manual || st == .freeVariable || machine.isFreeModeTransitioning || machine.litaFreeSessionLive
         let wantKeepScreenOn = settings.keepScreenOnDuringBrew && (brewLike || trackerActive)
         if UIApplication.shared.isIdleTimerDisabled != wantKeepScreenOn {
             UIApplication.shared.isIdleTimerDisabled = wantKeepScreenOn
@@ -801,7 +809,7 @@ final class AppModel: ObservableObject {
         }
 
         let mStatus = machine.runStatus
-        let inBrewMode = (mStatus == .profile || mStatus == .manual || mStatus == .freeVariable || machine.isFreeModeTransitioning)
+        let inBrewMode = (mStatus == .profile || mStatus == .manual || mStatus == .freeVariable || machine.isFreeModeTransitioning || machine.litaFreeSessionLive)
         let enteringNewBrewSession = BrewSessionClockPolicy.shouldStartNewSession(
             inBrewMode: inBrewMode, trackerActive: trackerActive, forceFreshStart: trackerForceFreshStart)
 
@@ -925,7 +933,8 @@ final class AppModel: ObservableObject {
 
         // 分段曲线 App 侧保护（原生曲线 + 托管限幅曲线同享）：有秤按重双保险；无新鲜秤用泵水量上限保险丝防超萃
         // 注：LITA 自由手滑若状态线圈报 .profile，litaFreeSessionLive 为 true 时不套用旧曲线的墙钟/液重停止，而由手滑开关与机身安全控制。
-        if (inBrewMode || machine.isHostCurveActive) && (mStatus == .profile || machine.isHostCurveActive) && elapsed > 2.0 && !machine.litaFreeSessionLive {
+        // LITA 曲线模式下机身状态位可能报 .profile/.manual/.freeVariable：只要不是 App 自由手滑会话，曲线液重到重提前停泵同样生效
+        if (inBrewMode || machine.isHostCurveActive) && (mStatus == .profile || machine.isHostCurveActive || (machine.machineModel.isLita && (mStatus == .manual || mStatus == .freeVariable))) && elapsed > 2.0 && !machine.litaFreeSessionLive {
             let tp = machine.isHostCurveActive ? (machine.activeHostProfile ?? trackerProfile) : trackerProfile
             if let tp = tp, tp.finishKind == .weight, tp.finishValue > 0, scaleSnap.hasFresh, !trackerHadFreeHand {
                 if w >= max(5.0, tp.finishValue - settings.preDripCompensation) {
@@ -957,7 +966,7 @@ final class AppModel: ObservableObject {
     func prepareFreshLiveCurveForNextBrew() {
         trackerForceFreshStart = true
         let mStatus = machine.runStatus
-        let inBrewNow = (mStatus == .profile || mStatus == .manual || mStatus == .freeVariable || machine.isFreeModeTransitioning)
+        let inBrewNow = (mStatus == .profile || mStatus == .manual || mStatus == .freeVariable || machine.isFreeModeTransitioning || machine.litaFreeSessionLive)
         if !inBrewNow {
             trackerActive = false
             trackerSamples.removeAll()

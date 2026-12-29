@@ -1,4 +1,19 @@
-# OpenDATA 温豆季联合版（v0.10.11）
+# OpenDATA 温豆季联合版（v0.10.12）
+
+## v0.10.12 LITA 连接与使用全链路专项修复（DATA-S 与 v0.10.9 M 键出水逻辑保持不变）
+
+对照官方开源控制器 GeeFlow、LitaLite 实机抓包逆向笔记（PROTOCOL.md）与真机验证客户端 Crema 的一手协议实现，完成 LITA 扫描识别、蓝牙连接、脉冲启停、自由手滑握手与跟手、停机安全、液重终点与会话收尾的系统源码审计并修复：
+
+1. **LITA 脉冲点动重写（不再等 ACK、不被后台插帧）**：旧 `pulseCoil` 等 ON 的 Modbus ACK 再发 OFF，叠加主线程/队列调度实际 ON 达 60–150ms+（Crema 实测 ~130ms 固件不认短按），且 ON 与 OFF 之间后台轮询可插入读帧。新增 `pulseLITACoilDirect`：点动期开启互斥门禁暂停队列派发与后台轮询、清理过期手滑写入，ON/OFF 直接走 BLE `.withoutResponse` outbox（自带 22ms pacing）背靠背发出，首发 35ms / 重试 45ms（对齐官方抓包 43ms），末段吸收窗丢弃 echo，并发脉冲串行排队。
+2. **状态轮询提速与防误清自由会话**：LITA 状态读取默认改用 GeeFlow 同款 `182+24` 单帧（含 coil 193 自由位），失败再回退 `182+16` / 分段读；`LITAIdleWatchdog` 在状态报 `.idle` 且 `litaFreeSessionLive` 为真时才新鲜读取遥测，要求间隔 ≥0.45s 连续 3 拍 1405 计时与 1411 水量均不推进才确认机身自停，彻底消除拿旧缓存时钟比较导致误清会话、滑杆静默失效的问题。`isBrewingLikeState` 同步纳入 `litaFreeSessionLive`。
+3. **停止链路安全重构（绝不碰 154 裸阀、绝不跨通道乱补 toggle 重开泵）**：`LITAStopSelector` 任何输入只返回 150 或 157，首发 157 后补停也只走 157；重写 `stopLITAWithCoil150` / `stopLITAChannelUntilPumpStill`，联合 1405 与 1411 新鲜增量判泵活，同一通道最多发 2 次脉冲且第 2 次必须有泵仍在推进的实据，仍不停立即升级机身实体键告警；线圈报 `.idle` 但 `litaFreeSessionLive` 仍真时先验证泵是否真在转，已自停绝不补发 157 重开泵；接管停旧泵统一改走 `stopBrewingInternal()` 安全链。
+4. **`reg 15` 残留恢复**：旧恢复逻辑首行就清待恢复记录导致一次状态抖动永久丢失恢复机会；现仅在确认 `reg 15` 已写回原值后才清记录，未回 idle 时保留记录由后台轮询自动重试。
+5. **手滑握手与跟手**：握手对齐 GeeFlow 官方序列（`reg87=2 → reg15=4 → reg1459 → 1419=[0,0] → 脉冲157 → 1419=[0,0]`），确认激活前只保持 0 目标防止非零 1419 干扰握手，确认瞬间读取最新手指目标一次性下发并交还单一 `liveFreeWorker` 写入；握手期间滑杆移动实时缓存进 `freeTargetPressure/Flow` 不丢失；`switchOrTakeOverToFreeSession` 先结束 `isFreeModeTransitioning` 再 flush 待发目标，修复过渡期末尾目标被门禁挡住的问题。
+6. **工作台与全局追踪器不再把 LITA 手滑中途结算**：`ExtractionView` 的 `benchRunStatus`、`isLiveRunning`、350ms 循环 `bodyActive` 与 `finishCup` 纳入 `litaFreeSessionLive`（不再 0.7s 误 `finishCup`）；`AppModel` 全局 tracker 的 `brewLike`/`inBrewMode`/`inBrewNow` 纳入 `litaFreeSessionLive`（不再 5s 误归档、手滑到液重自动停泵持续有效）。LITA 自由会话期间按滑杆写入 `1419` 的参考流速标签保持秤优先逻辑不变。
+7. **液重曲线 1411 泵水量保险丝补偿粉饼吸水**：新增 `curveWeightFuseMl` 替代曲线上的 `g×1.12`（36g 旧值仅 41mL，粉饼吸约 40mL 后杯中只出约 10g 液就被机身切泵）：有新鲜秤为 `ceil((g+2.2*dose)*1.15)`（36g/20g 粉 → 92mL，让位给 App 按 35.6g 提前停），无秤为 `g+2.0*dose`（76mL 近似停机）；M 档定压保险丝公式保持不变。AppModel 液重按秤提前停在 LITA 报 `.manual/.freeVariable` 时也生效。
+8. **LITA 手滑假限幅拦截**：LITA 上点击「限流/限压」按钮不再点亮实际不执行的开关，改为弹提示说明 LITA 由机身自由模式直接执行（UI 布局尺寸完全不变）。
+9. **含本段液重曲线兼容**：LITA 曲线含 `duration>0` 的本段液重目标不再整曲线拒绝启动，自动按原段秒数计时运行（整杯液重终点保护不变）并提示；含 `duration=0` 纯液重分段时给出明确改秒数提示。曲线编辑页提示文案同步修正。
+10. **扫描与固件自动纠正**：`WendougeeDiscovery.modelLabel` 对 `WDG_Data_*` 等通用前缀返回「温豆季机型」不再硬标 DATA-S；连接后若机型未确认（`modelIsUncertain`）且固件寄存器版本号呈 LITA 三位数特征（如 212/213，区别于 DATA-S 五位 18xxx），自动切换 LITA 协议（不覆盖用户持久化记忆；若上次选定 BR 单泵沿用 BR）。
 
 ## v0.10.11 工程安全加固与代码审查修订（完整保留 v0.10.10 秤流速修复与全部功能）
 

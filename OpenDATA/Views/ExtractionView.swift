@@ -251,8 +251,9 @@ struct ExtractionRunningView: View {
         }
         if isHostCurveSession { return .profile }
         if machine.runStatus == .freeVariable { return .freeVariable }
-        // LITA 自由会话偶发状态线圈报 .profile：仅机身未回 .idle 且会话存活时按自由手滑处理；机身一旦回 .idle 立即按 .idle
-        if machine.litaFreeSessionLive && machine.runStatus != .idle { return .freeVariable }
+        // LITA 自由会话状态线圈可能稀疏报 .profile 或 .idle：只要 litaFreeSessionLive 仍有效（由新鲜 1405/1411 泵活看门狗把关）就按手滑运行呈现，
+        // 绝不因单拍状态抖动掉回 .idle 触发 0.7s 误结算！
+        if machine.litaFreeSessionLive { return .freeVariable }
         return machine.runStatus
     }
 
@@ -274,7 +275,7 @@ struct ExtractionRunningView: View {
             stopping: stopping, userStopRequested: userStopRequested, stopUnconfirmed: stopUnconfirmed,
             finished: finished, isStarting: false,
             isTransitioning: machine.isFreeModeTransitioning || dimensionSwitchInFlight || takeoverInFlight,
-            isBodyRunning: BrewSessionSyncPolicy.isBodyRunning(runStatus: machine.runStatus, isHostCurveActive: machine.isHostCurveActive),
+            isBodyRunning: BrewSessionSyncPolicy.isBodyRunning(runStatus: machine.runStatus, isHostCurveActive: machine.isHostCurveActive) || machine.litaFreeSessionLive,
             bodyIdleTicks: bodyIdleTicks,
             sawRunningOrLocked: sawRunning || freeSessionLocked,
             startupElapsedS: launchedAt.map { Date().timeIntervalSince($0) }
@@ -336,7 +337,7 @@ struct ExtractionRunningView: View {
                 try? await Task.sleep(nanoseconds: 350_000_000)
                 let elapsed = max(0.5, displayElapsed(now: Date()))
                 let transitioning = machine.isFreeModeTransitioning || dimensionSwitchInFlight || takeoverInFlight
-                let bodyActive = BrewSessionSyncPolicy.isBodyRunning(runStatus: machine.runStatus, isHostCurveActive: machine.isHostCurveActive)
+                let bodyActive = BrewSessionSyncPolicy.isBodyRunning(runStatus: machine.runStatus, isHostCurveActive: machine.isHostCurveActive) || machine.litaFreeSessionLive
 
                 if transitioning {
                     // App 主动发起的切维度/接管过渡：机身退 idle 泄压是正常握手过程，连续运行不归档
@@ -354,7 +355,7 @@ struct ExtractionRunningView: View {
                     if machine.isHostCurveActive {
                         freeSessionLocked = false
                         sessionWasFreeHand = false
-                    } else if machine.runStatus == .freeVariable {
+                    } else if machine.runStatus == .freeVariable || machine.litaFreeSessionLive {
                         freeSessionLocked = true
                         sessionWasFreeHand = true
                     }
@@ -1634,7 +1635,11 @@ struct ExtractionRunningView: View {
             HStack(spacing: compact ? 5 : 8) {
                 if machine.capabilities.supportsFlowControl {
                 Button {
-                    machine.freeLimitEnabled.toggle()
+                    if machine.machineModel.isLita && !machine.isMockMode {
+                        model.showToast("LITA 手滑由机身自由模式直接执行，App 托管「限幅」外环仅 DATA-S 支持，此开关在 LITA 不生效，请注意控制目标压力/流量")
+                    } else {
+                        machine.freeLimitEnabled.toggle()
+                    }
                 } label: {
                     HStack(spacing: 2) {
                         Circle().fill(machine.freeLimitEnabled ? Color.white : Theme.studioMuted(scheme)).frame(width: 5, height: 5)
@@ -2262,7 +2267,7 @@ struct ExtractionRunningView: View {
     }
 
     private func finishCup(elapsed: Double) {
-        guard !machine.isFreeModeTransitioning || stopping || userStopRequested else { return }
+        guard (!machine.isFreeModeTransitioning && !machine.litaFreeSessionLive) || stopping || userStopRequested else { return }
         freeSessionLocked = false
         sessionWasFreeHand = false
         sawRunning = false

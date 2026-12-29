@@ -211,7 +211,9 @@ public enum ProfileCompiler {
     public static func buildPlan(profile: BrewProfile, isBinding: Bool = false,
                                  format: ProfileFormat,
                                  finishOverride: (kind: FinishKind, value: Double)? = nil,
-                                 isLita: Bool = false) throws -> ProfilePlan {
+                                 isLita: Bool = false,
+                                 litaScaleAssisted: Bool = false,
+                                 litaDoseG: Double = 20.0) throws -> ProfilePlan {
         let format: ProfileFormat = isLita ? .legacy : format
         if isLita, profile.usesRecordingCurve, let rec = profile.recording {
             // LITA 不使用 DATA-S 的 bank/356 录制表地址，转写为机身原生 Legacy 分段曲线
@@ -222,7 +224,7 @@ public enum ProfileCompiler {
             let effKind = finishOverride?.kind ?? profile.finishKind
             conv.finishKind = effKind
             conv.finishValue = effKind == .weight ? min(200.0, max(5.0, fv)) : min(250.0, max(20.0, fv))
-            return try buildPlan(profile: conv, isBinding: isBinding, format: .legacy, finishOverride: nil, isLita: true)
+            return try buildPlan(profile: conv, isBinding: isBinding, format: .legacy, finishOverride: nil, isLita: true, litaScaleAssisted: litaScaleAssisted, litaDoseG: litaDoseG)
         }
         if profile.usesRecordingCurve, let rec = profile.recording {
             return try buildRecordingPlan(profile: profile, rec: rec, isBinding: isBinding, format: format, finishOverride: finishOverride, isLita: isLita)
@@ -235,11 +237,11 @@ public enum ProfileCompiler {
         let requestedWeight = (finishOverride?.kind ?? profile.finishKind) == .weight
         let finishValue = finishOverride?.value ?? profile.finishValue
         // LITA 原生 1412/1415 克重计数在萃取中不更新（LitaLite / LitaPatch 实测），机身按 g 停机不可靠；
-        // LITA 一律以水量模式下发（header[0]=1 + reg87=2，与官方 HCI 抓包一致），液重目标折算等效水量 mL 硬件停机兜底，
-        // 外部电子秤在线时由 AppModel 按目标克重提前停泵。DATA-S 保持原有 g/mL 语义完全不变。
+        // LITA 一律以水量模式下发（header[0]=1 + reg87=2，与官方 HCI 抓包一致），液重目标折算「补偿粉饼吸水的泵端水量 mL」作 1411 硬件保险丝：
+        // 有新鲜电子秤时 AppModel 按目标克重提前停泵，1411 保险丝留足余量绝不抢跑；无秤时按 g+2×doseG 近似。DATA-S 保持原语义完全不变。
         let isWeight = isLita ? LITAControlPolicy.litaNativeUsesWeightHeader : requestedWeight
         let targetInt = (isLita && requestedWeight)
-            ? Int(LITAControlPolicy.equivalentVolumeMl(forWeightG: finishValue).rounded())
+            ? Int(LITAControlPolicy.curveWeightFuseMl(forWeightG: finishValue, scaleAssisted: litaScaleAssisted, doseG: litaDoseG).rounded())
             : Int(finishValue.rounded())
         guard targetInt > 0, targetInt <= 65535 else {
             throw ModbusProtocolError.invalidArgument("目标值超出寄存器范围")
