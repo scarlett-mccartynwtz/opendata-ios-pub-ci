@@ -455,6 +455,17 @@ struct ExtractionRunningView: View {
         if clearSamples { model.clearLivePreviewSamples() }
     }
 
+    /// 仅在机身确认未运行且非过渡时，清理失败/取消启动残留的会话锁、假运行标记与计时锚点（绝不碰真实运行或正常切维度连续性）。
+    private func clearFailedStartSessionFlagsIfIdle() {
+        guard !machine.isFreeModeTransitioning, !machine.litaFreeSessionLive, !machine.isHostCurveActive,
+              !BrewSessionSyncPolicy.isBodyRunning(runStatus: machine.runStatus, isHostCurveActive: machine.isHostCurveActive) else { return }
+        freeSessionLocked = false
+        sessionWasFreeHand = false
+        sawRunning = false
+        bodyIdleTicks = BrewSessionSyncPolicy.idleConfirmTicks
+        launchedAt = nil
+    }
+
     // MARK: - 1:1 HOYI header & chart widgets
 
     private var telemetryBar: some View {
@@ -1882,6 +1893,7 @@ struct ExtractionRunningView: View {
             } catch {
                 takeoverInFlight = false
                 fhDragValue = nil
+                clearFailedStartSessionFlagsIfIdle()
                 if case ModbusProtocolError.cancelled = error {
                     fhInfoText = nil
                 } else {
@@ -1929,6 +1941,7 @@ struct ExtractionRunningView: View {
                 if machine.runStatus != .freeVariable && !machine.isFreeModeTransitioning && !userStopRequested {
                     freeSessionLocked = false
                 }
+                clearFailedStartSessionFlagsIfIdle()
             }
             do {
                 try await machine.switchOrTakeOverToFreeSession(mode: newMode, target: target, userMaxPressureBar: model.settings.maxAutoPressure)
@@ -1985,11 +1998,10 @@ struct ExtractionRunningView: View {
             } catch {
                 isStarting = false
                 startStageText = ""
+                clearFailedStartSessionFlagsIfIdle()
                 if case ModbusProtocolError.cancelled = error {
                     // 用户主动停止触发的取消：静默复位，不插红字、不弹误导 Toast
                 } else {
-                    freeSessionLocked = false
-                    if machine.runStatus == .idle { sessionWasFreeHand = false }
                     startError = error.localizedDescription
                     model.showToast("自由手滑启动未完成：\(error.localizedDescription)")
                 }
@@ -2056,11 +2068,10 @@ struct ExtractionRunningView: View {
                 startStageText = ""
                 fhDragValue = nil
                 launchedAt = nil
+                clearFailedStartSessionFlagsIfIdle()
                 if case ModbusProtocolError.cancelled = error {
                     // 用户主动停止：静默退出，不设 startError、不弹取消 Toast，避免插红字和提示闪
                 } else {
-                    freeSessionLocked = false
-                    if machine.runStatus == .idle { sessionWasFreeHand = false }
                     startError = error.localizedDescription
                     model.showToast("自由手滑启动未完成：\(error.localizedDescription)")
                 }
@@ -2261,6 +2272,8 @@ struct ExtractionRunningView: View {
                     return
                 }
                 isStarting = false
+                startStageText = ""
+                clearFailedStartSessionFlagsIfIdle()
                 startError = "启动未完成：\(error.localizedDescription)。曲线未确认回执时机器不会自动开泵；若机器已出水请立即点「立即停止」。"
             }
         }

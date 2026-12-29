@@ -27,6 +27,32 @@ public enum LITAControlPolicy {
     public static let litaThirdPulseHoldMs = 70
     /// LITA 自由模式启动宽限（秒）：握手确认期间即允许写入实时目标 1419（参考 exact-extract SafetyPolicy.freeRunStartGrace）。
     public static let litaFreeStartGraceSeconds: Double = 4.0
+    /// 手动定压机内泵水量（1411 mL）保险丝区间：机身 mL 只作硬件超时兜底，App 按秒停泵为主。
+    /// 过小（如 4s 仅 24mL）会在升压前或杯后残余水量未清零时被机身误判达标秒杀（实测 1405 仅 0.1→0.2s 即停、线圈全灭）；110...240mL 既让开正常升压，又限制极端失控水量。
+    public static let litaManualPressureMinFuseMl = 110
+    public static let litaManualPressureMaxFuseMl = 240
+
+    public static func manualPressureVolumeFuseMl(timeS: Double, doseG: Double = 18) -> Int {
+        let t = timeS.isFinite ? timeS : 15
+        let d = doseG.isFinite ? doseG : 18
+        let raw = max(Double(litaManualPressureMinFuseMl), d * 5.5 + 40.0, t * 5.0)
+        return min(litaManualPressureMaxFuseMl, max(litaManualPressureMinFuseMl, Int(raw.rounded())))
+    }
+
+    /// LITA 状态线圈读取顺序：mode 2 分段读（182+7 与 193+8 独立 8 线圈块）恒排第一。
+    /// 固件 22419 实测单帧 182+24 跨块读第二字节 B=00 看不到 coil 193（自由会话状态位），官方与 Exact Extract 均固定分段读 193 起始的 8 位块。
+    public static func litaStatusReadModeOrder(preferred: Int) -> [Int] {
+        let raw = [2, preferred, 1, 0]
+        var out: [Int] = []
+        for m in raw where !out.contains(m) { out.append(m) }
+        return out
+    }
+
+    /// reg 15 仅允许恢复为普通曲线模式字（0...3）；任何 >=4（自由模式请求残留）一律回到 0，绝不把 4 写回机身。
+    public static func safeRestoredReg15(_ snapshot: Int?) -> Int {
+        guard let s = snapshot, s >= 0, s < 4 else { return 0 }
+        return s
+    }
     /// LITA 上传曲线后的 FC03 回读是否作为「不允许启动」的硬阻断：false（写帧 FC06/FC10 echo 已严格校验；exact-extract/Crema/GeeFlow 均不做回读相等硬门禁）。
     public static let litaBlocksOnReadbackMismatch = false
 
@@ -160,15 +186,15 @@ public enum LITAControlPolicy {
     /// LITA 手动定压：用单段压力优先曲线走已验证的 Legacy 槽位（2048）+ coil 150 开/停，不使用 LITA 上绕过压力闭环的 154 裸泵/反冲阀动作。
     /// 注意：恒压曲线末段 duration 走完后机身进入 hold 保持态并不自停（停机条件是水量目标 finishValue 或 450s 硬顶），
     /// 因此这里按秒数取整到 1–65s 保证段表时长准确，真正的「运行 timeS 秒后停机」由 App 侧 LITAManualTimerState 监督任务到点调 stopBrewing（coil 150）完成；
-    /// finishValue 只是机身 1411 泵水累计量的硬件保险丝（40–250mL），必须 >0 否则机身水量为 0 目标会拦截 150 启动。
+    /// finishValue 只是机身 1411 泵水累计量的硬件保险丝（110–240mL），必须 >0 否则机身水量为 0 目标会拦截 150 启动，过小又会在升压前自停。
     public static func manualPressureProfile(timeS: Double, pressureBar: Double, brewTempC: Int) -> BrewProfile {
         let dur = min(litaMaxStageSeconds, max(1, Int(timeS.rounded())))
         let p = min(12.0, max(0.5, pressureBar))
         // 段表 duration 下限取 5 秒以通过 ProfileCompiler 全局「整杯计划总时长需 ≥5s」校验（不改全局曲线校验规则）；
         // LITA 恒压末段本来就不按 duration 自停，真实运行时长由 LITAManualTimerState 严格按用户选的 timeS（支持 1–4s）到点停泵。
         let stageDur = max(5, dur)
-        // 机身 1411 泵水量硬件保险丝：短定时（≤4s）给 24mL 紧兜底（既不会提前切断正常萃取，又能在 App 失联时限制出水量），长定时夹紧到 250mL 上限。
-        let vol = min(250.0, max(20.0, Double(Int((Double(max(dur, 4)) * 6.0).rounded(.up)))))
+        // 机身 1411 泵水量硬件保险丝：下限 110mL（避免 24mL 在升压/预浸期被机身误判达标而 0.1s 自停），上限 240mL；真实按秒停机仍由 LITAManualTimerState 监督执行。
+        let vol = Double(manualPressureVolumeFuseMl(timeS: Double(dur)))
         let st = BrewStage(label: "手动定压", duration: stageDur, priority: .pressure, pressure: p, flow: 0, waitAfter: 0)
         var out = BrewProfile(name: String(format: "手动定压 %.1fbar", p), brewTempC: brewTempC,
                               finishKind: .volume, finishValue: vol, stages: [st])

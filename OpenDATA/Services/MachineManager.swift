@@ -854,6 +854,8 @@ final class MachineManager: ObservableObject {
 
     private var statusCoilReadMode: Int = 0
     private var lastLoggedStatusCoilMode: Int = -1
+    private var lastLITAIdleConfigRefreshAt: Date = .distantPast
+    private var isLITAHandshakeInFlight = false
 
     @discardableResult
     func refreshStatusNow(isBackgroundPoll: Bool = false) async throws -> MachineRunStatus {
@@ -871,8 +873,9 @@ final class MachineManager: ObservableObject {
                 litaIdleWatchdog.reset()
                 litaSessionIdleStopTicks = 0
                 litaIdleFirstShotClockS = nil
-            } else if s == .idle && litaFreeSessionLive {
-                // 仅在状态报 .idle 且自由会话仍活时才额外读一次遥测确认（正常泵运行时状态不抖不落此分支，零额外轮询负担）
+            } else if s == .idle && litaFreeSessionLive && !isFreeModeTransitioning && !isLITAHandshakeInFlight {
+                // 握手/切维度过渡宽限期内绝不跑 idle 看门狗清 litaFreeSessionLive（0 bar 起步或线圈延迟时 1405 未必立刻走，误清会导致滑杆 1419 断流）
+                // 仅在状态报 .idle 且非过渡、自由会话仍活时才额外读一次遥测确认
                 if let t = try? await readTelemetryNow() {
                     let nowWall = Date().timeIntervalSince1970
                     if litaIdleWatchdog.observe(nowWallS: nowWall, shotClockS: t.elapsedSeconds, volumeMl: t.volumeMl) {
@@ -888,7 +891,7 @@ final class MachineManager: ObservableObject {
                 litaIdleFirstShotClockS = nil
             }
             // 待机状态下若仍有未恢复的 reg15（例如机身物理键自停、157 补停路径提前返回等），自动兜底恢复，绝不把 reg15=4 留在机身上
-            if s == .idle && !litaFreeSessionLive && litaReg15BeforeFreeSession != nil {
+            if s == .idle && !litaFreeSessionLive && !isFreeModeTransitioning && !isLITAHandshakeInFlight && litaReg15BeforeFreeSession != nil {
                 await restoreLITAReg15AfterSessionIfNeeded()
             }
             return s
@@ -907,8 +910,9 @@ final class MachineManager: ObservableObject {
     private func readRunStatusWithFallback(isBackgroundPoll: Bool) async throws -> MachineRunStatus {
         let order: [Int]
         if usesLITAStageProtocol {
-            // GeeFlow 官方对 DATA-S/LITA 统一用 readCoils(182,24) 单帧即可读到 coil 193 自由位；优先上次成功模式（初始默认单帧），失败再回退分段读
-            order = LITAControlPolicy.statusReadModeOrder(preferred: statusCoilReadMode)
+            // v0.10.14 恢复 v0.10.6 真机验证顺序：mode 2 官方分段读（182+7 与 193+8）恒优先。
+            // 固件 22419 实测 mode 0 单帧 182+24 跨块合并读返回 B:00，导致 coil 193 自由会话位不可见、157 握手永远判未启动。
+            order = LITAControlPolicy.litaStatusReadModeOrder(preferred: statusCoilReadMode)
         } else {
             var rawOrder = [statusCoilReadMode, 0, 1, 2]
             var seen = Set<Int>()
@@ -941,30 +945,30 @@ final class MachineManager: ObservableObject {
         switch mode {
         case 0:
             let req = try ModbusCodec.readCoils(address: WDG.statusCoilBase, count: WDG.statusCoilCount)
-            let resp = try await runModbus(req, expectedFC: 0x01, timeout: 0.45, allowRetry: false, label: "状态线圈 182+24", isBackgroundPoll: isBackgroundPoll)
+            let resp = try await runModbus(req, expectedFC: 0x01, timeout: usesLITAStageProtocol ? 0.32 : 0.45, allowRetry: false, label: "状态线圈 182+24", isBackgroundPoll: isBackgroundPoll)
             if usesLITAStageProtocol, let cb = try? ModbusCodec.coilBytes(resp), cb.count >= 2 {
-                lastLITACoilDebug = String(format: "A:%02X B:%02X", Int(cb[0]), Int(cb[1]))
+                lastLITACoilDebug = String(format: "A:%02X B:%02X(M0)", Int(cb[0]), Int(cb[1]))
             }
             return try ModbusCodec.parseRunStatus(resp)
         case 1:
             let req = try ModbusCodec.readCoils(address: WDG.statusCoilBase, count: 16)
-            let resp = try await runModbus(req, expectedFC: 0x01, timeout: 0.45, allowRetry: false, label: "状态线圈 182+16", isBackgroundPoll: isBackgroundPoll)
+            let resp = try await runModbus(req, expectedFC: 0x01, timeout: usesLITAStageProtocol ? 0.32 : 0.45, allowRetry: false, label: "状态线圈 182+16", isBackgroundPoll: isBackgroundPoll)
             let b = try ModbusCodec.coilBytes(resp)
             guard b.count >= 2 else { throw ModbusProtocolError.invalidLength("182+16 线圈字节不足 \(b.count)") }
-            if usesLITAStageProtocol { lastLITACoilDebug = String(format: "A:%02X B:%02X", Int(b[0]), Int(b[1])) }
+            if usesLITAStageProtocol { lastLITACoilDebug = String(format: "A:%02X B:%02X(M1)", Int(b[0]), Int(b[1])) }
             return ModbusCodec.parseRunStatusBytes(b0: Int(b[0]), b1: Int(b[1]))
         default:
             let reqA = try ModbusCodec.readCoils(address: 182, count: 7)
-            let respA = try await runModbus(reqA, expectedFC: 0x01, timeout: 0.45, allowRetry: false, label: "状态线圈 182+7", isBackgroundPoll: isBackgroundPoll)
+            let respA = try await runModbus(reqA, expectedFC: 0x01, timeout: usesLITAStageProtocol ? 0.32 : 0.45, allowRetry: false, label: "状态线圈 182+7", isBackgroundPoll: isBackgroundPoll)
             let bytesA = try ModbusCodec.coilBytes(respA)
             let reqB = try ModbusCodec.readCoils(address: 193, count: 8)
-            let respB = try await runModbus(reqB, expectedFC: 0x01, timeout: 0.45, allowRetry: false, label: "状态线圈 193+8", isBackgroundPoll: isBackgroundPoll)
+            let respB = try await runModbus(reqB, expectedFC: 0x01, timeout: usesLITAStageProtocol ? 0.32 : 0.45, allowRetry: false, label: "状态线圈 193+8", isBackgroundPoll: isBackgroundPoll)
             let bytesB = try ModbusCodec.coilBytes(respB)
             guard let b0 = bytesA.first, let c193 = bytesB.first else {
                 throw ModbusProtocolError.invalidLength("官方分段线圈字节为空")
             }
             let b1 = (Int(c193) & 0x01) << 3
-            if usesLITAStageProtocol { lastLITACoilDebug = String(format: "A:%02X B:%02X", Int(b0), Int(c193)) }
+            if usesLITAStageProtocol { lastLITACoilDebug = String(format: "A:%02X C193:%02X(M2)", Int(b0), Int(c193)) }
             return ModbusCodec.parseRunStatusBytes(b0: Int(b0), b1: b1)
         }
     }
@@ -1148,8 +1152,16 @@ final class MachineManager: ObservableObject {
                     try? await Task.sleep(nanoseconds: 40_000_000)
                 }
                 self.pollCounter += 1
-                if self.pollCounter % 60 == 0, self.runStatus == .idle {
-                    _ = try? await self.refreshConfig(timeout: 1.0)
+                if self.runStatus == .idle {
+                    if self.usesLITAStageProtocol {
+                        // LITA 机身物理 M 键 / 面板会改变设定温度（如约 94°C）：待机且队列空闲时每 3s 同步一次参数区，既不抢占泵控与 1419，又能及时反映机身设定
+                        if idleQueue && now.timeIntervalSince(self.lastLITAIdleConfigRefreshAt) >= 3.0 {
+                            self.lastLITAIdleConfigRefreshAt = now
+                            _ = try? await self.refreshConfig(timeout: 1.0)
+                        }
+                    } else if self.pollCounter % 60 == 0 {
+                        _ = try? await self.refreshConfig(timeout: 1.0)
+                    }
                 }
                 // 对齐 GeeFlow：自由变压 70ms、普通萃取约 120ms、待机 200ms，兼顾曲线密度与指令优先
                 let interval: Double
@@ -1170,6 +1182,25 @@ final class MachineManager: ObservableObject {
         if isMockMode {
             config.brewTempTarget = tempC
             log("演示：冲泡目标温度设为 \(tempC)°C")
+            return
+        }
+        if usesLITAStageProtocol {
+            // Exact Extract LITA 真机验证：配置区温度寄存器（reg 9）须用单字 FC10 写，且必须回读确认对机身生效。
+            // 旧版用 FC06 写后只改本地缓存，造成 Open 显示 95 而机身真实设定仍是 92、重连官方 App 又变回 92。
+            var readBack = -1
+            for attempt in 0..<2 {
+                try await writeSingleFC10(WDG.regBrewTemp, value: tempC)
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                readBack = (try? await readSingleRegister(WDG.regBrewTemp, timeout: 1.0)) ?? -1
+                if readBack == tempC { break }
+                log("LITA 冲泡水温设定第 \(attempt + 1) 次回读不符（目标 \(tempC)，实读 \(readBack)），重试一次")
+            }
+            if readBack > 0 { config.brewTempTarget = readBack }
+            guard readBack == tempC else {
+                throw ModbusProtocolError.verificationFailed("LITA 机身未确认冲泡温度设定 \(tempC)°C（实读回 \(readBack > 0 ? "\(readBack)" : "失败")°C，Open 显示已同步机身实读设定）")
+            }
+            config.brewTempTarget = tempC
+            log("LITA 冲泡目标温度 FC10 写入并回读确认 \(tempC)°C")
             return
         }
         try await writeSingle(WDG.regBrewTemp, value: tempC)
@@ -1232,6 +1263,22 @@ final class MachineManager: ObservableObject {
     func setSteamTemperature(_ tempC: Int) async throws {
         guard (105...140).contains(tempC) else { throw ModbusProtocolError.invalidArgument("蒸汽温度范围 105–140°C") }
         if isMockMode { config.steamTempTarget = tempC; return }
+        if usesLITAStageProtocol {
+            var readBack = -1
+            for _ in 0..<2 {
+                try await writeSingleFC10(WDG.regSteamTemp, value: tempC)
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                readBack = (try? await readSingleRegister(WDG.regSteamTemp, timeout: 1.0)) ?? -1
+                if readBack == tempC { break }
+            }
+            if readBack > 0 { config.steamTempTarget = readBack }
+            guard readBack == tempC else {
+                throw ModbusProtocolError.verificationFailed("LITA 机身未确认蒸汽温度设定 \(tempC)°C（实读回 \(readBack > 0 ? "\(readBack)" : "失败")°C，已按机身实读同步）")
+            }
+            config.steamTempTarget = tempC
+            log("LITA 蒸汽目标温度 FC10 写入并回读确认 \(tempC)°C")
+            return
+        }
         try await writeSingle(WDG.regSteamTemp, value: tempC)
         config.steamTempTarget = tempC
         log("写入蒸汽目标温度 \(tempC)°C")
@@ -2090,33 +2137,50 @@ final class MachineManager: ObservableObject {
         } else {
             log("LITA 回滚确认：机身处于待机（\(st.label)），未发送任何启停脉冲")
         }
-        // 恢复 LITA 常规曲线模式字（避免临时 reg 15 / reg 87 状态残留）
+        // 清理自由模式请求态残留（reg 15 = 4 会让后续实体 M 键 / 150 响应异常），仅在当前确为 >=4 或有待恢复快照时写回安全值
+        if let cur15 = try? await readSingleRegister(WDG.regFreeVarPrepare, timeout: 0.8) {
+            if cur15 >= 4 || litaReg15BeforeFreeSession != nil {
+                let target15 = LITAControlPolicy.safeRestoredReg15(litaReg15BeforeFreeSession)
+                try? await writeSingle(WDG.regFreeVarPrepare, value: target15)
+            }
+        }
+        litaReg15BeforeFreeSession = nil
         try? await writeSingle(WDG.profileModeRegister, value: lastLITAModeWord)
+        _ = try? await refreshStatusNow()
     }
 
     /// LITA 自由手滑握手自测（v0.10.12 对齐 GeeFlow startFreeVariableBrewing 官方序列 + Crema 单向精准脉冲）：
     /// 序列：reg87=2 → reg15=4 → reg1459(0压/1流) → 1419=[0,0] → 单向精准点动 157 → 1419=[0,0]（GeeFlow 在脉冲后写 0 目标）；
     /// 确认活跃之前只保持 0 目标、绝不往未切入自由模式的机身写非零 1419（防非零目标干扰 157 握手导致「157/1419 握手未响应」）；
     /// 确认活跃瞬间一次性下发用户滑轨的最新手指位置（握手期间滑杆推到哪里都跟手），之后 1419 全部交给统一 liveFreeWorker 单一写入。
+    /// LITA 自由手滑启动（v0.10.14 对照 v0.10.6 真机验证版 + Exact Extract freeRunStartGrace 恢复）：
+    /// 序列：reg87=2 → reg15=4 → reg1459(0压/1流) → 原子点动 157（FC05 回执同步，首试 0ms / 二次 35ms）→ 写 1419=[0,0]；
+    /// 关键修复：脉冲 157 发出后立即开启启动宽限期 `litaFreeSessionLive = true`，允许滑杆实时 1419 下发（v0.10.13 握手前锁死 1419 又等泵动确认，形成死锁）；
+    /// 14 拍循环内每拍同步手指最新目标，用「coil 193（官方分段读）/ 1405 走时 / 压力 / 水量」判活；两轮未确认或取消时安全回滚并把 reg 15 恢复为 <4 的安全值。
     private func startLITAFreeVariableWithHandshake(mode: StagePriority, target: Double, expectedStopGen: Int?) async throws {
         if mode == .flow && !capabilities.supportsFlowControl {
             throw ModbusProtocolError.invalidArgument("\(machineModel.displayName) 为单泵机型，不支持变流手滑")
         }
         cancelLITAManualTimerSupervision()
-        // 停掉外部 1419 节流定时器与残留待发目标，保证握手期间只有本函数一个写入源
+        // 停掉外部 1419 节流定时器与残留待发目标，握手期内由本函数循环同步最新手指目标
         liveFreeTimerTask?.cancel()
         liveFreeTimerTask = nil
         pendingLiveFreeTarget = nil
         liveFreeLastSentValues = [0, 0]
 
-        let origReg15 = min(4, max(0, (try? await readSingleRegister(WDG.regFreeVarPrepare, timeout: 0.6)) ?? 0))
-        litaReg15BeforeFreeSession = (origReg15 >= 0 && origReg15 < 4) ? origReg15 : 0
+        let origReg15Raw = (try? await readSingleRegister(WDG.regFreeVarPrepare, timeout: 0.6)) ?? 0
+        let origReg15 = LITAControlPolicy.safeRestoredReg15(origReg15Raw)
+        litaReg15BeforeFreeSession = origReg15
         lastLITAModeWord = LITAControlPolicy.stageRealMode(isWeight: false, isLita: true)
+        isLITAHandshakeInFlight = true
+        defer { isLITAHandshakeInFlight = false }
+
         var didRollback = false
         var sawClockAdvance = false
         func performRollback(_ reason: String) async {
             guard !didRollback else { return }
             didRollback = true
+            // 先关闭外部 1419 实时写入，再按泵活实据确认停机，最后恢复安全 reg15（绝不把 4 写回机身）
             litaFreeSessionLive = false
             await rollbackLITAUnconfirmedStart(reason: reason, shotClockAdvanced: sawClockAdvance)
             try? await writeSingle(WDG.regFreeVarPrepare, value: origReg15)
@@ -2126,20 +2190,25 @@ final class MachineManager: ObservableObject {
             litaIdleFirstShotClockS = nil
             litaIdleWatchdog.reset()
             litaReg15BeforeFreeSession = nil
+            _ = try? await refreshStatusNow()
         }
 
         let baseTelemetry = try? await readTelemetryNow()
         if let err = baseTelemetry?.errorCode, err != 0 {
+            litaReg15BeforeFreeSession = nil
+            isLITAHandshakeInFlight = false
             throw ModbusProtocolError.deviceNotReady("LITA 机身当前报警码 \(err)（如缺水/传感告警），固件在报警未清除时按启动键只清故障不出水；请先在机身上排除并清除报警后再启动。")
         }
         let baseElapsed = baseTelemetry?.elapsedSeconds
         let baseVolume = baseTelemetry?.volumeMl
         let bStr = baseElapsed.map { String(format: "%.1f", $0) } ?? "nil"
 
-        log("LITA 手滑握手开始（原 reg15=\(origReg15)，模式 \(mode.label)，基线1405=\(bStr)，官方序列 15=4→1459→157→1419）")
+        log("LITA 手滑握手开始（原 reg15=\(origReg15Raw) 快照安全值=\(origReg15)，模式 \(mode.label)，基线1405=\(bStr)，序列 reg87→15=4→1459→157→1419 宽限开放）")
 
-        let holds = [LITAControlPolicy.litaFirstPulseHoldMs, LITAControlPolicy.litaRetryPulseHoldMs, LITAControlPolicy.litaThirdPulseHoldMs]
+        // 与 v0.10.6 一致两轮尝试（首发 0ms、补试 35ms），严格确认仍完全待机才补试，杜绝 toggle 连打
+        let holds = [LITAControlPolicy.litaFirstPulseHoldMs, LITAControlPolicy.litaRetryPulseHoldMs]
         var lastElapsedSeen: Double? = baseElapsed
+        var lastAttemptError: String = ""
 
         for attempt in 0..<holds.count {
             do {
@@ -2156,35 +2225,56 @@ final class MachineManager: ObservableObject {
                         baseVolumeMl: baseVolume,
                         errorCode: checkT?.errorCode
                     ) else {
-                        log("LITA 手滑第 \(attempt + 1) 次补试跳过：机身状态非完全空闲（\(checkS.label)），直接转安全回滚")
+                        log("LITA 手滑第 2 次补试跳过：机身状态非完全空闲（\(checkS.label)），直接转安全回滚")
                         break
                     }
-                    log("LITA 手滑第 \(attempt) 次脉冲未确认且已核实机身完全待机，改用 ON echo 后保持 \(holds[attempt])ms 补试第 \(attempt + 1) 次")
+                    log("LITA 手滑第 1 次点动未确认且已核实机身完全待机，受控补试第 2 次（ON echo 后保持 \(holds[attempt])ms）")
                 }
 
-                // 每轮开始前确保本地会话标记未提前放开外部 1419 写入
+                // 脉冲前暂不向机身流式写 1419（滑杆手指移动已缓存进 freeTargetPressure/Flow，脉冲后宽限期内立即下发）
                 litaFreeSessionLive = false
                 litaIdleWatchdog.reset()
                 litaSessionIdleStopTicks = 0
                 litaIdleFirstShotClockS = nil
 
-                try await writeSingle(WDG.profileModeRegister, value: lastLITAModeWord)
+                try? await writeSingle(WDG.profileModeRegister, value: lastLITAModeWord)
                 try await writeSingle(WDG.regFreeVarPrepare, value: WDG.freeVarPrepareValue)
                 try await writeSingle(WDG.regFreeVarMode, value: mode == .pressure ? 0 : 1)
                 freeSessionMode = mode
 
                 // 原子点动 157（ON 等 FC05 回执→保持→OFF 等回执，中间零插帧）
                 try await pulseCoil(WDG.coilFreeVarToggle, overrideHoldMs: holds[attempt])
-                // 官方 LITA-FREE-MODE-SEQUENCE：脉冲 157 后写 1419=[0,0] 清上次残值，确认后立即下发当前手指目标
+
+                // 启动宽限期立即开启（v0.10.6 与 Exact Extract freeRunStartGrace）：滑杆此刻推杆即可实时写入 1419，打破「未确认→禁写→泵不动→永不确认」死锁
+                litaFreeSessionLive = true
+                litaIdleWatchdog.reset()
+                litaSessionIdleStopTicks = 0
+                litaIdleFirstShotClockS = nil
+
                 try? await writeBlock(WDG.regFreeVarTargetBase, values: [0, 0])
-                liveFreeLastSentValues = [0, 0]
+                let firstTarget = mode == .flow ? freeTargetFlow : freeTargetPressure
+                var lastWrittenLiveVals = FreehandLiveLogic.registerValues(mode: mode, target: firstTarget)
+                if lastWrittenLiveVals != [0, 0] {
+                    try? await writeBlock(WDG.regFreeVarTargetBase, values: lastWrittenLiveVals)
+                }
+                liveFreeLastSentValues = lastWrittenLiveVals
 
                 for i in 0..<14 {
                     if Task.isCancelled || (expectedStopGen != nil && expectedStopGen != stopGeneration) {
                         await performRollback("手滑启动被用户取消")
                         throw ModbusProtocolError.cancelled("已请求停止，取消 LITA 自由手滑启动")
                     }
-                    if i > 0 { try? await Task.sleep(nanoseconds: 180_000_000) }
+                    if i > 0 { try? await Task.sleep(nanoseconds: 160_000_000) }
+
+                    // 每拍同步手指最新目标（滑杆在握手期间可自由拖动并实时下发 1419）
+                    let curMode = freeSessionMode
+                    let curTarget = curMode == .flow ? freeTargetFlow : freeTargetPressure
+                    let curVals = FreehandLiveLogic.registerValues(mode: curMode, target: curTarget)
+                    if curVals != lastWrittenLiveVals {
+                        try? await writeBlock(WDG.regFreeVarTargetBase, values: curVals)
+                        lastWrittenLiveVals = curVals
+                        liveFreeLastSentValues = curVals
+                    }
 
                     let st = (try? await refreshStatusNow()) ?? .unknown
                     let t = try? await readTelemetryNow()
@@ -2207,24 +2297,33 @@ final class MachineManager: ObservableObject {
                         litaSessionIdleStopTicks = 0
                         litaIdleFirstShotClockS = nil
                         litaLastPumpChannel = WDG.coilFreeVarToggle
-                        freeSessionMode = mode
                         lastLITAStartDiagnostics = ""
-                        // 确认瞬间读取最新手指位置（握手期间 setFreeTargetLive 已实时更新 freeTargetPressure/Flow），一次性下发并交还单一写入者
-                        let finalTarget = mode == .flow ? freeTargetFlow : freeTargetPressure
-                        let finalVals = FreehandLiveLogic.registerValues(mode: mode, target: finalTarget)
-                        try? await writeBlock(WDG.regFreeVarTargetBase, values: finalVals)
+                        let finalMode = freeSessionMode
+                        let finalTarget = finalMode == .flow ? freeTargetFlow : freeTargetPressure
+                        let finalVals = FreehandLiveLogic.registerValues(mode: finalMode, target: finalTarget)
+                        if finalVals != lastWrittenLiveVals {
+                            try? await writeBlock(WDG.regFreeVarTargetBase, values: finalVals)
+                        }
                         liveFreeLastSentValues = finalVals
-                        lastFreeTargetSentAt = Date()
-                        pendingLiveFreeTarget = nil
                         let pStr = String(format: "%.2f", t?.pressureBar ?? 0)
                         let elStr = t.map { String(format: "%.1f", $0.elapsedSeconds) } ?? "nil"
-                        log("LITA 手滑握手成功（第 \(attempt + 1) 轮第 \(i + 1) 拍，状态 \(st.label)，1405=\(elStr)s，压力 \(pStr) bar，下发当前目标 \(finalTarget)）")
+                        log("LITA 手滑握手成功（第 \(attempt + 1) 轮第 \(i + 1) 拍，状态 \(st.label)，1405=\(elStr)s，压力 \(pStr) bar，coil debug \(lastLITACoilDebug)）")
                         return
                     }
                 }
+                lastAttemptError = "第 \(attempt + 1) 轮 14 拍未确认"
             } catch {
-                await performRollback("自由手滑启动异常")
-                throw error
+                if case ModbusProtocolError.cancelled = error {
+                    await performRollback("手滑启动取消清理")
+                    throw error
+                }
+                if Task.isCancelled {
+                    await performRollback("手滑启动 Task 取消清理")
+                    throw ModbusProtocolError.cancelled("已请求停止，取消 LITA 自由手滑启动")
+                }
+                lastAttemptError = error.localizedDescription
+                litaFreeSessionLive = false
+                log("LITA 手滑第 \(attempt + 1) 轮异常：\(lastAttemptError)，核实待机后再决定是否补试")
             }
         }
 
@@ -2232,9 +2331,7 @@ final class MachineManager: ObservableObject {
         lastLITAStartDiagnostics = await litaDiagnosticSnapshot(baseElapsed: baseElapsed, lastElapsed: lastElapsedSeen)
         let diag = lastLITAStartDiagnostics.isEmpty ? "" : "［\(lastLITAStartDiagnostics)］"
         throw ModbusProtocolError.deviceNotReady(LITAControlPolicy.freehandHandshakeFailedMessage + diag)
-    }
-
-    /// 生成一次精简 LITA 启动诊断串（全部 try? 只读，不影响回滚）：固件 1441、reg15 回读、1465 当前模式、1406 报警、线圈原始字节、1405 走时与 1419 回读。
+    }    /// 生成一次精简 LITA 启动诊断串（全部 try? 只读，不影响回滚）：固件 1441、reg15 回读、1465 当前模式、1406 报警、线圈原始字节、1405 走时与 1419 回读。
     private func litaDiagnosticSnapshot(baseElapsed: Double?, lastElapsed: Double?) async -> String {
         let fw = (try? await readSingleRegister(WDG.firmwareRegister, timeout: 0.5)) ?? -1
         let r15 = (try? await readSingleRegister(WDG.regFreeVarPrepare, timeout: 0.5)) ?? -1
@@ -2408,9 +2505,9 @@ final class MachineManager: ObservableObject {
 
     /// 自由手滑结束后恢复进入前的 reg 15（只有确认恢复写入成功才清除待恢复记录；状态非 idle 时保留记录，由后台轮询下拍自动重试，绝不永久丢失恢复机会）。
     private func restoreLITAReg15AfterSessionIfNeeded() async {
-        guard usesLITAStageProtocol, !isMockMode, let restoreVal = litaReg15BeforeFreeSession else { return }
-        guard !restoringLITAReg15, !litaFreeSessionLive else { return }
-        // 以最新一次状态快照为准；非 idle 不强写模式寄存器，保留记录交给下一轮待机状态自动重试
+        guard usesLITAStageProtocol, !isMockMode, let snapshot = litaReg15BeforeFreeSession else { return }
+        guard !restoringLITAReg15, !litaFreeSessionLive, !isFreeModeTransitioning, !isLITAHandshakeInFlight else { return }
+        let restoreVal = LITAControlPolicy.safeRestoredReg15(snapshot)
         guard runStatus == .idle else { return }
         restoringLITAReg15 = true
         defer { restoringLITAReg15 = false }
@@ -2422,15 +2519,11 @@ final class MachineManager: ObservableObject {
             }
             try await writeSingle(WDG.regFreeVarPrepare, value: restoreVal)
             litaReg15BeforeFreeSession = nil
-            log("LITA 会话结束后已将模式寄存器 reg 15 从 \(cur) 恢复为 \(restoreVal)")
+            log("LITA 会话结束后已将模式寄存器 reg 15 从 \(cur) 恢复为安全值 \(restoreVal)")
         } catch {
             log("LITA 恢复 reg 15 暂未成功（已保留记录，待机身待机下拍自动重试）：\(error.localizedDescription)")
         }
-    }
-
-    // MARK: - 曲线下发、回读、绑定与启动
-
-    func uploadProfile(_ profile: BrewProfile, isBinding: Bool = false,
+    }    func uploadProfile(_ profile: BrewProfile, isBinding: Bool = false,
                        finishOverride: (kind: FinishKind, value: Double)? = nil) async throws -> Bool {
         if !isBinding { litaFreeSessionLive = false }
         litaSessionIdleStopTicks = 0
@@ -2598,9 +2691,14 @@ final class MachineManager: ObservableObject {
                 log("LITA 曲线第 \(attempt) 次 150 点动未确认且已核实机身完全待机，受控补试第 \(attempt + 1) 次（ON echo 后额外保持 \(holds[attempt])ms）")
             }
 
+            // 对照 v0.10.6、v0.10.9 真机出水验证与 Exact Extract 9 次官方抓包：曲线启动只写 reg 87 再按 150，绝不主动写 reg 15。
+            // v0.10.13 在按 150 前多写 reg15=2，导致机器停在「请求模式 2」未切曲线运行（实测 reg15=2、1465=0、1405 仅走 0.1s 即自停、线圈全灭，随后机身 M 键也无响应）。
+            // 仅当 reg 15 确实残留自由模式值（>=4）时才拉回安全值 0 清理异常残留，正常路径与 v0.10.6 一样零额外写 reg 15。
+            if let cur15 = try? await readSingleRegister(WDG.regFreeVarPrepare, timeout: 0.8), cur15 >= 4 {
+                try? await writeSingle(WDG.regFreeVarPrepare, value: 0)
+                try? await Task.sleep(nanoseconds: 60_000_000)
+            }
             try await writeSingle(WDG.profileModeRegister, value: lastLITAModeWord)
-            // reg 15 为「请求模式」寄存器（0...3 四种曲线模式、4 自由模式）：若上次自由手滑异常退出残留 4，先拉回曲线模式再按 150
-            try? await writeSingle(WDG.regFreeVarPrepare, value: min(3, max(0, lastLITAModeWord)))
             try await Task.sleep(nanoseconds: 50_000_000)
             try await pulseCoil(WDG.coilProfileToggle, overrideHoldMs: holds[attempt])
 
@@ -2692,10 +2790,22 @@ final class MachineManager: ObservableObject {
             }
         }
         _ = try await uploadProfile(brewProfile, isBinding: false)
-        let confirmed = try await triggerUploadedProfileStart()
+        let confirmed: Bool
+        do {
+            confirmed = try await triggerUploadedProfileStart()
+        } catch {
+            if usesLITAStageProtocol {
+                await rollbackLITAUnconfirmedStart(reason: "曲线启动通信异常自动清理", shotClockAdvanced: false)
+            }
+            throw error
+        }
         if !confirmed {
-            if usesLITAStageProtocol, !lastLITAStartDiagnostics.isEmpty {
-                throw ModbusProtocolError.deviceNotReady("LITA 配方已下发但 150 启动未确认［\(lastLITAStartDiagnostics)］。请确认：①设置中机型已选 LITA BA/BR 而非 DATA-S；②机身无缺水/报警提示。仍失败请截图发我。")
+            let diag = lastLITAStartDiagnostics
+            if usesLITAStageProtocol {
+                await rollbackLITAUnconfirmedStart(reason: "150 启动未确认自动清理", shotClockAdvanced: false)
+                if !diag.isEmpty {
+                    throw ModbusProtocolError.deviceNotReady("LITA 配方已下发但 150 启动未确认［\(diag)］。已自动执行安全复位并清理残留模式状态，请确认设置中机型为 LITA BA/BR 且机身无报警后再试。")
+                }
             }
             throw ModbusProtocolError.deviceNotReady("启动脉冲已发送但在确认窗口内未读到萃取状态；为防止误触开关未重复点动，请确认机身状态（若正在出水请立即按停止）")
         }
@@ -2706,8 +2816,12 @@ final class MachineManager: ObservableObject {
         if syncBrewTemp && !isMockMode {
             // 机身拨杆运行绑定曲线时使用机身冲泡目标温度（寄存器 9），同步曲线设定水温以解决官方不能按曲线定温的痛点
             if (70...110).contains(profile.brewTempC) {
-                try? await writeSingle(WDG.regBrewTemp, value: profile.brewTempC)
-                config.brewTempTarget = profile.brewTempC
+                if usesLITAStageProtocol {
+                    try? await setBrewTemperature(profile.brewTempC)
+                } else {
+                    try? await writeSingle(WDG.regBrewTemp, value: profile.brewTempC)
+                    config.brewTempTarget = profile.brewTempC
+                }
             }
         }
         if !isMockMode {

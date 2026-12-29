@@ -38,12 +38,16 @@ public enum JSONValue: Codable, Hashable, Sendable {
     public var stringValue: String? { if case .string(let s) = self { return s }; return nil }
     public var doubleValue: Double? {
         switch self {
-        case .number(let n): return n
-        case .string(let s): return Double(s)
+        case .number(let n): return n.isFinite ? n : nil
+        case .string(let s): guard let d = Double(s), d.isFinite else { return nil }; return d
         default: return nil
         }
     }
-    public var intValue: Int? { doubleValue.map { Int($0.rounded()) } }
+    public var intValue: Int? {
+        guard let d = doubleValue, d.isFinite else { return nil }
+        let r = min(max(d.rounded(), -InputSafety.maxSafeExactIntDouble), InputSafety.maxSafeExactIntDouble)
+        return Int(r)
+    }
     public var boolValue: Bool? { if case .bool(let b) = self { return b }; return nil }
     public var arrayValue: [JSONValue]? { if case .array(let a) = self { return a }; return nil }
     public var objectValue: [String: JSONValue]? { if case .object(let o) = self { return o }; return nil }

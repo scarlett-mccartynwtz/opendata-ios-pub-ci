@@ -397,8 +397,12 @@ public enum Moto80Protocol {
     public static func intValue(_ v: Any?) -> Int? {
         guard let v = v, !isJSONBoolean(v) else { return nil }
         if let i = v as? Int { return i }
-        if let n = v as? NSNumber { return n.intValue }
-        if let d = v as? Double { return Int(d) }
+        if let n = v as? NSNumber {
+            let d = n.doubleValue
+            guard d.isFinite, abs(d) < 9_007_199_254_740_991 else { return InputSafety.safeInt(d, default: 0) }
+            return Int(d)
+        }
+        if let d = v as? Double { return InputSafety.safeInt(d, default: 0) }
         if let s = v as? String { return Int(s) }
         return nil
     }

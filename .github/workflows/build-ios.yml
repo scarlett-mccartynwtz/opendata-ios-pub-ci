@@ -22,8 +22,9 @@ jobs:
           if [ -d /Applications/Xcode_26.1.1.app ]; then
             TARGET=/Applications/Xcode_26.1.1.app
           else
-            TARGET=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | grep -v beta | sort -V | tail -1)
-            if [ -z "$TARGET" ]; then TARGET=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1); fi
+            TARGET=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | grep -v beta | sort -V | tail -1 || true)
+            if [ -z "$TARGET" ]; then TARGET=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1 || true); fi
+            if [ -z "$TARGET" ] && [ -d /Applications/Xcode.app ]; then TARGET=/Applications/Xcode.app; fi
           fi
           echo "Using $TARGET"
           sudo xcode-select -s "$TARGET/Contents/Developer"

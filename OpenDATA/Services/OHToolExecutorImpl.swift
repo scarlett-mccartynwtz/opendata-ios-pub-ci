@@ -138,6 +138,31 @@ extension AppModel {
         )
     }
 
+    /// M31：只把 args 中显式出现且有效的键合入既有豆批次，其余字段原样保留。
+    private func mergeBeanFields(_ base: BeanBatch, args: [String: Any]) -> BeanBatch {
+        var out = base
+        if let v = (args["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty { out.name = String(v.prefix(40)) }
+        if let v = args["roaster"] as? String { out.roaster = v }
+        if let v = args["origin"] as? String { out.origin = v }
+        if let v = args["process"] as? String { out.process = v }
+        if let v = args["variety"] as? String { out.variety = v }
+        if let v = args["roastLevel"] as? String { out.roastLevel = v }
+        if let v = args["brewStyle"] as? String { out.brewStyle = v }
+        if let v = args["roastDateISO"] as? String, let d = ISO8601DateFormatter().date(from: v) { out.roastDate = d }
+        if let n = args["restTargetDays"] as? NSNumber { out.restTargetDays = InputSafety.safeInt(n.doubleValue, default: base.restTargetDays, min: 0, max: 90) }
+        if let n = args["remainingGrams"] as? NSNumber {
+            let g = InputSafety.finiteDouble(n.doubleValue, default: base.remainingGrams)
+            out.remainingGrams = min(max(g, 0), 10000)
+        }
+        if let n = args["doseGrams"] as? NSNumber {
+            let g = InputSafety.finiteDouble(n.doubleValue, default: base.doseGrams)
+            out.doseGrams = min(max(g, 3), 60)
+        }
+        if let v = args["flavorNotes"] as? String { out.flavorNotes = v }
+        if let v = args["grindNote"] as? String { out.grindNote = v }
+        return out
+    }
+
     // MARK: - HOYI.AI tool dispatcher
     func executeAITool(name: String, args: [String: Any], box: OHTurnBox) async -> OHToolOutcome {
         switch name {
@@ -361,6 +386,7 @@ extension AppModel {
                 // Re-tag source as external MCP client in inbox
                 if let idx = inboxProposals.firstIndex(where: { $0.id == p.id }) {
                     inboxProposals[idx].source = "Open MCP · \(clientName)"
+                    LocalStore.save(inboxProposals, file: "inbox_proposals.json")
                 }
             }
             if outcome.curveProposal != nil || outcome.beanProposal != nil || outcome.reviewProposal != nil {
@@ -378,9 +404,16 @@ extension AppModel {
             do {
                 var p = try parseCurveDictionary(args)
                 p.isAI = true
+                let replaceExisting = (args["replace"] as? Bool) ?? false
+                let existedBefore = userProfiles.contains(where: { $0.id == p.id })
+                if existedBefore && !replaceExisting {
+                    // M31 修复：未显式传 replace=true 绝不静默覆盖既有用户曲线，自动分配新 UUID 另存为副本
+                    p.id = UUID()
+                }
                 saveUserProfile(p, select: false) // saveUserProfile gives presets a fresh UUID -> factory/presets immutable
                 return OHToolOutcome(text: ohEncode(["status": "saved", "curveId": p.id.uuidString, "name": p.name,
-                                                    "note": "仅保存到本机用户曲线库，未下发到咖啡机，未修改 A–D 预设。"]))
+                                                    "replacedExisting": existedBefore && replaceExisting,
+                                                    "note": "仅保存到本机用户曲线库，未下发到咖啡机，未修改 A–D 预设；未传 replace=true 时不会覆盖既有同名/同 id 曲线。"]))
             } catch {
                 return OHToolOutcome(text: ohEncode(["status": "rejected", "error": error.localizedDescription]))
             }
@@ -402,10 +435,15 @@ extension AppModel {
         // WRITE_BEANS scope
         case "upsert_bean_batch":
             guard settings.mcpAllowWriteBeans else { return scopeDisabled("write:beans") }
-            guard var b = buildBeanFromArgs(args) else { return OHToolOutcome(text: ohEncode(["error": "missing_name"])) }
-            if let idStr = args["batchId"] as? String, let uuid = UUID(uuidString: idStr), beanBatches.contains(where: { $0.id == uuid }) {
-                b.id = uuid
+            // M31 修复：传了已有 batchId 时只合入本次显式提供的字段，未传字段保留原值（旧实现会把未传的余量/克重/烘焙度重置为默认值）
+            if let idStr = args["batchId"] as? String, let uuid = UUID(uuidString: idStr),
+               let existing = beanBatches.first(where: { $0.id == uuid }) {
+                let merged = mergeBeanFields(existing, args: args)
+                saveBeanBatch(merged)
+                return OHToolOutcome(text: ohEncode(["status": "saved", "batchId": merged.id.uuidString, "mergedExisting": true]))
             }
+            guard var b = buildBeanFromArgs(args) else { return OHToolOutcome(text: ohEncode(["error": "missing_name"])) }
+            b.remainingGrams = min(max(ohArgDouble(args, "remainingGrams", b.remainingGrams), 0), 10000)
             saveBeanBatch(b)
             return OHToolOutcome(text: ohEncode(["status": "saved", "batchId": b.id.uuidString]))
         case "adjust_bean_stock":
@@ -420,15 +458,22 @@ extension AppModel {
             guard settings.mcpAllowWriteBeans else { return scopeDisabled("write:beans") }
             if let idStr = args["batchId"] as? String, !idStr.isEmpty {
                 guard let b = buildIDBean(idStr) else { return OHToolOutcome(text: ohEncode(["error": "bean_not_found"])) }
-                prepareBean(b, doseG: ohArgDouble(args, "doseGrams", b.doseGrams))
+                prepareBean(b, doseG: ohArgDouble(args, "doseGrams", b.doseGrams), applyCurveSelection: false)
             } else {
-                prepareBean(nil)
+                prepareBean(nil, applyCurveSelection: false)
             }
             return OHToolOutcome(text: ohEncode(["status": "ok", "preparedDoseG": settings.preparedDoseG]))
 
         // Link disconnect (never brew start/stop or heating)
         case "disconnect_device":
             guard settings.mcpAllowDisconnect else { return scopeDisabled("disconnect") }
+            // H4 修复：萃取运行或自由手滑过渡中拒绝远程断开蓝牙（避免切断 App 到量停泵/按秒停泵安全监督链）
+            let brewActive = machine.litaFreeSessionLive || machine.isFreeModeTransitioning ||
+                BrewSessionSyncPolicy.isBodyRunning(runStatus: machine.runStatus, isHostCurveActive: machine.isHostCurveActive)
+            guard !brewActive else {
+                return OHToolOutcome(text: ohEncode(["status": "refused", "error": "brew_in_progress",
+                                                    "message": "萃取/手滑运行或过渡中禁止远程断开连接；如需停止请用户在 App 或机身上手动停止并结束会话后再断开。"]))
+            }
             machine.disconnect()
             return OHToolOutcome(text: ohEncode(["status": "disconnect_requested"]))
 

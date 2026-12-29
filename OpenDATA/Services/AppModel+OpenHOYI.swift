@@ -92,14 +92,14 @@ extension AppModel {
         showToast("\(b.name) 余量 \(Int(b.remainingGrams))g")
     }
 
-    func prepareBean(_ b: BeanBatch?, doseG: Double? = nil) {
+    func prepareBean(_ b: BeanBatch?, doseG: Double? = nil, applyCurveSelection: Bool = true) {
         settings.activeBeanIDString = b?.id.uuidString ?? ""
         if let d = doseG, d >= 3, d <= 60 { settings.preparedDoseG = d }
         else if let b { settings.preparedDoseG = b.doseGrams }
         settings.beanInput.doseG = settings.preparedDoseG
         if let b { settings.beanInput.beanName = b.name }
         recordEvent("bean.prepared", "\(b?.name ?? "清除") · \(settings.preparedDoseG)g")
-        if let b { applyBeanSelectionIntelligence(b) }
+        if let b, applyCurveSelection { applyBeanSelectionIntelligence(b) }
     }
 
     /// Consume one prepared dose from inventory (called after a brew is logged or explicitly by user).
@@ -115,17 +115,20 @@ extension AppModel {
             prof.isAI = true
             copy.profile = prof
         }
-        inboxProposals.insert(copy, at: 0)
+        inboxProposals = AuditSafety.boundedProposalInbox(inboxProposals, inserting: copy, key: { "\($0.kind.rawValue)|\($0.title)" }, limit: AuditSafety.proposalInboxLimit)
+        LocalStore.save(inboxProposals, file: "inbox_proposals.json")
         recordEvent("proposal.queued", p.title)
     }
 
     func dismissProposalFromInbox(_ p: InboxProposal) {
         inboxProposals.removeAll { $0.id == p.id }
+        LocalStore.save(inboxProposals, file: "inbox_proposals.json")
     }
 
     func completeProposalSource(_ id: UUID?) {
         guard let id else { return }
         inboxProposals.removeAll { $0.id == id }
+        LocalStore.save(inboxProposals, file: "inbox_proposals.json")
     }
 
     /// Opens the corresponding native prefilled editor/form. Does NOT save anything by itself.
@@ -176,7 +179,7 @@ extension AppModel {
             throw ModbusProtocolError.invalidArgument("缺少曲线名称 name")
         }
         let roastTag = (root["roastTag"] as? String) ?? (root["tag"] as? String) ?? "AI 定制"
-        let brewTempC = (root["brewTempC"] as? Int) ?? Int((root["temperatureC"] as? NSNumber)?.doubleValue ?? (root["brewTempC"] as? NSNumber)?.doubleValue ?? 92)
+        let brewTempC = InputSafety.safeInt(from: (root["temperatureC"] as? NSNumber) ?? (root["brewTempC"] as? NSNumber), default: (root["brewTempC"] as? Int) ?? 92, min: 75, max: 105)
         let finishKind: FinishKind
         if let fk = root["finishKind"] as? String {
             finishKind = (fk == "volume" || fk.lowercased().contains("ml")) ? .volume : .weight
@@ -184,7 +187,7 @@ extension AppModel {
             finishKind = .weight
         }
         let finishValue: Double
-        if let fv = (root["finishValue"] as? NSNumber)?.doubleValue { finishValue = fv }
+        if let fv = (root["finishValue"] as? NSNumber)?.doubleValue, fv.isFinite { finishValue = fv }
         else if let fv = (root["targetYieldG"] as? NSNumber)?.doubleValue { finishValue = fv }
         else { finishValue = finishKind == .weight ? 36 : 90 }
 
@@ -194,15 +197,18 @@ extension AppModel {
         var stages: [BrewStage] = []
         for (idx, s) in stagesRaw.enumerated() {
             let label = (s["label"] as? String) ?? (s["name"] as? String) ?? "阶段 \(idx + 1)"
-            let duration = max(1, Int((s["duration"] as? NSNumber)?.doubleValue ?? (s["durationS"] as? NSNumber)?.doubleValue ?? 10))
             let priRaw = ((s["priority"] as? String) ?? (s["controlMode"] as? String) ?? "pressure").lowercased()
             let priority: StagePriority = priRaw.contains("flow") ? .flow : .pressure
-            let pressure = (s["pressure"] as? NSNumber)?.doubleValue ?? (s["pressureBar"] as? NSNumber)?.doubleValue ?? 0
-            let flow = (s["flow"] as? NSNumber)?.doubleValue ?? (s["flowMlS"] as? NSNumber)?.doubleValue ?? 0
-            let wait = max(0, Int((s["waitAfter"] as? NSNumber)?.doubleValue ?? (s["waitS"] as? NSNumber)?.doubleValue ?? 0))
-            stages.append(BrewStage(label: String(label.prefix(20)), duration: min(duration, 120), priority: priority,
+            let pressure = InputSafety.finiteDouble((s["pressure"] as? NSNumber)?.doubleValue ?? (s["pressureBar"] as? NSNumber)?.doubleValue, default: 0)
+            let flow = InputSafety.finiteDouble((s["flow"] as? NSNumber)?.doubleValue ?? (s["flowMlS"] as? NSNumber)?.doubleValue, default: 0)
+            let wait = InputSafety.safeInt((s["waitAfter"] as? NSNumber)?.doubleValue ?? (s["waitS"] as? NSNumber)?.doubleValue, default: 0, min: 0, max: 60)
+            let durSafe = InputSafety.safeInt((s["duration"] as? NSNumber)?.doubleValue ?? (s["durationS"] as? NSNumber)?.doubleValue, default: 10, min: 1, max: 120)
+            let swRaw = (s["stageWeightG"] as? NSNumber)?.doubleValue
+            let stageWeight: Double? = (swRaw != nil && swRaw!.isFinite && swRaw! > 0) ? min(swRaw!, 200) : nil
+            stages.append(BrewStage(label: String(label.prefix(20)), duration: durSafe, priority: priority,
                                     pressure: min(max(pressure, 0), 12), flow: min(max(flow, 0), 10),
-                                    waitAfter: idx == stagesRaw.count - 1 ? 0 : min(wait, 60)))
+                                    waitAfter: idx == stagesRaw.count - 1 ? 0 : min(wait, 60),
+                                    stageWeightG: stageWeight))
         }
         var p = BrewProfile(name: String(name.prefix(40)), notes: (root["notes"] as? String) ?? "", roastTag: roastTag,
                             brewTempC: min(max(brewTempC, 85), 100), finishKind: finishKind, finishValue: finishValue,

@@ -384,7 +384,10 @@ public enum AcaiaScaleCodec {
             switch id {
             case 0x05: dataSize = 6
             case 0x06: dataSize = 1
-            case 0x07: dataSize = max(0, timerLength)
+            case 0x07:
+                // 计时项至少 3 字节（分/秒/十分位），timerLength 非法或小于 3 时停止读取，防 d[0..2] 越界崩溃
+                guard timerLength >= 3 else { return items }
+                dataSize = timerLength
             case 0x08: dataSize = 1
             case 0x0B: dataSize = 2
             default:

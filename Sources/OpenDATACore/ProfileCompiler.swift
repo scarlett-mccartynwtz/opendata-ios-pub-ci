@@ -55,10 +55,15 @@ public enum ProfileCompiler {
     }
 
     public static func validationErrors(_ profile: BrewProfile, maxPressure: Double = 12.0, maxFlow: Double = ProfileCompiler.defaultMaxFlowMlS) -> [String] {
+        let maxPressureSafe = maxPressure.isFinite ? min(max(maxPressure, 0), 1000) : 12.0
+        let maxFlowSafe = maxFlow.isFinite ? min(max(maxFlow, 0), 1000) : ProfileCompiler.defaultMaxFlowMlS
         if profile.usesRecordingCurve, let rec = profile.recording {
             return recordingValidationErrors(rec: rec, brewTempC: profile.brewTempC, finishKind: profile.finishKind, finishValue: profile.finishValue)
         }
         var issues: [String] = []
+        if !maxPressure.isFinite || !maxFlow.isFinite {
+            issues.append("压力/流量安全上限参数无效")
+        }
         if profile.stages.isEmpty || profile.stages.count > 12 {
             issues.append("阶段数需为 1–12 段")
         }
@@ -76,8 +81,8 @@ public enum ProfileCompiler {
             let label = "第 \(i + 1) 段"
             if s.duration < 0 || s.duration > 120 { issues.append("\(label)时间上限需为 0（关闭时间限制，纯按液重）或 1–120 秒整数") }
             if s.waitAfter < 0 || s.waitAfter > 120 { issues.append("\(label)浸泡等待需为 0–120 秒整数") }
-            if s.pressure < 0 || s.pressure > maxPressure { issues.append("\(label)压力超出 0–\(Int(maxPressure)) bar") }
-            if s.flow < 0 || s.flow > maxFlow { issues.append("\(label)流量超出 0–\(Int(maxFlow)) ml/s") }
+            if !s.pressure.isFinite || s.pressure < 0 || s.pressure > maxPressureSafe { issues.append("\(label)压力超出 0–\(Int(maxPressureSafe)) bar") }
+            if !s.flow.isFinite || s.flow < 0 || s.flow > maxFlowSafe { issues.append("\(label)流量超出 0–\(Int(maxFlowSafe)) ml/s") }
             if s.priority == .pressure && (s.pressure * 10).rounded() > 255 { issues.append("\(label)压力编码超界") }
             if s.priority == .flow && (s.flow * 10).rounded() > 255 { issues.append("\(label)流量编码超界") }
             if let sw = s.stageWeightG, sw != 0, (!sw.isFinite || sw < 1 || sw > 200) {
@@ -350,10 +355,10 @@ public enum ProfileShareCodec {
         for (idx, item) in stageArray.enumerated() {
             let p = item["priority"]?.stringValue ?? (item["flow"]?.doubleValue ?? 0 > 0 ? "flow" : "pressure")
             let priority: StagePriority = (p.lowercased().contains("flow") || p == "流量") ? .flow : .pressure
-            let dur = item["duration"]?.intValue ?? Int((item["durationS"]?.doubleValue ?? 10).rounded())
-            let pressure = item["pressure"]?.doubleValue ?? item["pressureBar"]?.doubleValue ?? 0
-            let flow = item["flow"]?.doubleValue ?? item["flowMlS"]?.doubleValue ?? item["flowMlPerSec"]?.doubleValue ?? 0
-            let wait = item["waitAfter"]?.intValue ?? Int((item["wait"]?.doubleValue ?? item["soak"]?.doubleValue ?? 0).rounded())
+            let dur = item["duration"]?.intValue ?? InputSafety.safeInt(item["durationS"]?.doubleValue, default: 10)
+            let pressure = InputSafety.finiteDouble(item["pressure"]?.doubleValue ?? item["pressureBar"]?.doubleValue, default: 0)
+            let flow = InputSafety.finiteDouble(item["flow"]?.doubleValue ?? item["flowMlS"]?.doubleValue ?? item["flowMlPerSec"]?.doubleValue, default: 0)
+            let wait = item["waitAfter"]?.intValue ?? InputSafety.safeInt(item["wait"]?.doubleValue ?? item["soak"]?.doubleValue, default: 0)
             let sw = item["stageWeightG"]?.doubleValue ?? item["stageWeight"]?.doubleValue ?? item["stageYieldG"]?.doubleValue
             stages.append(BrewStage(label: item["label"]?.stringValue ?? "阶段\(idx + 1)",
                                     duration: dur, priority: priority, pressure: pressure, flow: flow, waitAfter: wait,

@@ -50,8 +50,8 @@ final class V0109LITAManualPressureTests: XCTestCase {
             XCTAssertEqual(p.stages[0].waitAfter, 0)
             XCTAssertEqual(p.stages[0].priority, .pressure)
             XCTAssertEqual(p.stages[0].flow, 0)
-            XCTAssertTrue(p.finishValue >= 20 && p.finishValue <= 250, "水量保险丝夹在 20...250mL：\(p.finishValue)")
-            if sec <= 4 { XCTAssertLessThanOrEqual(p.finishValue, 25) }
+            XCTAssertTrue(p.finishValue >= 110 && p.finishValue <= 240, "水量保险丝夹在 110...240mL（过小会在升压/预浸前被机身误杀自停）：\(p.finishValue)")
+            if sec <= 4 { XCTAssertGreaterThanOrEqual(p.finishValue, 110, "短定时保险丝不得过小（旧 24mL 导致 1405 0.1->0.2s 即停）") }
             XCTAssertTrue(ProfileCompiler.validationErrors(p).isEmpty, "\(sec)s 短定时也必须能过 uploadProfile 校验：\(ProfileCompiler.validationErrors(p))")
             XCTAssertNoThrow(try ProfileCompiler.buildPlan(profile: p, format: .packed, isLita: true))
         }

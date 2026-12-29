@@ -128,7 +128,7 @@ final class V0112LITAComprehensiveFixTests: XCTestCase {
         let tiny = LITAControlPolicy.curveWeightFuseMl(forWeightG: 10, scaleAssisted: false, doseG: 12)
         XCTAssertGreaterThanOrEqual(tiny, 40)
 
-        // M 档（finishKind=.volume）泵水量保险丝保持原公式，v0.10.9 真机出水成果零回归
+        // M 档（finishKind=.volume）泵水量保险丝夹紧在 110...240mL（v0.10.14 修复 24mL 预浸前秒杀），表头格式与启动方式不变
         let mp = LITAControlPolicy.manualPressureProfile(timeS: 15, pressureBar: 9.0, brewTempC: 93)
         let mpPlan = try ProfileCompiler.buildPlan(profile: mp, format: .legacy, isLita: true, litaScaleAssisted: true, litaDoseG: 20)
         XCTAssertEqual(mpPlan.writes[0].values[4], Int(mp.finishValue.rounded()))

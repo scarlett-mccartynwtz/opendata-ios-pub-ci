@@ -28,7 +28,14 @@ enum KeychainStore {
             kSecAttrService: service,
             kSecAttrAccount: account
         ]
-        SecItemDelete(base as CFDictionary)
+        // M34 修复：绝不「先删后加」（新增失败会连旧 Key 一起丢掉）。先 SecItemUpdate 原地更新，不存在才 SecItemAdd。
+        let attrs: [CFString: Any] = [
+            kSecValueData: data,
+            kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
+        let upd = SecItemUpdate(base as CFDictionary, attrs as CFDictionary)
+        if upd == errSecSuccess { return true }
+        if upd != errSecItemNotFound { return false }
         var add = base
         add[kSecValueData] = data
         add[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
@@ -51,7 +58,15 @@ enum LocalStore {
         guard let data = try? Data(contentsOf: url) else { return defaultValue }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode(type, from: data)) ?? defaultValue
+        do {
+            return try decoder.decode(type, from: data)
+        } catch {
+            // H2 修复：文件存在但解码失败时，先把原始字节隔离备份到 .corrupt-<时间戳>，避免随后默认值被保存覆盖造成不可逆数据丢失
+            let name = AuditSafety.quarantinedFilename(original: file, timestamp: Int(Date().timeIntervalSince1970))
+            let quarantineURL = url.deletingLastPathComponent().appendingPathComponent(name)
+            try? data.write(to: quarantineURL, options: .atomic)
+            return defaultValue
+        }
     }
 
     static func save<T: Encodable>(_ value: T, file: String) {
@@ -59,8 +74,24 @@ enum LocalStore {
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(value) else { return }
+        writeWithBackup(data, file: file)
+    }
+
+    @discardableResult
+    private static func writeWithBackup(_ data: Data, file: String) -> Bool {
+        let fm = FileManager.default
         let url = documents.appendingPathComponent(file)
-        try? data.write(to: url, options: .atomic)
+        if fm.fileExists(atPath: url.path), let oldData = try? Data(contentsOf: url), !oldData.isEmpty, oldData != data {
+            let bak = url.deletingLastPathComponent().appendingPathComponent(file + ".bak")
+            try? fm.removeItem(at: bak)
+            try? fm.copyItem(at: url, to: bak)
+        }
+        do {
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
     }
 
     // MARK: - 大数组后台合并落盘（避免主线程每次同步全量编码写盘）
@@ -116,13 +147,18 @@ enum LocalStore {
             asyncState.lock.unlock()
 
             guard let data = makeData() else {
+                // H2 修复：编码失败绝不推进 writtenGen，恢复待写闭包供下次 flush 重试（不覆盖期间已排入的更新快照），并退出本轮防死循环
                 asyncState.lock.lock()
-                asyncState.writtenGen[file] = max(asyncState.writtenGen[file] ?? 0, gen)
+                if asyncState.pending[file] == nil { asyncState.pending[file] = makeData }
                 asyncState.lock.unlock()
-                continue
+                return
             }
-            let url = documents.appendingPathComponent(file)
-            try? data.write(to: url, options: .atomic)
+            guard writeWithBackup(data, file: file) else {
+                asyncState.lock.lock()
+                if asyncState.pending[file] == nil { asyncState.pending[file] = makeData }
+                asyncState.lock.unlock()
+                return
+            }
             asyncState.lock.lock()
             asyncState.writtenGen[file] = max(asyncState.writtenGen[file] ?? 0, gen)
             asyncState.lock.unlock()

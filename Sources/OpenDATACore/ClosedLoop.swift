@@ -319,6 +319,8 @@ public enum ClosedLoopTuner {
 
 public enum ProfileSanitizer {
     public static func sanitize(_ profile: BrewProfile, maxPressure: Double = 12, maxFlow: Double = ProfileCompiler.defaultMaxFlowMlS) -> (profile: BrewProfile, warnings: [String]) {
+        let maxPressure = maxPressure.isFinite ? max(0, maxPressure) : 12
+        let maxFlow = maxFlow.isFinite ? max(0, maxFlow) : ProfileCompiler.defaultMaxFlowMlS
         var p = profile
         var warnings: [String] = []
         if p.stages.count > 12 {
@@ -337,9 +339,11 @@ public enum ProfileSanitizer {
             p.stages[i].waitAfter = max(0, min(30, oldWait))
             if oldWait != p.stages[i].waitAfter { warnings.append("第 \(i + 1) 段浸泡等待已限制到 0–30s") }
             let oldP = p.stages[i].pressure, oldF = p.stages[i].flow
-            p.stages[i].pressure = ((max(0, min(maxPressure, oldP))) * 10).rounded() / 10
-            p.stages[i].flow = ((max(0, min(maxFlow, oldF))) * 10).rounded() / 10
-            if abs(oldP - p.stages[i].pressure) > 0.05 || abs(oldF - p.stages[i].flow) > 0.05 {
+            let finiteP = oldP.isFinite ? oldP : 0
+            let finiteF = oldF.isFinite ? oldF : 0
+            p.stages[i].pressure = ((max(0, min(maxPressure, finiteP))) * 10).rounded() / 10
+            p.stages[i].flow = ((max(0, min(maxFlow, finiteF))) * 10).rounded() / 10
+            if !oldP.isFinite || !oldF.isFinite || abs(finiteP - p.stages[i].pressure) > 0.05 || abs(finiteF - p.stages[i].flow) > 0.05 {
                 warnings.append("第 \(i + 1) 段目标已按安全上限收拢")
             }
         }
@@ -351,12 +355,13 @@ public enum ProfileSanitizer {
         p.brewTempC = max(85, min(96, p.brewTempC))
         if oldTemp != p.brewTempC { warnings.append("水温已限制在 85–96°C 自动闭环区间") }
         let oldFinish = p.finishValue
+        let finiteFinish = oldFinish.isFinite ? oldFinish : (p.finishKind == .weight ? 36 : 90)
         if p.finishKind == .weight {
-            p.finishValue = max(10, min(120, p.finishValue.rounded()))
+            p.finishValue = max(10, min(120, finiteFinish.rounded()))
         } else {
-            p.finishValue = max(30, min(250, p.finishValue.rounded()))
+            p.finishValue = max(30, min(250, finiteFinish.rounded()))
         }
-        if oldFinish != p.finishValue { warnings.append("目标液重/水量已收拢到安全范围") }
+        if !oldFinish.isFinite || oldFinish != p.finishValue { warnings.append("目标液重/水量已收拢到安全范围") }
         return (p, warnings)
     }
 }

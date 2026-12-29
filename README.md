@@ -1,4 +1,16 @@
-# OpenDATA 温豆季联合版（v0.10.13）
+# OpenDATA 温豆季联合版（v0.10.14）
+
+## v0.10.14 LITA 真机新 bug 根因修复 + 源码审查高价值项合入（DATA-S 已验证控制链保持不变）
+
+对照用户实测可跑的 v0.10.6（`6b851a9`）、Exact Extract 真机源码与 GeeFlow / LitaLite 交叉验证，针对群友固件 22419 LITA 实测反馈修复：
+
+1. **手动定压 / 150 曲线启动失败与机身 M 键随后失灵**：v0.10.13 在按 150 前多写 `reg 15 = 2`（请求模式寄存器），使机器停在「请求模式 2」而未切入曲线运行（实测 `reg15=2、1465=0、1405 仅走 0.1s、线圈 A:00 B:00`，失败后残留状态还导致机身 M 键不响应）。v0.10.14 恢复 v0.10.6 与 Exact Extract 做法：曲线启动只写 `reg 87` 再点动 `150`，正常路径零写 `reg 15`（仅清理 `reg15>=4` 异常残留）；`startProfileBrew` 未确认或异常时自动安全回滚（按泵活实据停泵、绝不盲发 toggle、绝不把 `reg15=4` 写回机身）。
+2. **自由手滑卡「手滑启动中…」11 秒以上且压力/流量/水量全 0**：两处根因——(a) `reg 15` 回退与状态读取改为优先单帧 `182+24`，固件 22419 跨块读 `B:00` 看不到 coil 193 自由会话位，现恢复 v0.10.6 的 `182+7` 与 `193+8` 分段读优先；(b) v0.10.13 握手确认前把 `litaFreeSessionLive` 设为 `false` 并在循环里从不写滑杆目标，形成「未确认→禁写 1419→泵不动→永不确认」死锁。现恢复 v0.10.6 与 Exact Extract `freeRunStartGrace` 宽限期机制：脉冲 `157` 后立刻开放 `1419` 实时下发并在循环内每拍同步手指目标，限制为 2 轮受控尝试。同时 `ExtractionView` 在机身确认待机时及时清理失败/取消启动残留的会话锁与假计时状态。
+3. **手动定压机身 mL 保险丝过小**：`manualPressureProfile` 原先短定时只给 24mL，容易在升压/预浸前或杯后残余 1411 未清零时被机身误判达标自停；现调整为 `110...240mL` 硬件兜底，真实按秒停机仍由 App `LITAManualTimerState` 监督（到秒按 150 停泵、异常停泵不盲发 toggle 的安全规则保持不变）。
+4. **水温 Open 显示 95、官方/小窗 92、按机身 M 键变 94**：LITA `reg 9`（冲泡温度）与 `reg 8`（蒸汽温度）改用 Exact Extract LITA 真机验证的单字 **FC10** 写入并立即 **FC03 回读确认**（不一致重试一次，仍不符则如实同步机身实读值并提示），不再只改本地缓存；待机队列空闲时每 3 秒同步一次机身参数区（不抢占泵控），机身面板/实体键改动可在数秒内反映到 Open。说明：机身物理 M 键（94°C）是机身 M 档自带温度预设，属于固件行为，App 无法永久替代实体键预设，但 Open 会如实同步显示机身当前设定；DATA-S 水温写入保持原 FC06 逻辑不变。
+5. **审查报告合入项（详见交付说明分级）**：外部数值 `Int(Double)` 溢出/非有限崩溃防护（`InputSafety`、`JSONValue`、`ProfileCompiler`、`ClosedLoop`）、Acaia 定时器长度越界保护（L10）、Motto80 非有限值收敛（L9）、MCP 23 个工具 `inputSchema` 与执行器参数同源修正并下沉 Core 共享（M33）、`upsert_bean_batch` 只合入已传字段（M31）、`save_custom_curve` 未传 `replace=true` 不静默覆盖（M31）、`set_prepared_dose` 不再顺带切换当前曲线（M32）、提案收件箱去重限容 50 条并实时落盘（M11）、`disconnect_device` 萃取中拒绝执行（H4）、`KeychainStore` 先更新后新增不再先删后加（M34）、本地 JSON 解码失败隔离备份 + `.bak` 轮换 + 写失败不推进 `writtenGen`（H2 核心防丢）、AI/MCP 曲线字典保留 `stageWeightG`（L15）、CI Xcode 回退死代码修复（M1）、`.gitignore` 与版本号/README 同步（L2/L5/L20）。
+
+# OpenDATA 温豆季联合版（历史）
 
 ## v0.10.13 LITA 点动脉冲根因修复（修复 150/157 脉冲偶发/完全不触发；DATA-S 逻辑零改动）
 
@@ -113,7 +125,7 @@
 
 基于 [boolean93/openhoyi](https://github.com/boolean93/openhoyi)（GPL-2.0-only）默认 **STUDIO**（xBloom/Braun 风格）界面移植并适配温豆季 DATA-S 的 iOS App（SwiftUI，未签名 IPA）。
 
-## 当前版本 v0.10.5（构建号 44）
+## 历史版本记录存档（原 v0.10.5 构建号 44 说明，最新版本以顶部 v0.10.14 为准）
 - **新增 Acaia 电子秤手机直连（Acaia Open Protocol 官方开放协议）**：
   - 支持 **Lunar（含 Lunar 2021）、Pearl（含 Pearl 2021）、Pearl S、Pyxis / Pyxis 2（Pyxis Black）、Onyx、Cinco、Cosmo、Umbra / Umbra Duo** 等官方开放协议机型，按广播名严格前缀识别（不 trim、支持大小写差异）+ 连接后按设备实际 GATT 服务自动匹配。
   - 完整支持官方三组 GATT 服务组合（按 `1820` → ISSC `49535343` → `FE40` 优先级匹配，含 `1820` 下 `2A80` 单特征双向收发），写入优先 **Write Without Response** 并遵循 `canSendWriteWithoutResponse` 背压。
