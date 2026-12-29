@@ -51,9 +51,9 @@ final class V0114LITAAndAuditFixTests: XCTestCase {
 
     // MARK: - DATA-S 脉冲与表头格式零回归
     func testDataSPulseWidthAndProfileHeaderRemainUntouched() throws {
-        XCTAssertEqual(LITAControlPolicy.litaFirstPulseHoldMs, 0)
-        XCTAssertEqual(LITAControlPolicy.litaRetryPulseHoldMs, 35)
-        XCTAssertEqual(LITAControlPolicy.litaThirdPulseHoldMs, 70)
+        XCTAssertEqual(LITAControlPolicy.litaFirstPulseHoldMs, 50)
+        XCTAssertEqual(LITAControlPolicy.litaRetryPulseHoldMs, 85)
+        XCTAssertEqual(LITAControlPolicy.litaThirdPulseHoldMs, 115)
         for ov in [nil, 0, 35, 70, 500] as [Int?] {
             XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: false, overrideMs: ov), 100, "DATA-S 恒为 100ms 脉冲")
         }

@@ -13,12 +13,12 @@ final class V0104LITAStartupFixTests: XCTestCase {
         XCTAssertEqual(LITAControlPolicy.dataCoilHoldMs, 100)
 
         // LITA v0.10.13 恢复回执同步原子点动（ON 等 FC05 echo 后额外保持）：首发 0ms、二次 35ms、三次 70ms；override 夹紧 0...80ms
-        XCTAssertEqual(LITAControlPolicy.litaFirstPulseHoldMs, 0)
-        XCTAssertEqual(LITAControlPolicy.litaRetryPulseHoldMs, 35)
-        XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: nil), 0)
+        XCTAssertEqual(LITAControlPolicy.litaFirstPulseHoldMs, 50)
+        XCTAssertEqual(LITAControlPolicy.litaRetryPulseHoldMs, 85)
+        XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: nil), 50)
         XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: 35), 35)
         XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: -10), 0)
-        XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: 500), 80)
+        XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: 500), 130)
     }
 
     func testShotClockAdvancedRequiresFiniteIncrease() {

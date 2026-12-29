@@ -9,7 +9,7 @@ import Foundation
 /// - LITA 液重计数安全红线：LitaLite 与 LitaPatch 均实测萃取中 1412/1415 重量寄存器恒为 0，机身按 g 停机不可靠；1411（mL）累加正常。故 LITA 曲线统一用水量模式停机，液重目标折算安全等效水量 mL 兜底，有电子秤时由 App 按秤重提前停。
 public enum LITAControlPolicy {
     public static let freehandUnsupportedMessage = "当前手滑通道暂不可用。LITA 可使用机身冲煮头顶部触摸拨环实时手动变压，或手动定压与分段变压曲线。"
-    public static let freehandHandshakeFailedMessage = "LITA 实时手滑（157/1419）启动未确认，已自动安全复位并恢复原配置。"
+    public static let freehandHandshakeFailedMessage = "LITA 实时手滑（157/1419）机身未出水，已自动安全复位。"
 
     // MARK: - LITA 真机启动时序与判活策略（v0.10.4，交叉验证自 exact-extract / Crema / LitaLite 官方抓包）
 
@@ -20,11 +20,11 @@ public enum LITAControlPolicy {
     public static let dataCoilHoldMs = 100
     /// LITA 首次尝试「收到 FC05 ON 回执后」的额外保持毫秒数（脉冲总时长由机身 echo 往返 + 本值共同构成，绝非不等回执盲定时）。
     /// 0ms 即 exact-extract pressCoil 与 v0.10.6 在用户 LITA 真机跑通 21s 手滑的机制：ON 等机身 Modbus 回执 → 立即发 OFF 再等回执，空中间隔约 30–55ms（正落官方 43–54ms 窗口）。
-    public static let litaFirstPulseHoldMs = 0
+    public static let litaFirstPulseHoldMs = 50
     /// LITA 受控二次尝试：ON 收到 FC05 回执后再保持 35ms（空中总窗口约 65–85ms，覆盖需稍长去抖的固件）。
-    public static let litaRetryPulseHoldMs = 35
+    public static let litaRetryPulseHoldMs = 85
     /// LITA 第三次兜底（仅在前两次均严格核实机身仍完全待机时才执行）：ON 回执后保持 70ms（空中总窗口约 100–115ms，对齐 LitaLite send_profile.py 与 GeeFlow 100ms / 官方实测 115ms 上限侧）。
-    public static let litaThirdPulseHoldMs = 70
+    public static let litaThirdPulseHoldMs = 115
     /// LITA 自由模式启动宽限（秒）：握手确认期间即允许写入实时目标 1419（参考 exact-extract SafetyPolicy.freeRunStartGrace）。
     public static let litaFreeStartGraceSeconds: Double = 4.0
     /// 手动定压机内泵水量（1411 mL）保险丝区间：机身 mL 只作硬件超时兜底，App 按秒停泵为主。
@@ -60,7 +60,7 @@ public enum LITAControlPolicy {
     /// 点动脉冲 ON 保持毫秒数（仅 LITA 分支使用；DATA-S 恒为 100ms）。
     public static func coilHoldMs(isLita: Bool, overrideMs: Int?) -> Int {
         if !isLita { return dataCoilHoldMs }
-        if let overrideMs { return max(0, min(80, overrideMs)) }
+        if let overrideMs { return max(0, min(130, overrideMs)) }
         return litaFirstPulseHoldMs
     }
 
@@ -104,6 +104,58 @@ public enum LITAControlPolicy {
         }
         if let p = pressureBar, p >= 0.5 { return true }
         return false
+    }
+
+    /// 基于「相邻两次采样读到的 1405 原始分秒整数」判活——彻底免疫「上杯计时冻结残值 baseElapsed 大于本杯清零重计初值」的误判。
+    /// 固件实测：1405 在杯间冻结保持上杯终值（如 0.9s 或 14.8s），新萃取启动时才清零从 0.1 重计。
+    /// 旧比较 nowElapsed > baseElapsed + 0.15 在 base 残留较大时前十几秒永远为 false，会把刚启动的机身误判未启动并回滚停泵！
+    public static func litaClockAdvancing(prevRaw: Int?, nowRaw: Int) -> Bool {
+        guard let prev = prevRaw else { return false }
+        return nowRaw > prev
+    }
+
+    /// LITA 轻量探针版启动确认（曲线 150 与手滑 157 共用底层物理判据，expectedFree 控制接受的运行线圈）：
+    /// 1) 状态线圈已报运行态；2) 相邻两次探针之间 1405 原始值递增（≥1 个分秒，即时钟确实在走，不受上杯残值影响）；
+    /// 3) 压力 ≥0.5 bar 或水量相对本次启动前基准增加 ≥3 mL（后两项保留原物理出液证据，排除 cleaning/waterFlow）。
+    public static func litaProbeMotionConfirmed(
+        status: MachineRunStatus,
+        prevClockRaw: Int?,
+        nowClockRaw: Int,
+        pressureBar: Double,
+        nowVolumeMl: Double,
+        baseVolumeMl: Double?,
+        expectedFree: Bool
+    ) -> Bool {
+        if expectedFree {
+            if status == .freeVariable || status == .profile || status == .manual { return true }
+        } else {
+            if status == .profile || status == .freeVariable || status == .manual { return true }
+        }
+        if status != .cleaning && status != .waterFlow {
+            if litaClockAdvancing(prevRaw: prevClockRaw, nowRaw: nowClockRaw) { return true }
+            if let bv = baseVolumeMl, nowVolumeMl.isFinite, nowVolumeMl - bv >= 3.0 { return true }
+        }
+        if pressureBar.isFinite, pressureBar >= 0.5 { return true }
+        return false
+    }
+
+    /// 补试下一档脉冲前「此刻确已静止」判定：比较相邻两次探针采样之间（约 200ms）计时是否冻结、水量是否不涨，而非跟开杯前残值比。
+    /// 即使上一发让机身跑了 0.2s 后自停（1405 冻结在新的残值上），只要此刻已停稳即可允许换脉冲宽度补试。
+    public static func litaProbeConfirmedIdle(
+        status: MachineRunStatus,
+        prevClockRaw: Int?,
+        nowClockRaw: Int,
+        prevVolumeMl: Double?,
+        nowVolumeMl: Double,
+        pressureBar: Double,
+        errorCode: Int
+    ) -> Bool {
+        guard status == .idle || status == .unknown else { return false }
+        guard errorCode == 0 else { return false }
+        guard let prev = prevClockRaw, nowClockRaw == prev else { return false }
+        if let pv = prevVolumeMl, abs(nowVolumeMl - pv) >= 2.0 { return false }
+        guard pressureBar.isFinite, pressureBar <= BrewSafetyPolicy.residualPressureHardLimitBar else { return false }
+        return true
     }
 
     /// 在需要补发一次启动脉冲前，先确认机器确实仍处待机（防误把正在运行的机器 toggle 成停止）。

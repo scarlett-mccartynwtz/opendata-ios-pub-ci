@@ -181,6 +181,7 @@ struct ExtractionRunningView: View {
     @State private var sawRunning = false
     @State private var finished = false
     @State private var userStopRequested = false
+    @State private var startAbortedNoBrew = false
     @State private var stopUnconfirmed = false
     @State private var freeSessionLocked = false
     @State private var dimensionSwitchInFlight = false
@@ -480,7 +481,7 @@ struct ExtractionRunningView: View {
             temperatureText: tempText,
             stageCount: max(1, chartDisplayProfile.stages.count),
             activeStageIndex: info.index,
-            stagePhase: (finished || userStopRequested) ? .completed : (isLiveRunning ? .running : .idle),
+            stagePhase: startAbortedNoBrew ? .failed : ((finished || userStopRequested) ? .completed : (isLiveRunning ? .running : .idle)),
             stageProgress: info.progress
         )
     }
@@ -567,6 +568,7 @@ struct ExtractionRunningView: View {
     }
 
     private var statusCaption: String {
+        if startAbortedNoBrew { return "启动未出水" }
         if stopping || userStopRequested || finished { return "已结束" }
         if isHostCurveSession { return "萃取中" }
         if freeSessionLocked || dimensionSwitchInFlight || machine.runStatus == .freeVariable { return "自由手滑中" }
@@ -1967,12 +1969,15 @@ struct ExtractionRunningView: View {
             return
         }
         if finished { resetForNextCup() }
+        startAbortedNoBrew = false
+        startError = nil
         bodyIdleTicks = 0
         userStopRequested = false
         stopUnconfirmed = false
         freeSessionLocked = true
         sessionWasFreeHand = true
         isStarting = true
+        startAbortedNoBrew = false
         startError = nil
         startStageText = ""
         fhInfoText = nil
@@ -2032,6 +2037,8 @@ struct ExtractionRunningView: View {
             return
         }
         if finished { resetForNextCup() }
+        startAbortedNoBrew = false
+        startError = nil
         bodyIdleTicks = 0
         userStopRequested = false
         stopUnconfirmed = false
@@ -2042,6 +2049,7 @@ struct ExtractionRunningView: View {
         fhAutoStop = model.freeAutoStopEnabled
         fhTargetWeight = model.freeAutoStopWeightG
         isStarting = true
+        startAbortedNoBrew = false
         startError = nil
         // 保持 startStageText 为空，避免下方 readoutsRow 多出文字行把卡片往下顶
         startStageText = ""
@@ -2152,6 +2160,7 @@ struct ExtractionRunningView: View {
     @State private var startBrewTask: Task<Void, Never>? = nil
 
     private func resetForNextCup() {
+        startAbortedNoBrew = false
         startBrewTask?.cancel()
         startBrewTask = nil
         finished = false
@@ -2237,6 +2246,7 @@ struct ExtractionRunningView: View {
         freeSessionLocked = false
         sessionWasFreeHand = false
         isStarting = true
+        startAbortedNoBrew = false
         startError = nil
         startStageText = "准备预热检查…"
         startBrewTask = Task { @MainActor in
@@ -2281,6 +2291,21 @@ struct ExtractionRunningView: View {
 
     private func finishCup(elapsed: Double) {
         guard (!machine.isFreeModeTransitioning && !machine.litaFreeSessionLive) || stopping || userStopRequested else { return }
+        // 假完成拦截：全程压力峰值 <0.5 bar、泵水量增量 <3mL、秤重增量 <3g 的会话从未出水（如握手未确认即回滚的空跑墙钟），
+        // 不得显示「已完成 · 1/1 段」、不进入复盘；标题与阶段标签明确标记「启动未出水」。
+        let peakP = samples.map { $0.pressure }.max() ?? 0
+        let dVol = (samples.last?.volume ?? 0) - (samples.first?.volume ?? 0)
+        let dWeight = (samples.last?.weight ?? 0) - (samples.first?.weight ?? 0)
+        if !stopping && peakP < 0.5 && dVol < 3.0 && dWeight < 3.0 {
+            startAbortedNoBrew = true
+            finished = false
+            userStopRequested = false
+            freeSessionLocked = false
+            sessionWasFreeHand = false
+            sawRunning = false
+            launchedAt = nil
+            return
+        }
         freeSessionLocked = false
         sessionWasFreeHand = false
         sawRunning = false
@@ -2816,6 +2841,7 @@ struct ManualControlSheet: View {
                     secondaryButton(title: "+ 增加") { adjustFreeTarget(1) }
                 }
                 if machine.isFreeSessionInteractive {
+                    let confirmedLive = machine.isFreeSessionConfirmedLive
                     Button {
                         Task { @MainActor in
                             do { try await machine.stopBrewing() } catch {
@@ -2823,12 +2849,12 @@ struct ManualControlSheet: View {
                             }
                         }
                     } label: {
-                        Text("停止自由萃取")
+                        Text(confirmedLive ? "停止自由萃取" : "启动确认中…（点此取消）")
                             .font(.headline)
                             .foregroundColor(.white)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 13)
-                            .background(Theme.stopRed)
+                            .background(confirmedLive ? Theme.stopRed : Theme.studioPrimary(scheme).opacity(0.75))
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                     .buttonStyle(.plain)

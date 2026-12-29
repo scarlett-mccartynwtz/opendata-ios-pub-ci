@@ -228,7 +228,7 @@ public enum ModbusCodec {
             let expectedBytes = expectedFC == 0x01 ? (count + 7) / 8 : count * 2
             let actualBytes = Int(f[2])
             guard actualBytes >= 1, f.count == actualBytes + 5 else { return false }
-            if expectedFC == 0x03, ((Int(r[2]) << 8) | Int(r[3])) == WDG.telemetryBase {
+            if expectedFC == 0x03, ((Int(r[2]) << 8) | Int(r[3])) == WDG.telemetryBase, count == 20 {
                 // 遥测固件有 20 字（40B）与扩展 22 字（44B）两种响应，避免按请求字数硬卡导致整杯轮询超时
                 return actualBytes == 40 || actualBytes == 44
             }

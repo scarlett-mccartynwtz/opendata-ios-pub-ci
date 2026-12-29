@@ -150,9 +150,9 @@ final class V0109LITAManualPressureTests: XCTestCase {
     }
 
     func testExistingPulsePoliciesRemainUnchangedForCurvesAndDataS() {
-        XCTAssertEqual(LITAControlPolicy.litaFirstPulseHoldMs, 0)
-        XCTAssertEqual(LITAControlPolicy.litaRetryPulseHoldMs, 35)
+        XCTAssertEqual(LITAControlPolicy.litaFirstPulseHoldMs, 50)
+        XCTAssertEqual(LITAControlPolicy.litaRetryPulseHoldMs, 85)
         XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: false, overrideMs: 35), 100)
-        XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: LITAControlPolicy.litaRetryPulseHoldMs), 35)
+        XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: LITAControlPolicy.litaRetryPulseHoldMs), 85)
     }
 }

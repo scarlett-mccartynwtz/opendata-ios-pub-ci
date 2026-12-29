@@ -4,18 +4,18 @@ import XCTest
 /// v0.10.13 LITA 点动脉冲与机型识别回归测试：防回退到无回执定时盲写，并锁死 DATA-S 脉冲不变。
 final class V0113LITAPulseRegressionTests: XCTestCase {
     func testPostEchoHoldLadderAndClamping() {
-        XCTAssertEqual(LITAControlPolicy.litaFirstPulseHoldMs, 0)
-        XCTAssertEqual(LITAControlPolicy.litaRetryPulseHoldMs, 35)
-        XCTAssertEqual(LITAControlPolicy.litaThirdPulseHoldMs, 70)
+        XCTAssertEqual(LITAControlPolicy.litaFirstPulseHoldMs, 50)
+        XCTAssertEqual(LITAControlPolicy.litaRetryPulseHoldMs, 85)
+        XCTAssertEqual(LITAControlPolicy.litaThirdPulseHoldMs, 115)
         let ladder = [LITAControlPolicy.litaFirstPulseHoldMs, LITAControlPolicy.litaRetryPulseHoldMs, LITAControlPolicy.litaThirdPulseHoldMs]
         XCTAssertEqual(ladder, ladder.sorted())
-        XCTAssertTrue(ladder.allSatisfy { (0...80).contains($0) })
+        XCTAssertTrue(ladder.allSatisfy { (0...130).contains($0) })
 
-        XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: nil), 0)
+        XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: nil), 50)
         XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: 0), 0)
         XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: 70), 70)
         XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: -5), 0)
-        XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: 300), 80)
+        XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: 300), 130)
 
         // DATA-S 红线：任何覆盖值一律 100ms
         for ov in [nil, 0, 35, 70, 1000] as [Int?] {

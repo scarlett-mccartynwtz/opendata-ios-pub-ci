@@ -348,6 +348,7 @@ enum StudioStagePhase {
     case idle
     case running
     case completed
+    case failed
 }
 
 struct StudioStageStepperView: View {
@@ -506,6 +507,7 @@ struct StudioLiveTelemetryPanel: View {
         case .idle: return "萃取阶段 · 共 \(n) 段"
         case .running: return "第 \(min(max(activeStageIndex + 1, 1), n))/\(n) 段 · 进行中"
         case .completed: return "已完成 · \(n)/\(n) 段"
+        case .failed: return "启动未出水"
         }
     }
 
