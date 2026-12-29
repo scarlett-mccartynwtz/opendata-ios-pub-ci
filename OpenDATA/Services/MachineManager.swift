@@ -282,6 +282,7 @@ final class MachineManager: ObservableObject {
         let label: String
         let continuation: CheckedContinuation<Data, Error>
         let priorityFirst: Bool
+        var isPulseStep: Bool = false
     }
     private var commandQueue: [PendingCommand] = []
     private var activeCommand: PendingCommand?
@@ -548,12 +549,11 @@ final class MachineManager: ObservableObject {
                 try? await setWaterAlarmEnabled(false)
             }
             firmwareVersion = try? await readSingleRegister(WDG.firmwareRegister, timeout: 1.2)
-            // 广播名为通用 WDG_Data_* / Wendougee_* 且用户尚未确认机型时，用固件版本号段（LITA 三位数如 212/213，DATA-S 五位数 18xxx）自动纠正误连 DATA-S 协议
-            if modelIsUncertain && machineModel == .dataS && LITAControlPolicy.isLITAFirmwareSignature(firmwareVersion) {
-                let target: WendougeeMachineModel = WendougeeMachineMemory.lastModel() == .litaBR ? .litaBR : .litaBA
-                applyActiveModel(target, uncertain: true)
-                onNoticeMessage?("识别到 LITA 固件（版本 \(firmwareVersion ?? 0)），已自动切换 \(target.pickerLabel) 协议；若为单泵 BR 请核对机型")
-                log("机型自动纠正：固件版本号呈 LITA 特征（\(firmwareVersion ?? 0)），本次会话按 \(target.pickerLabel) 运行（保留未确认标记不写入永久机型记忆）")
+            // 广播名无法判明机型（如通用 WDG_Data_XXXXXX）：绝不按固件版本号位数猜机型（新版 LITA 实测固件号为五位数 22419，与 DATA-S 18xxx 同区间重叠）。
+            // 若机器实为 LITA 却按 DATA-S 协议运行，曲线会走 Packed 格式导致 LITA 拒绝执行——明确提示用户手动选定 LITA BA/BR。
+            if modelIsUncertain && machineModel == .dataS {
+                onNoticeMessage?("已连接，但广播名未标明机型，暂按 DATA-S 协议运行。若这台是 LITA，请先在设置里改选 LITA BA 或 LITA BR 再启动。")
+                log("机型未确认（通用广播名）：暂按 DATA-S 协议初始化，已提示若本机为 LITA 请在设置手动选 LITA BA/BR")
             }
             if ble.hasControlChannel {
                 ble.writeControl(FF55Codec.setLanguage)
@@ -600,7 +600,7 @@ final class MachineManager: ObservableObject {
 
     private func runModbus(_ request: Data, expectedFC: UInt8, timeout: TimeInterval = 0.8,
                            allowRetry: Bool = true, label: String, priorityFirst: Bool = false,
-                           isBackgroundPoll: Bool = false) async throws -> Data {
+                           isBackgroundPoll: Bool = false, isPulseStep: Bool = false) async throws -> Data {
         guard !isMockMode, isConnected else {
             if isMockMode { throw ModbusProtocolError.deviceNotReady("演示模式不走真实 Modbus") }
             throw ModbusProtocolError.deviceNotReady("机器未连接")
@@ -610,23 +610,27 @@ final class MachineManager: ObservableObject {
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
             let item = PendingCommand(id: UUID(), request: request, expectedFC: expectedFC,
                                       timeout: timeout, retriesLeft: allowRetry ? 2 : 0,
-                                      label: label, continuation: cont, priorityFirst: effectivePriority)
+                                      label: label, continuation: cont, priorityFirst: effectivePriority,
+                                      isPulseStep: isPulseStep)
             commandQueue.append(item)
             pumpQueue()
         }
     }
 
     private func pumpQueue() {
-        guard !pulseGateActive else { return }
         guard activeCommand == nil else { return }
         guard isConnected, !isMockMode else {
             failAllCommands(ModbusProtocolError.deviceNotReady("连接不可用"))
             return
         }
         guard !commandQueue.isEmpty else { return }
-        // 优先取队中第一条优先指令（同优先级保持 FIFO，绝不插到下标0颠倒寄存器写入顺序），不阻塞在当前正在收发的帧之后
-        let pickIndex = commandQueue.firstIndex(where: { $0.priorityFirst }) ?? 0
-        let next = commandQueue.remove(at: pickIndex)
+        // pulseGateActive 点动独占期间：只派发本次脉冲自己的 isPulseStep 帧（ON/OFF），其它轮询/1419 写入原地留在队里等脉冲结束，
+        // 确保 ON echo 回来后下一帧绝不被非脉冲帧插队。非点动期（含全部 DATA-S 场景）挑帧逻辑与原版完全一致。
+        let pickIndex: Int? = pulseGateActive
+            ? commandQueue.firstIndex(where: { $0.isPulseStep })
+            : (commandQueue.firstIndex(where: { $0.priorityFirst }) ?? 0)
+        guard let idx = pickIndex, commandQueue.indices.contains(idx) else { return }
+        let next = commandQueue.remove(at: idx)
         activeCommand = next
         ble.writeModbus(next.request)
         armActiveTimeout()
@@ -732,12 +736,11 @@ final class MachineManager: ObservableObject {
     @discardableResult
     private func pulseCoil(_ coil: Int, overrideHoldMs: Int? = nil) async throws -> Bool {
         if usesLITAStageProtocol {
-            return try await pulseLITACoilDirect(coil, holdMs: LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: overrideHoldMs))
+            return try await pulseLITACoilAtomic(coil, holdMs: LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: overrideHoldMs))
         }
         // 参考 GeeFlow ModbusSession.pulseCoil（DATA-S 实测）：ON 绝不重试，但即使按下超时/抛错也必须尝试 OFF 释放。
-        // LITA 真机证据：官方 HCI 抓包 ON→OFF 约 50ms，exact-extract 真机 pressCoil 为 ON echo 后 0ms 立即 OFF；
-        // Crema 在 LITA-BA 实测等 ACK 再延迟把脉冲拉到 ~130ms 会导致固件认不出短按。故 LITA 采用短点动（默认 0ms 保持），DATA-S 保持 100ms 不变。
-        let holdMs = LITAControlPolicy.coilHoldMs(isLita: usesLITAStageProtocol, overrideMs: overrideHoldMs)
+        // DATA-S 保持 v0.10.6 已验证的 100ms 原逻辑不变。
+        let holdMs = LITAControlPolicy.coilHoldMs(isLita: false, overrideMs: overrideHoldMs)
         let onReq = try ModbusCodec.writeCoil(address: coil, on: true)
         let offReq = try ModbusCodec.writeCoil(address: coil, on: false)
         func release() async throws {
@@ -757,44 +760,66 @@ final class MachineManager: ObservableObject {
         return true
     }
 
-    /// LITA 专用精准点动（对齐 Crema sendModbusOneWay 与官方 HCI 抓包 ON→OFF 43ms）：
-    /// - 开启 pulseGate 挂起命令队列与后台轮询，防止在 ON 与 OFF 之间插入读遥测/写 1419 帧（Crema abort 前先 stopPolling 同理）；
-    /// - ON 直接经 BLE outbox（自带 22ms 帧间 pacing、.withoutResponse）发出，不等 Modbus ACK（等 ACK 会把脉冲拉长到 ~130ms 导致 LITA 固件不认短按）；
-    /// - 本地精确定时 holdMs 后无条件发 OFF（即便 Task 被取消也必发 OFF，绝不把线圈留 ON）；
-    /// - 末段 140ms 吸收窗内 activeCommand 保持 nil，两条 FC05 echo 到达即被 handleModbusData 静默丢弃，不污染后续响应匹配。
-    private func pulseLITACoilDirect(_ coil: Int, holdMs: Int) async throws -> Bool {
+    /// LITA 原子点动（对齐 exact-extract pressCoil 的不可分割队列操作 + GeeFlow ModbusSession.pulseCoil 等回执机制）：
+    /// - ON 通过 runModbus 发 FC05 并严格等机身 FC05 回执（allowRetry=false，ON 绝不自动重发，防 toggle 误开/误停）；
+    /// - 收到 ON 回执后保持 holdMs（0ms 即与 exact-extract/v0.10.6 真机验证一致），再发 OFF 并等 FC05 回执；
+    /// - 全程 pulseGateActive=true 且只放行 isPulseStep 帧，保证 ON 与 OFF 之间绝不插入任何遥测读取或 1419 写入；
+    /// - 修正 v0.10.12 盲写缺陷：不再 fire-and-forget 塞 BLE outbox 定时 35ms，避免两帧在同一个 BLE 连接间隔内背靠背到达 STM32 而完全看不到按键沿；
+    /// - OFF 写 0x0000 为释放动作（不触发 toggle 边沿），超时重试安全；任何异常路径都兜底补发一次释放，绝不残留高电平。
+    private func pulseLITACoilAtomic(_ coil: Int, holdMs: Int) async throws -> Bool {
         guard isConnected, !isMockMode else { throw ModbusProtocolError.deviceNotReady("机器未连接") }
-        // 同一 MainActor 同步检查并占位（首个 await 之前完成），保证并发点动严格排队执行，ON/OFF 绝不交叠
         while litaPulseBusy {
-            try? await Task.sleep(nanoseconds: 25_000_000)
+            if Task.isCancelled { throw ModbusProtocolError.cancelled("点动已取消") }
+            try? await Task.sleep(nanoseconds: 20_000_000)
         }
         litaPulseBusy = true
         pulseGateActive = true
-        // 清掉尚未发出的过期滑杆 1419 队列帧（本地手指目标状态保留给握手完成后的实时下发）
-        let stale = commandQueue.filter { $0.label == "实时手滑目标" }
-        commandQueue.removeAll { $0.label == "实时手滑目标" }
-        for item in stale {
-            item.continuation.resume(throwing: ModbusProtocolError.cancelled("LITA 点动脉冲期间合并过期手滑写入"))
-        }
         defer {
-            litaPulseBusy = false
             pulseGateActive = false
+            litaPulseBusy = false
             pumpQueue()
         }
 
-        // 等在途 Modbus 命令自然收尾（最多 0.6s），绝不撕毁正在等 continuation 的活动命令
+        // 清理理论上不存在的残留脉冲步（防 continuation 泄漏）
+        let stalePulse = commandQueue.filter { $0.isPulseStep }
+        commandQueue.removeAll { $0.isPulseStep }
+        for item in stalePulse {
+            item.continuation.resume(throwing: ModbusProtocolError.cancelled("清理残留脉冲步"))
+        }
+
+        // 等当前在途非脉冲命令自然收尾（pulseGateActive 已阻止 pumpQueue 派发后续非脉冲项）
         let waitStart = Date()
         while activeCommand != nil && Date().timeIntervalSince(waitStart) < 0.6 {
-            try? await Task.sleep(nanoseconds: 30_000_000)
+            try? await Task.sleep(nanoseconds: 15_000_000)
         }
 
         let onReq = try ModbusCodec.writeCoil(address: coil, on: true)
         let offReq = try ModbusCodec.writeCoil(address: coil, on: false)
-        ble.writeModbus(onReq)
-        let h = max(25, min(80, holdMs))
-        try? await Task.sleep(nanoseconds: UInt64(h) * 1_000_000)
-        ble.writeModbus(offReq)
-        try? await Task.sleep(nanoseconds: 140_000_000)
+        let h = LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: holdMs)
+
+        func releaseAndWait() async throws {
+            do {
+                _ = try await runModbus(offReq, expectedFC: 0x05, timeout: 2.0, allowRetry: true,
+                                        label: "释放线圈 \(coil) OFF", isPulseStep: true)
+            } catch {
+                // 幂等释放兜底（写 0000 不会启动机器），随后把错误如实抛出交由上层判断
+                ble.writeModbus(offReq)
+                throw error
+            }
+        }
+
+        do {
+            _ = try await runModbus(onReq, expectedFC: 0x05, timeout: 1.2, allowRetry: false,
+                                    label: "点动线圈 \(coil) ON", isPulseStep: true)
+            if h > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(h) * 1_000_000)
+            }
+        } catch {
+            let pressError = error
+            _ = try? await releaseAndWait()
+            throw pressError
+        }
+        try await releaseAndWait()
         return true
     }
 
@@ -2111,9 +2136,9 @@ final class MachineManager: ObservableObject {
         let baseVolume = baseTelemetry?.volumeMl
         let bStr = baseElapsed.map { String(format: "%.1f", $0) } ?? "nil"
 
-        log("LITA 手滑握手开始（原 reg15=\(origReg15)，模式 \(mode.label)，基线1405=\(bStr)，GeeFlow 序列 0 目标握手）")
+        log("LITA 手滑握手开始（原 reg15=\(origReg15)，模式 \(mode.label)，基线1405=\(bStr)，官方序列 15=4→1459→157→1419）")
 
-        let holds = [LITAControlPolicy.litaFirstPulseHoldMs, LITAControlPolicy.litaRetryPulseHoldMs]
+        let holds = [LITAControlPolicy.litaFirstPulseHoldMs, LITAControlPolicy.litaRetryPulseHoldMs, LITAControlPolicy.litaThirdPulseHoldMs]
         var lastElapsedSeen: Double? = baseElapsed
 
         for attempt in 0..<holds.count {
@@ -2131,10 +2156,10 @@ final class MachineManager: ObservableObject {
                         baseVolumeMl: baseVolume,
                         errorCode: checkT?.errorCode
                     ) else {
-                        log("LITA 手滑第 2 次补试跳过：机身状态非完全空闲（\(checkS.label)），直接转安全回滚")
+                        log("LITA 手滑第 \(attempt + 1) 次补试跳过：机身状态非完全空闲（\(checkS.label)），直接转安全回滚")
                         break
                     }
-                    log("LITA 手滑第 1 次脉冲未确认且已核实机身完全待机，改用 \(holds[attempt])ms 受控宽度补试第 2 次")
+                    log("LITA 手滑第 \(attempt) 次脉冲未确认且已核实机身完全待机，改用 ON echo 后保持 \(holds[attempt])ms 补试第 \(attempt + 1) 次")
                 }
 
                 // 每轮开始前确保本地会话标记未提前放开外部 1419 写入
@@ -2146,12 +2171,11 @@ final class MachineManager: ObservableObject {
                 try await writeSingle(WDG.profileModeRegister, value: lastLITAModeWord)
                 try await writeSingle(WDG.regFreeVarPrepare, value: WDG.freeVarPrepareValue)
                 try await writeSingle(WDG.regFreeVarMode, value: mode == .pressure ? 0 : 1)
-                try await writeBlock(WDG.regFreeVarTargetBase, values: [0, 0])
                 freeSessionMode = mode
 
-                // 精准单向点动（内部已做后台轮询互斥与 echo 吸收）
+                // 原子点动 157（ON 等 FC05 回执→保持→OFF 等回执，中间零插帧）
                 try await pulseCoil(WDG.coilFreeVarToggle, overrideHoldMs: holds[attempt])
-                // GeeFlow 官方顺序：157 脉冲后再写一次 1419=[0,0]，随后再确认自由模式是否建立
+                // 官方 LITA-FREE-MODE-SEQUENCE：脉冲 157 后写 1419=[0,0] 清上次残值，确认后立即下发当前手指目标
                 try? await writeBlock(WDG.regFreeVarTargetBase, values: [0, 0])
                 liveFreeLastSentValues = [0, 0]
 
@@ -2551,7 +2575,7 @@ final class MachineManager: ObservableObject {
         }
         let baseElapsed = t0?.elapsedSeconds
         let baseVolume = t0?.volumeMl
-        let holds = [LITAControlPolicy.litaFirstPulseHoldMs, LITAControlPolicy.litaRetryPulseHoldMs]
+        let holds = [LITAControlPolicy.litaFirstPulseHoldMs, LITAControlPolicy.litaRetryPulseHoldMs, LITAControlPolicy.litaThirdPulseHoldMs]
         var lastElapsedSeen: Double? = baseElapsed
 
         for attempt in 0..<holds.count {
@@ -2571,10 +2595,12 @@ final class MachineManager: ObservableObject {
                     log("LITA 曲线第 2 次 150 补试跳过：机身并非完全空闲（\(checkS.label)）")
                     break
                 }
-                log("LITA 曲线第 1 次 150 短脉冲未确认且机身完全待机，改用约 40–50ms 点动脉冲宽度受控补试第 2 次")
+                log("LITA 曲线第 \(attempt) 次 150 点动未确认且已核实机身完全待机，受控补试第 \(attempt + 1) 次（ON echo 后额外保持 \(holds[attempt])ms）")
             }
 
             try await writeSingle(WDG.profileModeRegister, value: lastLITAModeWord)
+            // reg 15 为「请求模式」寄存器（0...3 四种曲线模式、4 自由模式）：若上次自由手滑异常退出残留 4，先拉回曲线模式再按 150
+            try? await writeSingle(WDG.regFreeVarPrepare, value: min(3, max(0, lastLITAModeWord)))
             try await Task.sleep(nanoseconds: 50_000_000)
             try await pulseCoil(WDG.coilProfileToggle, overrideHoldMs: holds[attempt])
 
@@ -2598,7 +2624,19 @@ final class MachineManager: ObservableObject {
             }
         }
 
-        lastLITAStartDiagnostics = await litaDiagnosticSnapshot(baseElapsed: baseElapsed, lastElapsed: lastElapsedSeen)
+        var diag = await litaDiagnosticSnapshot(baseElapsed: baseElapsed, lastElapsed: lastElapsedSeen)
+        // 附带槽 1 表头与第 1 段实读字节，便于一张截图判断是段表未存进去还是按键沿未触发
+        if let hReq = try? ModbusCodec.readHolding(address: WDG.profileWorkingBase, count: 7),
+           let hResp = try? await runModbus(hReq, expectedFC: 0x03, timeout: 0.6, allowRetry: false, label: "失败诊断读表头"),
+           let hv = try? ModbusCodec.parseRegisters(hResp, expectedCount: 7) {
+            diag += " 表头\(hv.map(String.init).joined(separator: ","))"
+        }
+        if let sReq = try? ModbusCodec.readHolding(address: WDG.profileWorkingBase + 8, count: 6),
+           let sResp = try? await runModbus(sReq, expectedFC: 0x03, timeout: 0.6, allowRetry: false, label: "失败诊断读段1"),
+           let sv = try? ModbusCodec.parseRegisters(sResp, expectedCount: 6) {
+            diag += " 段1[\(sv.map(String.init).joined(separator: ","))]"
+        }
+        lastLITAStartDiagnostics = diag
         return false
     }
 
@@ -2657,7 +2695,7 @@ final class MachineManager: ObservableObject {
         let confirmed = try await triggerUploadedProfileStart()
         if !confirmed {
             if usesLITAStageProtocol, !lastLITAStartDiagnostics.isEmpty {
-                throw ModbusProtocolError.deviceNotReady("LITA 配方已下发但 150 启动未确认［\(lastLITAStartDiagnostics)］。请确认冲煮头未切在手动拨环档且机身无报警，或截图此提示发我定位。")
+                throw ModbusProtocolError.deviceNotReady("LITA 配方已下发但 150 启动未确认［\(lastLITAStartDiagnostics)］。请确认：①设置中机型已选 LITA BA/BR 而非 DATA-S；②机身无缺水/报警提示。仍失败请截图发我。")
             }
             throw ModbusProtocolError.deviceNotReady("启动脉冲已发送但在确认窗口内未读到萃取状态；为防止误触开关未重复点动，请确认机身状态（若正在出水请立即按停止）")
         }

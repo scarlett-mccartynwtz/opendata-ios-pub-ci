@@ -4,7 +4,7 @@ import Foundation
 /// 证据交叉核对（LitaLite 2026-05-26 LITA-BA 实测、GeeFlow LITA 正式支持提交、Wendougee-Lita-Patch 实测、官方经销商 Intelligent Disc Control 说明）：
 /// - 曲线与机身启停实测确认：Legacy 曲线写 2048 段表 + reg 87 = 2（流量变压）+ header[0]=1 + coil 150 按放启停；
 /// - 机身手动变压硬件：LITA 冲煮头顶部触摸拨盘 Intelligent Disc Control 即 Agile Ring（reg 28，固件 >=212），无需 App 即可在萃取中滑动调压力（BA 亦可调流量）；
-/// - 手动定压（M 档，v0.10.9 修正）：LITA 上 coil 154 是绕过 brew_state_machine 压力闭环的裸 actuator_on(2) 动作（与手动反冲洗共用，exact-extract 固件逆向确认），在部分固件/阀态下只亮 186 手动状态位「有响应」而不增压出水；App 内定压改用已验证出水的单段恒压 Legacy 曲线 + coil 150 启动/停止，并由 App 按机内 1405 计时到点主动停泵（恒压曲线末段跑完机身仅进 hold 不自停）。机身 reg 17/19 保留给机身实体 M 键预设，App 定压不改写；
+/// - 手动定压（M 档）：App 内定压用单段压力优先 Legacy 曲线（写 2048 槽段表 bar×10 显式闭环压力目标）+ coil 150 启停（GeeFlow startProfileBrewing 对 LITA 配方统一用 150；避开旧版 154 原生无曲线泵在用户机上「有响应不出水」的阀态/预设问题），并由 App 按机内 1405 计时到点主动停泵（恒压曲线末段跑完机身仅进 hold 不自停）。机身 reg 17/19 保留给机身实体 M 键预设，App 定压不改写；
 /// - App 实时手滑（157/1419）：LitaLite 仅单独测过 157 与 1459 未走完整序列；GeeFlow 则正式声明 LITA BA 支持实时变压+变流、LITA BR 仅实时变压（同 15=4→1459→157→1419 序列）。故 LITA 滑轨开放但由 MachineManager 做 3 秒真机握手自测，失败自动安全复位；
 /// - LITA 液重计数安全红线：LitaLite 与 LitaPatch 均实测萃取中 1412/1415 重量寄存器恒为 0，机身按 g 停机不可靠；1411（mL）累加正常。故 LITA 曲线统一用水量模式停机，液重目标折算安全等效水量 mL 兜底，有电子秤时由 App 按秤重提前停。
 public enum LITAControlPolicy {
@@ -18,11 +18,13 @@ public enum LITAControlPolicy {
 
     /// DATA-S 原有点动脉冲保持时长（毫秒）：严格保持 100ms 不变。
     public static let dataCoilHoldMs = 100
-    /// LITA 首次尝试脉冲保持时长（毫秒）：配合单向写（ON 不等 ACK 回执，本地定时后写 OFF）实际 ON 保持 ~35–45ms，对齐官方 HCI 抓包 43ms（352→395ms）。
-    /// 旧实现 0ms 但走 await runModbus(ON) 等 ACK 再发 OFF，在 iOS 主线程调度+队列下实测被拉到 60–150ms，正落进 Crema 实测「~130ms 固件认不出短按」区间。
-    public static let litaFirstPulseHoldMs = 35
-    /// LITA 受控二次尝试脉冲保持时长（毫秒）：45ms 本地保持（总脉冲约 45–55ms，仍显著低于 Crema 实测失灵的 ~130ms）。
-    public static let litaRetryPulseHoldMs = 45
+    /// LITA 首次尝试「收到 FC05 ON 回执后」的额外保持毫秒数（脉冲总时长由机身 echo 往返 + 本值共同构成，绝非不等回执盲定时）。
+    /// 0ms 即 exact-extract pressCoil 与 v0.10.6 在用户 LITA 真机跑通 21s 手滑的机制：ON 等机身 Modbus 回执 → 立即发 OFF 再等回执，空中间隔约 30–55ms（正落官方 43–54ms 窗口）。
+    public static let litaFirstPulseHoldMs = 0
+    /// LITA 受控二次尝试：ON 收到 FC05 回执后再保持 35ms（空中总窗口约 65–85ms，覆盖需稍长去抖的固件）。
+    public static let litaRetryPulseHoldMs = 35
+    /// LITA 第三次兜底（仅在前两次均严格核实机身仍完全待机时才执行）：ON 回执后保持 70ms（空中总窗口约 100–115ms，对齐 LitaLite send_profile.py 与 GeeFlow 100ms / 官方实测 115ms 上限侧）。
+    public static let litaThirdPulseHoldMs = 70
     /// LITA 自由模式启动宽限（秒）：握手确认期间即允许写入实时目标 1419（参考 exact-extract SafetyPolicy.freeRunStartGrace）。
     public static let litaFreeStartGraceSeconds: Double = 4.0
     /// LITA 上传曲线后的 FC03 回读是否作为「不允许启动」的硬阻断：false（写帧 FC06/FC10 echo 已严格校验；exact-extract/Crema/GeeFlow 均不做回读相等硬门禁）。
@@ -145,12 +147,6 @@ public enum LITAControlPolicy {
         var out = [p]
         for m in [0, 1, 2] where !out.contains(m) { out.append(m) }
         return out
-    }
-
-    /// LITA 固件版本寄存器（1441）号段特征：LITA 为三位数（如 212/213，GeeFlow LITA_AGILE_RING_MIN_FIRMWARE=212），DATA-S 为五位数（如 18706/18713）。
-    public static func isLITAFirmwareSignature(_ fw: Int?) -> Bool {
-        guard let fw else { return false }
-        return fw >= 100 && fw < 10000
     }
 
     /// 原生 M 档寄存器编码：reg 17 = 时间秒×10（FC10），reg 19 = 压力 bar×10（FC10）。允许 1–60s、0.5–12 bar。
@@ -333,8 +329,8 @@ public struct LITAManualTimerState {
 
 /// LITA 停止线圈选择器（纯逻辑，便于单测）：任何线圈脉冲仅在调用方已实时确认运行状态的前提下发出。
 public enum LITAStopSelector {
-    /// 首发停止线圈（安全红线：LITA 停止链路绝不返回 154——Crema 实测 154 为裸三通阀 rawValveCoil，LITA 上绕过压力闭环；
-    /// 停止只使用官方 brew toggle 150 与自由会话线圈 157，且优先停「启动时的本通道」防止状态位延迟或报 .manual 时误点裸阀）。
+    /// 首发停止线圈（安全红线：App 内曲线/定压/手滑统一从 150/157 启动，停止只使用 150 与 157，绝不混点 154/跨通道补 toggle；
+    /// 优先停「启动时的本通道」防止状态位延迟误切通道）。
     public static func primaryStopCoil(status: MachineRunStatus, lastChannel: Int, freeLive: Bool) -> Int {
         if freeLive && lastChannel == WDG.coilFreeVarToggle {
             return WDG.coilFreeVarToggle
@@ -347,7 +343,7 @@ public enum LITAStopSelector {
 
     /// 补发停止线圈：坚持同通道补停，绝不跨通道乱补——
     /// 首发 157 后补发永远是 157（旧实现首发 157 后若状态还报 .profile 就补发 150，会把已停的自由会话重新启动成曲线！）；
-    /// 首发 150 后补发也保持 150（仅当状态明确进入自由会话时才用 157，绝不用 154）。
+    /// 首发 150 后补发也保持 150（仅当状态明确进入自由会话时才用 157，绝不跨到其它通道）。
     public static func followUpStopCoil(firstCoil: Int, afterStatus: MachineRunStatus) -> Int {
         if firstCoil == WDG.coilFreeVarToggle {
             return WDG.coilFreeVarToggle

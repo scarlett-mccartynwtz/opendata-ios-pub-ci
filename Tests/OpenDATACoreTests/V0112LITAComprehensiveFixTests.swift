@@ -12,9 +12,9 @@ final class V0112LITAComprehensiveFixTests: XCTestCase {
     }
 
     func testPulseHoldUsesOfficialWindowAndDataSUntouched() {
-        XCTAssertEqual(LITAControlPolicy.litaFirstPulseHoldMs, 35)
-        XCTAssertEqual(LITAControlPolicy.litaRetryPulseHoldMs, 45)
-        XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: nil), 35)
+        XCTAssertEqual(LITAControlPolicy.litaFirstPulseHoldMs, 0)
+        XCTAssertEqual(LITAControlPolicy.litaRetryPulseHoldMs, 35)
+        XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: nil), 0)
         XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: 45), 45)
         XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: 1000), 80)
         // DATA-S 硬边界：任何覆盖值都固定 100ms
@@ -90,13 +90,14 @@ final class V0112LITAComprehensiveFixTests: XCTestCase {
         XCTAssertEqual(LITAControlPolicy.statusReadModeOrder(preferred: 1), [1, 0, 2])
         XCTAssertEqual(LITAControlPolicy.statusReadModeOrder(preferred: 99), [0, 1, 2])
 
-        XCTAssertTrue(LITAControlPolicy.isLITAFirmwareSignature(212))
-        XCTAssertTrue(LITAControlPolicy.isLITAFirmwareSignature(213))
-        XCTAssertFalse(LITAControlPolicy.isLITAFirmwareSignature(18706))
-        XCTAssertFalse(LITAControlPolicy.isLITAFirmwareSignature(18713))
-        XCTAssertFalse(LITAControlPolicy.isLITAFirmwareSignature(nil))
-        XCTAssertFalse(LITAControlPolicy.isLITAFirmwareSignature(99))
-        XCTAssertFalse(LITAControlPolicy.isLITAFirmwareSignature(10000))
+        // 机型只按广播名/用户选择判断，不再用固件号位数猜测（LITA 实测固件号可为五位数 22419，与 DATA-S 18706 同区间）
+        XCTAssertEqual(WendougeeMachineModel.infer(explicitFrom: "LITA_BA_001122334455"), .litaBA)
+        XCTAssertEqual(WendougeeMachineModel.infer(explicitFrom: "LITA_BR_AABBCCDDEEFF"), .litaBR)
+        XCTAssertNil(WendougeeMachineModel.infer(explicitFrom: "LITA_AABBCCDDEEFF"))
+        XCTAssertEqual(WendougeeMachineModel.suggested(peripheralID: "p1", name: "LITA_AABBCCDDEEFF").model, .litaBA)
+        XCTAssertTrue(WendougeeMachineModel.suggested(peripheralID: "p1", name: "LITA_AABBCCDDEEFF").isUncertain)
+        XCTAssertEqual(WendougeeMachineModel.suggested(peripheralID: "p1", name: "WDG_Data_AABBCC").model, .dataS)
+        XCTAssertTrue(WendougeeMachineModel.suggested(peripheralID: "p1", name: "WDG_Data_AABBCC").isUncertain)
     }
 
     func testCurveWeightFuseCompensatesPuckAbsorptionAndKeepsMModeAndDATASIntact() throws {
