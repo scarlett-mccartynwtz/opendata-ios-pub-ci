@@ -9,3 +9,5 @@ OpenDATA.xcodeproj/
 *.dSYM.zip
 OpenDATA-SHA256.txt
 .DS_Store
+*.xcarchive
+.swiftpm/

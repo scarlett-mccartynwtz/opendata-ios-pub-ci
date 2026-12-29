@@ -14,7 +14,11 @@ public enum BrewSafetyPolicy {
     public static let residualPressureHardLimitBar: Double = 4.0
 
     public static func residualPressureBlocker(pressureBar: Double, isMockMode: Bool = false) -> String? {
-        guard !isMockMode, pressureBar.isFinite, pressureBar > residualPressureHardLimitBar else { return nil }
+        guard !isMockMode else { return nil }
+        if !pressureBar.isFinite {
+            return "机身压力传感器读数无效（非有限数值），已阻断启动"
+        }
+        guard pressureBar > residualPressureHardLimitBar else { return nil }
         return String(format: "机身静态压力异常偏高（%.1f bar > %.1f bar），非热膨胀残压，请按冲煮键泄压或重启机器后再试", pressureBar, residualPressureHardLimitBar)
     }
     /// 与 SafetyGate 一致的温度容差判定（含 0.0001 浮点边界容差）。

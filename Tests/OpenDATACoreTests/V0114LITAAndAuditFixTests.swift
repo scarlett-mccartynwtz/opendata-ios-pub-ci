@@ -168,4 +168,12 @@ final class V0114LITAAndAuditFixTests: XCTestCase {
 
         XCTAssertEqual(AuditSafety.quarantinedFilename(original: "shots.json", timestamp: 123456), "shots.json.corrupt-123456")
     }
+    func testResidualPressureBlockerFailsClosedOnNonFinite() {
+        XCTAssertNil(BrewSafetyPolicy.residualPressureBlocker(pressureBar: 0.0))
+        XCTAssertNil(BrewSafetyPolicy.residualPressureBlocker(pressureBar: 2.5))
+        XCTAssertNotNil(BrewSafetyPolicy.residualPressureBlocker(pressureBar: 5.0))
+        XCTAssertNotNil(BrewSafetyPolicy.residualPressureBlocker(pressureBar: Double.nan))
+        XCTAssertNotNil(BrewSafetyPolicy.residualPressureBlocker(pressureBar: Double.infinity))
+        XCTAssertNil(BrewSafetyPolicy.residualPressureBlocker(pressureBar: Double.nan, isMockMode: true))
+    }
 }
