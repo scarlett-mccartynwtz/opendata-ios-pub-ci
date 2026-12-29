@@ -307,11 +307,44 @@ public enum ModbusCodec {
 
 public struct ModbusStreamReassembler: Sendable {
     private var buffer: [UInt8] = []
+    private var lastInputAt: Date? = nil
+    public static let staleFragmentTimeoutS: TimeInterval = 0.25
     public init() {}
 
-    public mutating func reset() { buffer.removeAll(keepingCapacity: true) }
+    public mutating func reset() {
+        buffer.removeAll(keepingCapacity: true)
+        lastInputAt = nil
+    }
 
-    public mutating func push(_ data: Data) -> [Data] {
+    /// 从 from 起寻找第一个「帧长合法且 CRC 正确」的完整帧起始偏移（若当前残缺半帧或坏 CRC 帧头后面已有完整帧，直接跳过去）
+    private func nextValidFrameOffset(from start: Int) -> Int? {
+        guard start < buffer.count else { return nil }
+        for idx in start..<(buffer.count - 2) {
+            if buffer[idx] != WDG.unitId { continue }
+            let fc = buffer[idx + 1]
+            var expected = 0
+            if fc == 0x01 || fc == 0x02 || fc == 0x03 || fc == 0x04 {
+                expected = Int(buffer[idx + 2]) + 5
+                if expected < 6 || expected > 255 { continue }
+            } else if fc == 0x05 || fc == 0x06 || fc == 0x0F || fc == 0x10 {
+                expected = 8
+            } else if fc & 0x80 != 0 {
+                expected = 5
+            } else {
+                continue
+            }
+            guard buffer.count - idx >= expected else { continue }
+            let candidate = Data(buffer[idx..<(idx + expected)])
+            if ModbusCodec.verifyCRC(candidate) { return idx }
+        }
+        return nil
+    }
+
+    public mutating func push(_ data: Data, now: Date) -> [Data] {
+        if !buffer.isEmpty, let last = lastInputAt, now.timeIntervalSince(last) > Self.staleFragmentTimeoutS {
+            buffer.removeAll(keepingCapacity: true)
+        }
+        lastInputAt = now
         buffer.append(contentsOf: data)
         var frames: [Data] = []
         while buffer.count >= 3 {
@@ -338,6 +371,11 @@ public struct ModbusStreamReassembler: Sendable {
                 continue
             }
             if buffer.count < expected {
+                // 残缺帧：若其后已有完整合法帧（丢过 BLE notify 分片），直接跳到合法帧重同步；否则等待后续分包
+                if let jump = nextValidFrameOffset(from: 1) {
+                    buffer.removeFirst(jump)
+                    continue
+                }
                 if buffer.count > 512 { buffer.removeFirst() }
                 break
             }
@@ -346,10 +384,19 @@ public struct ModbusStreamReassembler: Sendable {
                 frames.append(candidate)
                 buffer.removeFirst(expected)
             } else {
-                buffer.removeFirst()
+                // CRC 错：优先跳到后面已完整到达的合法帧，避免逐字节挪动途中反复卡进假帧头
+                if let jump = nextValidFrameOffset(from: 1) {
+                    buffer.removeFirst(jump)
+                } else {
+                    buffer.removeFirst()
+                }
             }
         }
         return frames
+    }
+
+    public mutating func push(_ data: Data) -> [Data] {
+        return push(data, now: Date())
     }
 }
 
