@@ -2525,7 +2525,9 @@ final class MachineManager: ObservableObject {
         } catch {
             log("LITA 恢复 reg 15 暂未成功（已保留记录，待机身待机下拍自动重试）：\(error.localizedDescription)")
         }
-    }    func uploadProfile(_ profile: BrewProfile, isBinding: Bool = false,
+    }
+
+    func uploadProfile(_ profile: BrewProfile, isBinding: Bool = false,
                        finishOverride: (kind: FinishKind, value: Double)? = nil) async throws -> Bool {
         if !isBinding { litaFreeSessionLive = false }
         litaSessionIdleStopTicks = 0
