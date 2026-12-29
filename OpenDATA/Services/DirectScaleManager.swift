@@ -26,7 +26,12 @@ private final class ScaleBLETransport: NSObject, CBCentralManagerDelegate, CBPer
     private var pendingWrites: [Data] = []
     private var writeInFlight = false
     private var kind: DirectScaleKind = .bookoo
-    private var pendingServices = 0
+    private var expectedCharServiceIDs: Set<String> = []
+    private var seenCharServiceIDs: Set<String> = []
+    private var discoveryCompleted = false
+    private var discoveryFallbackTask: Task<Void, Never>?
+    private var pendingReconnectCandidate: DirectScaleCandidate?
+    private var reconnectKickoffWork: DispatchWorkItem?
     private var notifyEnabled = false
     private var readyEmitted = false
     private var manualDisconnect = false
@@ -55,7 +60,11 @@ private final class ScaleBLETransport: NSObject, CBCentralManagerDelegate, CBPer
         notifyChar = nil
         pendingWrites.removeAll()
         writeInFlight = false
-        pendingServices = 0
+        expectedCharServiceIDs.removeAll()
+        seenCharServiceIDs.removeAll()
+        discoveryCompleted = false
+        discoveryFallbackTask?.cancel()
+        discoveryFallbackTask = nil
         notifyEnabled = false
         readyEmitted = false
         connectInProgress = false
@@ -68,9 +77,37 @@ private final class ScaleBLETransport: NSObject, CBCentralManagerDelegate, CBPer
             onError?("找不到该电子秤，请点右上角「扫描」后重试")
             return
         }
+        // 同一台秤处于已连接/连接中时，不能边 cancelPeripheralConnection 边立刻 connect（Acaia 单连接模块会拒绝或刚连上即被拆断）。
+        // 先等系统完成断开（didDisconnectPeripheral）后再全新发起连接；1.5s 未收到断开回调则兜底发起。
+        if let cur = active, cur.identifier == candidate.id, cur.state == .connected || cur.state == .connecting {
+            pendingReconnectCandidate = candidate
+            reconnectKickoffWork?.cancel()
+            manualDisconnect = false
+            stopScan()
+            resetSessionState()
+            active = cur
+            cur.delegate = self
+            central.cancelPeripheralConnection(cur)
+            let work = DispatchWorkItem { [weak self, weak cur] in
+                guard let self, let cur, self.pendingReconnectCandidate?.id == candidate.id else { return }
+                self.reconnectKickoffWork = nil
+                self.pendingReconnectCandidate = nil
+                self.startFreshConnect(candidate, peripheral: cur)
+            }
+            reconnectKickoffWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+            return
+        }
+        startFreshConnect(candidate, peripheral: p)
+    }
+
+    private func startFreshConnect(_ candidate: DirectScaleCandidate, peripheral p: CBPeripheral) {
+        reconnectKickoffWork?.cancel()
+        reconnectKickoffWork = nil
+        pendingReconnectCandidate = nil
         manualDisconnect = false
         stopScan()
-        if let old = active {
+        if let old = active, old.identifier != p.identifier {
             old.delegate = nil
             central.cancelPeripheralConnection(old)
         }
@@ -84,6 +121,9 @@ private final class ScaleBLETransport: NSObject, CBCentralManagerDelegate, CBPer
 
     func disconnect() {
         manualDisconnect = true
+        pendingReconnectCandidate = nil
+        reconnectKickoffWork?.cancel()
+        reconnectKickoffWork = nil
         stopScan()
         if let p = active {
             p.delegate = nil
@@ -97,6 +137,9 @@ private final class ScaleBLETransport: NSObject, CBCentralManagerDelegate, CBPer
     private func failSession(_ reason: String) {
         guard connectInProgress || active != nil else { return }
         manualDisconnect = true
+        pendingReconnectCandidate = nil
+        reconnectKickoffWork?.cancel()
+        reconnectKickoffWork = nil
         if let p = active {
             p.delegate = nil
             central.cancelPeripheralConnection(p)
@@ -199,6 +242,15 @@ private final class ScaleBLETransport: NSObject, CBCentralManagerDelegate, CBPer
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        if let pending = pendingReconnectCandidate, pending.id == peripheral.identifier {
+            // 同设备重连的内部主动断开：不对外上报断连（避免重置外层连接超时 attempt 计数），直接发起全新连接
+            reconnectKickoffWork?.cancel()
+            reconnectKickoffWork = nil
+            pendingReconnectCandidate = nil
+            guard !manualDisconnect else { return }
+            startFreshConnect(pending, peripheral: peripheral)
+            return
+        }
         guard active?.identifier == peripheral.identifier else { return }
         let wasManual = manualDisconnect
         active = nil
@@ -216,34 +268,62 @@ private final class ScaleBLETransport: NSObject, CBCentralManagerDelegate, CBPer
         if let error { failSession("发现 GATT 服务失败：\(error.localizedDescription)"); return }
         let services = peripheral.services ?? []
         guard !services.isEmpty else { failSession("未发现电子秤 GATT 服务，请重连"); return }
-        pendingServices = services.count
+        expectedCharServiceIDs = Set(services.map { $0.uuid.uuidString })
+        seenCharServiceIDs.removeAll()
+        discoveryCompleted = false
         for s in services {
             peripheral.discoverCharacteristics(nil, for: s)
+        }
+        // 6 秒兜底：个别无关私有服务迟迟不回调时，用已发现的服务继续完成连接判定，避免整轮拖到 18s 超时
+        discoveryFallbackTask?.cancel()
+        discoveryFallbackTask = Task { @MainActor [weak self, weak peripheral] in
+            do { try await Task.sleep(nanoseconds: 6_000_000_000) } catch { return }
+            guard let self, let peripheral, peripheral == self.active, !self.discoveryCompleted else { return }
+            self.finishDiscovery(peripheral)
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        guard peripheral == active else { return }
-        pendingServices = max(0, pendingServices - 1)
+        guard peripheral == active, !discoveryCompleted else { return }
+        seenCharServiceIDs.insert(service.uuid.uuidString)
         for c in service.characteristics ?? [] {
             var tags: [String] = []
             if c.properties.contains(.notify) { tags.append("N") }
             if c.properties.contains(.indicate) { tags.append("I") }
             if c.properties.contains(.write) { tags.append("W") }
             if c.properties.contains(.writeWithoutResponse) { tags.append("WR") }
-            diagnosticUUIDs.append("\(shortID(c.uuid))(\(tags.joined(separator: ",")))")
+            let entry = "\(shortID(c.uuid))(\(tags.joined(separator: ",")))"
+            if !diagnosticUUIDs.contains(entry) { diagnosticUUIDs.append(entry) }
         }
-        if pendingServices == 0 {
+        if kind == .acaia {
+            // Acaia 目标服务一旦自身 notify/write 特征发现完毕即可立即订阅，不必干等无关服务枚举完
+            let svcList = peripheral.services ?? []
+            for spec in AcaiaScaleCodec.services {
+                guard let svc = svcList.first(where: { canonicalBLEUUID($0.uuid.uuidString).lowercased() == spec.serviceUUID }),
+                      seenCharServiceIDs.contains(svc.uuid.uuidString) else { continue }
+                let chs = svc.characteristics ?? []
+                let hasN = chs.contains { matchesUUID($0.uuid, expectedUUIDString: spec.notifyUUID, expectedCB: CBUUID(string: spec.notifyUUID)) }
+                let hasW = chs.contains { matchesUUID($0.uuid, expectedUUIDString: spec.writeUUID, expectedCB: CBUUID(string: spec.writeUUID)) }
+                if hasN && hasW {
+                    finishAcaiaDiscovery(peripheral)
+                    return
+                }
+            }
+        }
+        if !expectedCharServiceIDs.isEmpty && expectedCharServiceIDs.isSubset(of: seenCharServiceIDs) {
             finishDiscovery(peripheral)
         }
     }
 
     private func finishDiscovery(_ peripheral: CBPeripheral) {
-        guard peripheral == active else { return }
+        guard peripheral == active, !discoveryCompleted else { return }
         if kind == .acaia {
             finishAcaiaDiscovery(peripheral)
             return
         }
+        discoveryCompleted = true
+        discoveryFallbackTask?.cancel()
+        discoveryFallbackTask = nil
         let nCB = targetNotifyCBUUID()
         let wCB = targetWriteCBUUID()
         let nStr = kind == .bookoo ? BookooCodec.notifyUUID : TimemoreCodec.notifyUUID
@@ -289,46 +369,51 @@ private final class ScaleBLETransport: NSObject, CBCentralManagerDelegate, CBPer
     }
 
     private func finishAcaiaDiscovery(_ peripheral: CBPeripheral) {
+        guard !discoveryCompleted else { return }
+        discoveryCompleted = true
+        discoveryFallbackTask?.cancel()
+        discoveryFallbackTask = nil
+
         let allServices = peripheral.services ?? []
-        let offeredUUIDs = allServices.map { $0.uuid.uuidString }
-        guard let spec = AcaiaScaleCodec.preferredService(in: offeredUUIDs),
-              let service = allServices.first(where: { canonicalBLEUUID($0.uuid.uuidString).lowercased() == spec.serviceUUID }) else {
-            let seen = diagnosticUUIDs.prefix(14).joined(separator: " ")
-            failSession("未发现 Acaia GATT 服务（官方支持 1820 / 49535343 / FE40）。已发现：\(seen)")
-            return
-        }
-        let chars = service.characteristics ?? []
-        let nCB = CBUUID(string: spec.notifyUUID)
-        let wCB = CBUUID(string: spec.writeUUID)
-        var foundW: CBCharacteristic?
-        var foundN: CBCharacteristic?
-        for c in chars {
-            if matchesUUID(c.uuid, expectedUUIDString: spec.writeUUID, expectedCB: wCB) { foundW = c }
-            if matchesUUID(c.uuid, expectedUUIDString: spec.notifyUUID, expectedCB: nCB) { foundN = c }
-        }
-        guard let wc = foundW, let nc = foundN else {
-            let hint = canonicalBLEUUID(nCB.uuidString) == canonicalBLEUUID(wCB.uuidString)
-                ? "需 \(shortID(nCB)) 单特征双向"
-                : "需 \(shortID(nCB)) 通知 / \(shortID(wCB)) 写入"
-            let seen = chars.map { "\($0.uuid.uuidString)(\($0.properties.rawValue))" }.joined(separator: " ")
-            failSession("Acaia 服务 \(shortID(service.uuid)) 下\(hint)；实际：\(seen)")
-            return
-        }
-        guard wc.properties.contains(.write) || wc.properties.contains(.writeWithoutResponse) else {
-            failSession("Acaia 写入特征 \(shortID(wc.uuid)) 不支持写操作")
-            return
-        }
-        writeChar = wc
-        notifyChar = nc
-        peripheral.setNotifyValue(true, for: nc)
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 3_500_000_000)
-            guard let self else { return }
-            if self.notifyChar === nc && nc.isNotifying && !self.readyEmitted {
-                self.notifyEnabled = true
-                self.completeReady()
+        // 按官方优先级（1820 -> ISSC -> FE40）遍历设备实际提供的服务，选第一组同时找齐 notify + write 特征的服务；
+        // 若高优先级服务组特征缓存不全，自动回退尝试其余服务组，不再直接判失败断开。
+        var lastDetail = ""
+        for spec in AcaiaScaleCodec.services {
+            let candidates = allServices.filter { canonicalBLEUUID($0.uuid.uuidString).lowercased() == spec.serviceUUID }
+            for service in candidates {
+                let chars = service.characteristics ?? []
+                let nCB = CBUUID(string: spec.notifyUUID)
+                let wCB = CBUUID(string: spec.writeUUID)
+                var foundW: CBCharacteristic?
+                var foundN: CBCharacteristic?
+                for c in chars {
+                    if matchesUUID(c.uuid, expectedUUIDString: spec.writeUUID, expectedCB: wCB) { foundW = c }
+                    if matchesUUID(c.uuid, expectedUUIDString: spec.notifyUUID, expectedCB: nCB) { foundN = c }
+                }
+                guard let wc = foundW, let nc = foundN else {
+                    lastDetail = "服务 \(shortID(service.uuid)) 下特征不全"
+                    continue
+                }
+                guard wc.properties.contains(.write) || wc.properties.contains(.writeWithoutResponse) else {
+                    lastDetail = "服务 \(shortID(service.uuid)) 写入特征不支持写操作"
+                    continue
+                }
+                writeChar = wc
+                notifyChar = nc
+                peripheral.setNotifyValue(true, for: nc)
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 3_500_000_000)
+                    guard let self else { return }
+                    if self.notifyChar === nc && nc.isNotifying && !self.readyEmitted {
+                        self.notifyEnabled = true
+                        self.completeReady()
+                    }
+                }
+                return
             }
         }
+        let seen = diagnosticUUIDs.prefix(16).joined(separator: " ")
+        failSession("未发现完整 Acaia GATT 服务（支持 1820 / 49535343 / FE40；\(lastDetail.isEmpty ? "未匹配到服务组" : lastDetail)）。已发现：\(seen)")
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
@@ -390,6 +475,8 @@ final class DirectScaleManager: ObservableObject {
     private var acaiaFlow = AcaiaFlowEstimator()
     private var pendingAdvertisedName = ""
     private var acaiaLivenessNotice: String?
+    private var acaiaHandshakeAnnounced = false
+    private var acaiaHintTasks: [Task<Void, Never>] = []
     private var lastTareAckSuccess = false
     private var tareCounter = 0
     private var demoCupWeightG = 0.0
@@ -702,6 +789,27 @@ final class DirectScaleManager: ObservableObject {
         acaiaSession = session
         emitAcaiaOutputs(initial)
 
+        let profTitle = profile.shortTitle
+        // 3 秒检查：若已收到有效帧但尚未下发重量项（例如先回电量/按键帧），同步把「正在握手」更新为已连上
+        acaiaHintTasks.append(Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
+            guard let self, self.isConnected, self.kind == .acaia, !self.isDemoScale else { return }
+            let cnt = self.acaiaSession?.receivedValidFrameCount ?? 0
+            if cnt > 0, !self.acaiaHandshakeAnnounced {
+                self.acaiaHandshakeAnnounced = true
+                self.statusText = "Acaia \(profTitle) 已连接 · 实时数据正常"
+            }
+        })
+        // 4.2 秒检查：一帧都没收到时给出明确可操作排查提示（不中断官方规范每秒 IDENTIFY 重试与 5s 活性判定）
+        acaiaHintTasks.append(Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: 4_200_000_000) } catch { return }
+            guard let self, self.isConnected, self.kind == .acaia, !self.isDemoScale else { return }
+            let cnt = self.acaiaSession?.receivedValidFrameCount ?? 0
+            if cnt == 0, self.statusText.contains("正在握手") {
+                self.statusText = "已连上 Acaia 蓝牙但还没收到数据帧（正在每秒重试握手）：请确认秤已唤醒亮屏（非休眠）、bt_SEt 蓝牙为 On、官方 App 已彻底退出；若手机弹出系统配对框请立即点「配对」，若此前在 iPhone 系统蓝牙里配对异常，可在系统蓝牙中忽略此设备后重连"
+            }
+        })
+
         acaiaSessionTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 50_000_000)
@@ -727,8 +835,13 @@ final class DirectScaleManager: ObservableObject {
             case .weight(let reading):
                 let w = reading.weightG
                 weightG = w
-                flowMlS = acaiaFlow.addSample(time: Date().timeIntervalSince1970, weightG: w)
+                flowMlS = max(0, acaiaFlow.addSample(time: Date().timeIntervalSince1970, weightG: w))
                 lastSampleAt = Date()
+                if !acaiaHandshakeAnnounced {
+                    acaiaHandshakeAnnounced = true
+                    let title = AcaiaModelProfile(advertisedName: pendingAdvertisedName)?.shortTitle ?? "Acaia"
+                    statusText = "Acaia \(title) 已连接 · 实时数据正常"
+                }
             case .battery(let pct):
                 if pct >= 0 && pct <= 100 {
                     batteryPercent = pct
@@ -749,7 +862,10 @@ final class DirectScaleManager: ObservableObject {
     private func stopAcaiaSession() {
         acaiaSessionTask?.cancel()
         acaiaSessionTask = nil
+        acaiaHintTasks.forEach { $0.cancel() }
+        acaiaHintTasks.removeAll()
         acaiaSession = nil
+        acaiaHandshakeAnnounced = false
         acaiaFlow.reset()
     }
 }

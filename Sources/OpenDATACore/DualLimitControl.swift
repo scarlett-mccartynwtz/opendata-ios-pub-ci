@@ -257,7 +257,7 @@ public enum DualCurveRouter {
     public static func plan(for profile: BrewProfile, supportsFlowControl: Bool = true, supportsLiveFreeSession: Bool = true) -> CurveExecutionPlan {
         guard isNormalStageProfile(profile) else { return .nativeSingle }
         let hasLimit = profile.stages.contains { stageHasLimit($0) }
-        let hasStageWeight = profile.hasStageWeightLimits
+        let hasStageWeight = profile.requiresStageWeightStepper
         guard hasLimit || hasStageWeight else { return .nativeSingle }
         // LITA 不支持 1419 实时自由会话外环：限幅不启动 App 托管，回落为机身原生分段执行。
         guard supportsLiveFreeSession else { return .nativeMixedLimitsIgnored }
@@ -273,8 +273,11 @@ public enum DualCurveRouter {
     }
 
     /// 短标签（用于曲线库卡片角标/详情顶部横幅）
-    public static func executionBadge(_ plan: CurveExecutionPlan, supportsLiveFreeSession: Bool = true, hasStageWeights: Bool = false) -> (text: String, detail: String)? {
+    public static func executionBadge(_ plan: CurveExecutionPlan, supportsLiveFreeSession: Bool = true, hasStageWeights: Bool = false, hasZeroDurationStage: Bool = false) -> (text: String, detail: String)? {
         if !supportsLiveFreeSession, case .nativeMixedLimitsIgnored = plan { return nil }
+        if hasZeroDurationStage, case .hostLimited = plan {
+            return ("App 托管 · 纯液重跳段", "时间上限为 0 的分段只按本段液重目标推进（不按秒数跳段），末段达液重后自动停泵；纯液重段秤持续失联 15 秒自动安全停泵。需连接电子秤并保持蓝牙连接。")
+        }
         if hasStageWeights, case .hostLimited = plan {
             return ("App 托管 · 阶段液重跳段", "每段达到设定时间或本段秤液重目标（先到为准）即推进下一段参数，末段完成后自动停泵；流量参考优先用电子秤实测流速。需保持蓝牙与电子秤连接。")
         }

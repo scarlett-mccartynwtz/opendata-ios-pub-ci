@@ -1,5 +1,26 @@
-# OpenDATA 温豆季联合版（v0.10.6）
+# OpenDATA 温豆季联合版（v0.10.8）
 
+
+## v0.10.8 实机反馈修复：计时统一、默认秤重曲线、时间上限可设 0（纯液重）、Acaia 连接修复（含 v0.10.7 全部流畅度优化）
+
+1. **萃取时间乱跳修复（计时与曲线横轴统一）**：
+   - 根因：工作台曾同时使用多套时钟——手滑顶部「手滑计时」停止后直接回跳机身寄存器 `shotTimeS`（实机照片曲线画到 `41.7s` 而计时显示 `00:21`），而全局曲线 tracker 遇到 0.4 秒非萃取状态（切变压/变流停泵、预浸停顿、状态位抖动）就拆杯归档并在下次开泵重置 `trackerStart` 与清空曲线；`ExtractionView` 的 `.task` 循环也会在 `!sawRunning` 时反复重写 `startedAt`。
+   - 修复：新增 Core `BrewSessionClockPolicy` 统一会话时钟规则；`AppModel` 发布唯一的 `liveTrackerStartDate` 与曲线共用同一零点；非萃取状态改为 **5 秒（25 拍）宽限期**，宽限内不拆杯、不清曲线、不重置计时并继续连续采样，满 5 秒才归档；删除 `startedAt` 循环重置与手滑计时 `shotTimeS` 回跳分支。运行中所有计时 = `now - liveTrackerStartDate`，停止后统一冻结在曲线右端 `samples.last.time`，计时数字与曲线横轴右端严格一致。历史记录 `durationS`/`endedAt` 对齐曲线最后采样点，不再把归档等待空档算进杯时长；预览手动点击停止后立即冻结收尾（不等 5s），机身实体键停机在 UI 0.7s 内先冻结计时，5s 确认非短暂停泵后自动落盘历史并补触发 AI 复盘。
+2. **曲线图默认加上「秤重」曲线**：
+   - 原 `CurveMetric.yield` 早已内置但默认可见集不含它，且 `ExtractionView` 用固定 AppStorage key 缓存了老用户的 4 条默认串。
+   - 现 `defaultVisible` 加入 `.yield`，显示名统一为「秤重」（右轴单位 g，玫红色），`ExtractionView` 曲线可见性存储升级为新 key `opendata.extraction.visibleMetrics.v2`（默认 `pressure,water,flow,temperature,yield`），老用户升级后自动看到秤重曲线，仍可随时在曲线设置里开关；「恢复默认」同步为 5 条。`AppModel` 在电子秤短暂不新鲜时沿用本杯最近有效净重，避免秤重曲线掉崖画成归 0。
+3. **本段运行时间上限允许设为 0（纯液重模式，想用时间用时间、想用液重用液重）**：
+   - 曲线编辑器「运行 Xs（时间上限）」Stepper 范围由 `1...120` 改为 **`0...120`**：设为 `0` 时显示「时间上限已关闭（0 = 纯按液重）」；阶段说明文案区分 4 种状态（纯液重 / 双零退化 / 时间+液重双限 / 纯时间），提示可直接把 0 理解为关闭时间限制。
+   - `StageWeightStepper` 修正旧 `max(1, duration)` 会把 0 变成 1 秒必跳的隐患：`duration == 0` 时 `timeReached` 恒为 false，绝不按秒数跳段，只在秤数据新鲜且本段净增液重达到 `stageWeightG` 时推进下一段或末段停机（如第 1 段 0s+30g、第 2 段 0s+6g，慢流速跑满 100 秒也只认液重）。
+   - 安全保护：纯液重段若电子秤连续不新鲜满 **15 秒**，保持原段不盲目跳段并立即安全停泵；若某段把时间和液重都设为不限（`duration == 0` 且无液重目标），按 45s 安全上限推进并明确提示；含纯液重段的整杯墙钟保险丝改用 `StageWeightStepper.recommendedWallTimeoutS(for:)`（≥120s 按液重预算计算），不再被 `plannedWallDuration` 名义秒数提前掐停；`ProfileCompiler` 允许 `duration == 0`（负数仍拒绝），纯液重曲线不受 180s 预览估算总时长限制保存；新增 `BrewProfile.requiresStageWeightStepper` 统一驱动 `DualCurveRouter` 托管路由、`MachineManager` 启动与按键绑定拦截、托管循环 `weightStepper` 创建及 `AppModel` 曲线保护墙钟。LITA（不支持 App 1419 托管外环）遇到纯液重/液重跳段曲线明确报错指引，绝不静默按 1s 段表运行。
+4. **Acaia 电子秤连接与假秤重修复**：
+   - 核对官方 `acaia-open-protocol` v1.0 文档后确认 `AcaiaScaleProtocol` 帧格式、校验和、拆帧、`eventItems` 偏移与三组 GATT 服务均与官方一致，协议帧格式保持不变。
+   - 修复 `ScaleBLETransport` 同设备重连竞争：重连同一台处于 connected/connecting 的秤时，不再边 `cancelPeripheralConnection` 边立刻 `connect`（CoreBluetooth/Acaia 单连接模块易拒绝或秒断），改为保留 delegate 等系统真正回调 `didDisconnectPeripheral` 后再发起全新连接（内部断开不触发外层 18s 超时 attempt 失效），并带 1.5s 兜底定时器。
+   - 服务/特征发现改为按服务 UUID `Set` 跟踪 + `discoveryCompleted` 幂等保护 + 6 秒兜底任务：修复 `pendingServices` 整型计数器提前到 0 导致目标服务特征尚未填齐就报「服务下需…特征」失败的问题；Acaia 任一目标服务组的 notify/write 特征发现齐全即立即订阅完成，不再干等无关慢服务回调。`finishAcaiaDiscovery` 按 1820→ISSC→FE40 顺序尝试所有已提供的服务组，高优先级组特征缓存不全时自动回退下一组。
+   - 握手可观测性：`AcaiaSessionCore` 统计 `receivedValidFrameCount`；连接后 3s 若已收到有效帧则更新状态为「实时数据正常」，收到首帧重量立即更新；4.2s 若仍为 0 帧且卡在「正在握手」，在状态栏给出明确可操作排查提示（唤醒亮屏、bt_SEt、退出官方 App、系统配对框点配对/忽略异常旧配对记录）。保留官方规范每秒 IDENTIFY 重试与 5s liveness 断开保护不变。
+   - `DirectScaleClassifier` 增加广播服务 UUID `0x1820` 兜底识别（放在磨豆机排除之后，ISSC/FE40 通用串口 UUID 不单独作为识别依据防误连），解决在官方 App 改过自定义蓝牙名后扫不到秤的问题；Acaia 流速估算负斜率钳 0。
+   - 修复图 1「秤没连上但秤重卡 0.1g」假数据：`currentScaleSnapshot()` 与 `sampleScaleFlowState()` 判断机身桥接秤是否存在时，不再看历史残留的 `weight1415G`/`weight1412G` 绝对值，只看机身 FF55 真实上报的 `connectedScaleName`（或演示模式）。
+5. **包含 v0.10.7 全部流畅度优化**：曲线列表/详情/编辑器 Equatable 隔离、`LazyVStack`、去 `machine` 遥测高频订阅、`autoFlushCountdown` 判等节流、非萃取点阵停表等全部保留。
 
 ## v0.10.7 曲线页与设置曲线流畅度专项优化（纯内部性能，界面与功能不变）
 

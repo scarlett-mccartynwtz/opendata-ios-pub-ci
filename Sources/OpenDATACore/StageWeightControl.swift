@@ -10,7 +10,10 @@ import Foundation
 // 3. 最后一段到达其液重目标或时间上限：直接判定本杯完成并停机（shouldStopBrew = true，目标归零），
 //    不进入「过了末段保持最后目标空等整杯目标」的状态。
 // 4. 整杯全局结束目标（finishKind/finishValue，按秤液重或泵水量）与墙钟保护上限始终优先于分段目标。
-// 5. 电子秤数据不新鲜时绝不触发按液重跳段，退回按本段 duration 时间推进，保证可预测且不超萃。
+// 5. duration > 0 时电子秤数据不新鲜绝不触发按液重跳段，退回按本段 duration 时间推进，保证可预测且不超萃。
+// 6. duration == 0 表示「关闭时间上限（纯液重模式）」：绝不按时间跳段，只在秤数据新鲜且本段净增液重达 stageWeightG 时推进/停机；
+//    若纯液重段连续无新鲜秤数据满 pureWeightScaleLossStopS（15s），立即安全停泵而非盲目跳到下一段；
+//    若 duration == 0 且未设液重目标（两者均未设），按 45s 退化安全上限推进本段并在提示中说明，防止无限开泵。
 
 public struct StageWeightStepper: Equatable, Sendable {
     public struct Decision: Equatable, Sendable {
@@ -46,6 +49,8 @@ public struct StageWeightStepper: Equatable, Sendable {
     public let stages: [BrewStage]
     public let primaryMode: StagePriority
     public let wallTimeoutS: TimeInterval
+    public static let pureWeightScaleLossStopS: TimeInterval = 15.0
+    public static let noLimitFallbackDurationS: TimeInterval = 45.0
 
     public private(set) var stageIndex: Int = 0
     public private(set) var soakRemainingS: TimeInterval = 0
@@ -54,6 +59,7 @@ public struct StageWeightStepper: Equatable, Sendable {
     public private(set) var finished: Bool = false
     public private(set) var finishReason: String = ""
     private var lastKnownNetWeightG: Double = 0
+    private var scaleLossElapsedS: TimeInterval = 0
 
     public init(stages: [BrewStage], primaryMode: StagePriority, wallTimeoutS: TimeInterval = 120) {
         self.stages = stages
@@ -63,6 +69,31 @@ public struct StageWeightStepper: Equatable, Sendable {
 
     private static func f1(_ v: Double) -> String { String(format: "%.1f", v) }
     private static func f0(_ v: Double) -> String { String(format: "%.0f", v) }
+
+    /// 用于时间轴虚线预览/名义预算估算的参考流速（不参与 duration == 0 纯液重段的实际跳段判定）。
+    public static func nominalFlowMlS(for s: BrewStage) -> Double {
+        if s.priority == .flow { return max(1.0, s.flow) }
+        return min(3.8, max(0.8, (s.pressure - 1.5) * 0.42))
+    }
+
+    /// 整杯墙钟安全保险丝：普通曲线保持原口径；含纯液重段（duration == 0）时给足按液重出液的预算，绝不提前按名义秒数掐停。
+    public static func recommendedWallTimeoutS(for profile: BrewProfile) -> TimeInterval {
+        guard profile.requiresStageWeightStepper else {
+            return HostedCurveTimeline.wallTimeoutSeconds(plannedWallDuration: profile.plannedWallDuration)
+        }
+        var budget = 0.0
+        for (idx, s) in profile.stages.enumerated() {
+            if s.duration > 0 {
+                budget += Double(s.duration)
+            } else if let w = s.effectiveStageWeightG {
+                budget += min(90.0, max(35.0, w / Self.nominalFlowMlS(for: s) + 15.0))
+            } else {
+                budget += Self.noLimitFallbackDurationS
+            }
+            if idx < profile.stages.count - 1 { budget += Double(max(0, s.waitAfter)) }
+        }
+        return min(300.0, max(120.0, budget + 30.0))
+    }
 
     private func targets(for s: BrewStage) -> (main: Double, limit: Double) {
         guard s.priority == primaryMode else { return (0, 0) }
@@ -76,7 +107,13 @@ public struct StageWeightStepper: Equatable, Sendable {
         let s = stages[currentIndex]
         let t = targets(for: s)
         let baseNote: String
-        if let w = s.effectiveStageWeightG {
+        if s.duration <= 0 {
+            if let w = s.effectiveStageWeightG {
+                baseNote = "第 \(currentIndex + 1)/\(stages.count) 段 · \(s.activeTargetText) · 纯液重 \(Self.f1(yield))/\(Self.f0(w))g（不限时，仅按液重跳段）"
+            } else {
+                baseNote = "第 \(currentIndex + 1)/\(stages.count) 段 · 目标 \(s.activeTargetText) · 未设液重，按 \(Int(Self.noLimitFallbackDurationS))s 安全上限推进"
+            }
+        } else if let w = s.effectiveStageWeightG {
             baseNote = "第 \(currentIndex + 1)/\(stages.count) 段 · \(s.activeTargetText) · 本段液重 \(Self.f1(yield))/\(Self.f0(w))g · \(Int(pumpElapsedS))/\(s.duration)s"
         } else {
             baseNote = "第 \(currentIndex + 1)/\(stages.count) 段 · 目标 \(s.activeTargetText) · \(Int(pumpElapsedS))/\(s.duration)s"
@@ -150,22 +187,40 @@ public struct StageWeightStepper: Equatable, Sendable {
             let nextIdx = min(stages.count - 1, stageIndex + 1)
             stageIndex = nextIdx
             pumpElapsedS = 0
+            scaleLossElapsedS = 0
             stageStartNetWeightG = refNetW
             return pumpDecision(currentIndex: nextIdx, yield: 0, advanced: true,
                                 prefixNote: "浸泡完成，进入第 \(nextIdx + 1) 段")
         }
 
-        // 3. 正常出水阶段：时间限制 + 本段液重限制先到先跳
+        // 3. 正常出水阶段：
+        //    - duration > 0：时间限制 + 本段液重限制先到先跳；
+        //    - duration == 0：关闭时间上限，纯按本段液重目标跳段（timeReached 恒为 false）。
         pumpElapsedS += d
+        scaleLossElapsedS = scaleFresh ? 0 : (scaleLossElapsedS + d)
         let s = stages[stageIndex]
         let wLim = s.effectiveStageWeightG
-        let timeReached = pumpElapsedS >= Double(max(1, s.duration))
+        let timeLimitEnabled = s.duration > 0
+        let timeReached = timeLimitEnabled && pumpElapsedS >= Double(s.duration)
         let weightReached = scaleFresh && (wLim.map { (netWeightG - stageStartNetWeightG) >= $0 } ?? false)
+        let noLimitFallbackReached = (!timeLimitEnabled && wLim == nil && pumpElapsedS >= Self.noLimitFallbackDurationS)
 
-        if timeReached || weightReached {
+        // 纯液重段安全保护：电子秤持续失联绝不按时间盲目跳段，满 15 秒直接自动安全停泵
+        if !timeLimitEnabled, wLim != nil, !scaleFresh, scaleLossElapsedS >= Self.pureWeightScaleLossStopS {
+            finished = true
+            finishReason = String(format: "纯液重段（第 %d 段）电子秤失联超过 %.0f 秒，已自动安全停泵（不按时间盲目跳段）",
+                                  stageIndex + 1, Self.pureWeightScaleLossStopS)
+            return Decision(stageIndex: stageIndex, isSoak: true, mainTarget: 0, limitTarget: 0,
+                            pumpElapsedS: pumpElapsedS, stageYieldG: currentYield, shouldStopBrew: true, finished: true,
+                            advancedThisTick: false, finishReason: finishReason, statusNote: finishReason)
+        }
+
+        if weightReached || timeReached || noLimitFallbackReached {
             let causeText: String
             if weightReached, let w = wLim {
                 causeText = String(format: "本段液重达 %.0fg（实出 %.1fg）", w, currentYield)
+            } else if noLimitFallbackReached {
+                causeText = "未设时间与液重限制，达 \(Int(Self.noLimitFallbackDurationS))s 安全上限"
             } else {
                 causeText = "本段运行满 \(s.duration)s"
             }
@@ -178,6 +233,7 @@ public struct StageWeightStepper: Equatable, Sendable {
                                 advancedThisTick: false, finishReason: finishReason, statusNote: finishReason)
             }
 
+            scaleLossElapsedS = 0
             if s.waitAfter > 0 {
                 soakRemainingS = TimeInterval(s.waitAfter)
                 pumpElapsedS = 0
@@ -197,7 +253,10 @@ public struct StageWeightStepper: Equatable, Sendable {
 
         // 未达跳段条件：继续本段参数；若设了液重限制但秤当前不新鲜，在提示里明确告知按时间推进
         var noteOverride: String? = nil
-        if wLim != nil, !scaleFresh {
+        if !timeLimitEnabled, wLim != nil, !scaleFresh {
+            noteOverride = String(format: "第 %d/%d 段 · 纯液重模式：电子秤数据未刷新，保持本段目标不按时间跳段（失联 %d/%.0fs，满 %.0fs 安全停泵）",
+                                  stageIndex + 1, stages.count, Int(scaleLossElapsedS), Self.pureWeightScaleLossStopS, Self.pureWeightScaleLossStopS)
+        } else if wLim != nil, !scaleFresh {
             noteOverride = "第 \(stageIndex + 1)/\(stages.count) 段 · 秤数据不新鲜，本段暂按时间推进 \(Int(pumpElapsedS))/\(s.duration)s（未按液重跳段）"
         }
         if let n = noteOverride {
@@ -330,5 +389,29 @@ public enum BrewSessionSyncPolicy {
         if sawRunningOrLocked && bodyIdleTicks < idleConfirmTicks { return true }
         if !sawRunningOrLocked, let el = startupElapsedS, el.isFinite, el >= 0, el < startupGraceS { return true }
         return false
+    }
+}
+
+// MARK: - 纯液重（时间上限关闭）曲线辅助扩展
+
+public extension BrewStage {
+    /// 时间轴虚线预览与名义时长预算使用的段时长：
+    /// - `duration > 0` 恒等于 `Double(duration)`；
+    /// - `duration == 0`（纯液重模式）给出基于液重目标与估算流速的名义秒数（10–35s），**仅用于曲线预览绘制与校验估算，绝不参与实际跳段**。
+    var timelineDurationS: Double {
+        if duration > 0 { return Double(duration) }
+        if let w = effectiveStageWeightG, w > 0 {
+            let flow = StageWeightStepper.nominalFlowMlS(for: self)
+            return min(35.0, max(10.0, w / flow))
+        }
+        return 25.0
+    }
+}
+
+public extension BrewProfile {
+    /// 是否必须走 App 阶段步进器（StageWeightStepper）执行：含任一段液重目标，或任一段 `duration == 0`（关闭时间上限）。
+    /// 这些曲线绝不能下发给机身原生定时段表（0 秒段表在机身上无意义），必须 DATA-S 托管执行。
+    var requiresStageWeightStepper: Bool {
+        !usesRecordingCurve && isPourOverSeq != true && (hasStageWeightLimits || stages.contains { $0.duration <= 0 })
     }
 }

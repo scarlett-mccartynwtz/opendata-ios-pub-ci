@@ -17,7 +17,7 @@ enum CurveMetric: String, CaseIterable, Identifiable {
 
     /// Order used by OpenHOYI selectableLiveMetrics (pressure, water, flow, temperature, yield).
     static let ordered: [CurveMetric] = [.pressure, .water, .flow, .temperature, .yield]
-    static let defaultVisible: Set<CurveMetric> = [.pressure, .water, .flow, .temperature]
+    static let defaultVisible: Set<CurveMetric> = [.pressure, .water, .flow, .temperature, .yield]
 
     var title: String {
         switch self {
@@ -25,7 +25,7 @@ enum CurveMetric: String, CaseIterable, Identifiable {
         case .water: return "累计注水"
         case .flow: return "流量"
         case .temperature: return "温度"
-        case .yield: return "出液重"
+        case .yield: return "秤重"
         }
     }
 
@@ -186,10 +186,10 @@ struct LiveCurveChartView: View {
     }
 
     private func targetWaterEstimate(for st: BrewStage) -> Double {
-        if st.priority == .flow { return st.flow * Double(max(1, st.duration)) }
+        if st.priority == .flow { return st.flow * st.timelineDurationS }
         // rough estimate for pressure stages: 0.55 mL/s per bar above 2 bar capped at 3.8 mL/s
         let estFlow = min(3.8, max(0.8, (st.pressure - 1.5) * 0.42))
-        return estFlow * Double(max(1, st.duration))
+        return estFlow * st.timelineDurationS
     }
 
     private func stageSegments(_ p: BrewProfile?) -> [StageTargetSegment] {
@@ -197,14 +197,20 @@ struct LiveCurveChartView: View {
         var out: [StageTargetSegment] = []
         var cursor = 0.0
         for (idx, st) in p.stages.enumerated() {
-            let d = Double(max(1, st.duration))
+            let d = st.timelineDurationS
             let isFlow = st.priority == .flow
-            let mainLabel: String
+            let baseLabel: String
             if isFlow {
                 let w = targetWaterEstimate(for: st)
-                mainLabel = String(format: "#%d %.1f mL/s · %dmL", idx + 1, st.flow, Int(w.rounded()))
+                baseLabel = String(format: "#%d %.1f mL/s · %dmL", idx + 1, st.flow, Int(w.rounded()))
             } else {
-                mainLabel = String(format: "#%d %.1f bar", idx + 1, st.pressure)
+                baseLabel = String(format: "#%d %.1f bar", idx + 1, st.pressure)
+            }
+            let mainLabel: String
+            if st.duration <= 0, let sw = st.effectiveStageWeightG {
+                mainLabel = "\(baseLabel) · \(Int(sw))g"
+            } else {
+                mainLabel = baseLabel
             }
             out.append(StageTargetSegment(
                 start: cursor, end: cursor + d,

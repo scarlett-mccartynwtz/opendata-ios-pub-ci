@@ -2169,8 +2169,8 @@ final class MachineManager: ObservableObject {
         litaSessionIdleStopTicks = 0
         litaIdleFirstShotClockS = nil
         let uploadPlan = DualCurveRouter.plan(for: profile, supportsFlowControl: capabilities.supportsFlowControl, supportsLiveFreeSession: supportsLiveFreeSession)
-        if isBinding, profile.hasStageWeightLimits || uploadPlan.usesHostExecution {
-            throw ModbusProtocolError.invalidArgument("含限幅或本段液重目标的曲线需由 App 实时执行，不能绑定到机身按键离线运行（机身按键只执行机身寄存器段表，不含 App 限幅与阶段液重跳段）。如需绑定按键，请把各段限幅与液重目标清 0 另存为纯定时曲线。")
+        if isBinding, profile.requiresStageWeightStepper || uploadPlan.usesHostExecution {
+            throw ModbusProtocolError.invalidArgument("含限幅、本段液重目标或时间上限为 0 的曲线需由 App 实时执行，不能绑定到机身按键离线运行（机身按键只执行机身寄存器段表，不支持纯液重跳段与 App 限幅）。如需绑定按键，请给每段设置大于 0 的运行秒数并把限幅与液重目标清 0 另存为纯定时曲线。")
         }
         if let blocker = capabilities.profileBlocker(profile) {
             throw ModbusProtocolError.invalidArgument(blocker)
@@ -2361,12 +2361,14 @@ final class MachineManager: ObservableObject {
         if !isMockMode, !config.brewBoilerEnabled {
             throw ModbusProtocolError.deviceNotReady("冲泡锅炉未开启，已阻止开泵冷萃；请先开启冲泡锅炉并等待水温达标")
         }
-        if profile.hasStageWeightLimits {
+        if profile.requiresStageWeightStepper {
+            let hasPureWeightStage = profile.stages.contains { $0.duration <= 0 }
             guard supportsLiveFreeSession else {
-                throw ModbusProtocolError.deviceNotReady("「\(profile.name)」设置了本段液重跳段目标，需要 App 实时推进自由会话（1419 托管外环）；\(machineModel.displayName) 当前未开放该托管外环（支持机型：DATA-S）。可改用各段计时 + 整杯液重目标，或连接 DATA-S 运行。")
+                let why = hasPureWeightStage ? "含「时间上限设为 0（纯液重模式）」的分段，必须依赖电子秤由 App 实时按液重跳段" : "设置了本段液重跳段目标，需要 App 实时推进自由会话（1419 托管外环）"
+                throw ModbusProtocolError.deviceNotReady("「\(profile.name)」\(why)；\(machineModel.displayName) 当前未开放该托管外环（支持机型：DATA-S）。请把该段时间上限改回大于 0 秒并清掉液重目标改用纯计时，或连接 DATA-S 运行。")
             }
             guard Set(profile.stages.map { $0.priority }).count == 1 else {
-                throw ModbusProtocolError.invalidArgument("「\(profile.name)」含本段液重目标，但各段压力/流量主控方向混排。请在曲线编辑器点「全流量主控」或「全压力主控」统一后再启动。")
+                throw ModbusProtocolError.invalidArgument("「\(profile.name)」含液重跳段或纯液重分段，但各段压力/流量主控方向混排。请在曲线编辑器点「全流量主控」或「全压力主控」统一后再启动。")
             }
         }
         let plan = DualCurveRouter.plan(for: profile, supportsFlowControl: capabilities.supportsFlowControl, supportsLiveFreeSession: supportsLiveFreeSession)
@@ -2800,10 +2802,13 @@ final class MachineManager: ObservableObject {
         uploadedWorkingProfile = profile
         lastUploadedProfileID = profile.id
         let modeLabel = primaryMode == .pressure ? "定压限流" : "定流限压"
-        lastUploadSummary = profile.hasStageWeightLimits
-            ? "App 托管阶段液重跳段运行中：\(profile.name)（\(modeLabel)，每段达时间或本段秤液重即跳下一段）"
+        let hasZeroDurationStage = profile.stages.contains { $0.duration <= 0 }
+        lastUploadSummary = profile.requiresStageWeightStepper
+            ? (hasZeroDurationStage
+                ? "App 托管纯液重模式运行中：\(profile.name)（\(modeLabel)，时间上限 0 的段只按本段秤液重跳段）"
+                : "App 托管阶段液重跳段运行中：\(profile.name)（\(modeLabel)，每段达时间或本段秤液重即跳下一段）")
             : "App 托管曲线运行中：\(profile.name)（\(modeLabel)，全程不切维度）"
-        log("启动托管曲线「\(profile.name)」：主控 \(primaryMode.label)，含阶段液重目标=\(profile.hasStageWeightLimits)，锁 \(primaryMode.label) 维度")
+        log("启动托管曲线「\(profile.name)」：主控 \(primaryMode.label)，步进器=\(profile.requiresStageWeightStepper)，纯液重段=\(hasZeroDurationStage)，锁 \(primaryMode.label) 维度")
 
         flowEstimator.reset()
         estimatedFlowMlS = 0
@@ -2848,8 +2853,10 @@ final class MachineManager: ObservableObject {
         let scaleAtStart = scaleSnapshotProvider?() ?? (hasFresh: isMockMode || connectedScaleName != nil, weightG: telemetry.weight1415G)
         let baselineScaleW = scaleAtStart.hasFresh ? scaleAtStart.weightG : 0.0
         let preDrip = preDripCompensationProvider?() ?? 0.0
-        let wallTimeout = HostedCurveTimeline.wallTimeoutSeconds(plannedWallDuration: profile.plannedWallDuration)
-        var weightStepper: StageWeightStepper? = profile.hasStageWeightLimits ? StageWeightStepper(stages: profile.stages, primaryMode: primaryMode, wallTimeoutS: wallTimeout) : nil
+        let wallTimeout = StageWeightStepper.recommendedWallTimeoutS(for: profile)
+        var weightStepper: StageWeightStepper? = profile.requiresStageWeightStepper
+            ? StageWeightStepper(stages: profile.stages, primaryMode: primaryMode, wallTimeoutS: wallTimeout)
+            : nil
         var lastStepTickAt: Date = startedAt
 
         func clearIfOwner() {

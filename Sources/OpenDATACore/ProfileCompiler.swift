@@ -74,7 +74,7 @@ public enum ProfileCompiler {
         }
         for (i, s) in profile.stages.enumerated() {
             let label = "第 \(i + 1) 段"
-            if s.duration < 1 || s.duration > 120 { issues.append("\(label)萃取时长需为 1–120 秒整数") }
+            if s.duration < 0 || s.duration > 120 { issues.append("\(label)时间上限需为 0（关闭时间限制，纯按液重）或 1–120 秒整数") }
             if s.waitAfter < 0 || s.waitAfter > 120 { issues.append("\(label)浸泡等待需为 0–120 秒整数") }
             if s.pressure < 0 || s.pressure > maxPressure { issues.append("\(label)压力超出 0–\(Int(maxPressure)) bar") }
             if s.flow < 0 || s.flow > maxFlow { issues.append("\(label)流量超出 0–\(Int(maxFlow)) ml/s") }
@@ -84,10 +84,13 @@ public enum ProfileCompiler {
                 issues.append("\(label)本段液重目标需为 0（不限）或 1–200 g")
             }
         }
-        if profile.hasStageWeightLimits && Set(profile.stages.map { $0.priority }).count > 1 {
-            issues.append("已设置本段液重目标：主控方向需统一为全「压力主控」或全「流量主控」（可用上方一键统一），才能由 App 按秤液重逐段跳段")
+        if profile.requiresStageWeightStepper && Set(profile.stages.map { $0.priority }).count > 1 {
+            issues.append("已设置本段液重目标或关闭了时间上限：主控方向需统一为全「压力主控」或全「流量主控」（可用上方一键统一），才能由 App 托管跳段")
         }
-        if profile.plannedWallDuration < 5 || profile.plannedWallDuration > 180 {
+        if profile.requiresStageWeightStepper {
+            // 含纯液重（duration == 0）或阶段液重段：真实时长由秤液重决定，plannedWallDuration 只是预览估算值，不用估算秒数上限限制保存
+            if profile.plannedWallDuration < 5 { issues.append("整杯预览时长异常过短") }
+        } else if profile.plannedWallDuration < 5 || profile.plannedWallDuration > 180 {
             issues.append("整杯计划总时长需在 5–180 秒")
         }
         return issues
@@ -269,12 +272,12 @@ public enum ProfileCompiler {
             let values: [Int]
             switch format {
             case .legacy:
-                values = [s.duration, p10, f10, isLast ? 0 : s.waitAfter, isLast ? 1 : 0, isFlow ? 1 : 0]
+                values = [max(1, s.duration), p10, f10, isLast ? 0 : s.waitAfter, isLast ? 1 : 0, isFlow ? 1 : 0]
             case .packed:
                 guard (0...255).contains(p10), (0...255).contains(f10) else {
                     throw ModbusProtocolError.invalidArgument("压缩曲线压力/流量编码需为单字节")
                 }
-                values = [p10 | (f10 << 8), (isLast ? 1 : 0) | (isFlow ? 2 : 0), 0, s.duration, isLast ? 0 : s.waitAfter, 0, 0, 0, 0]
+                values = [p10 | (f10 << 8), (isLast ? 1 : 0) | (isFlow ? 2 : 0), 0, max(1, s.duration), isLast ? 0 : s.waitAfter, 0, 0, 0, 0]
             }
             let address = base + 8 + i * 9
             writes.append(RegisterWrite(address: address, values: values, usesSingleFunction: false))

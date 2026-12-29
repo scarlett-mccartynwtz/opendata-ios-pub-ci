@@ -218,7 +218,8 @@ struct ExtractionRunningView: View {
     @State private var savedHandProfileName: String? = nil
     @State private var fhInfoText: String? = nil
 
-    @AppStorage("opendata.extraction.visibleMetrics") private var visibleRaw = "pressure,water,flow,temperature"
+    // v0.10.8 默认展示秤重曲线：换新 key 让已存过旧 4 条默认值的老用户也自动升级为 5 条（用户仍可手动开关并记忆）
+    @AppStorage("opendata.extraction.visibleMetrics.v2") private var visibleRaw = "pressure,water,flow,temperature,yield"
     @AppStorage("opendata.extraction.fixedAxes") private var fixedAxes = false
     @AppStorage("opendata.extraction.showTargets") private var showTargets = true
     @AppStorage("opendata.extraction.showStageLabels") private var showStageLabels = true
@@ -255,6 +256,19 @@ struct ExtractionRunningView: View {
         return machine.runStatus
     }
 
+    /// 工作台唯一计时口径：运行中与全局 tracker 共用同一开萃零点；停止后冻结在曲线右端（samples.last.time），绝不回跳机身 shotTimeS。
+    private func displayElapsed(now: Date = Date()) -> Double {
+        let fallback: Double
+        if finished || lastFinishedDuration > 0 {
+            fallback = lastFinishedDuration
+        } else {
+            fallback = max(0, now.timeIntervalSince(startedAt))
+        }
+        return BrewSessionClockPolicy.displayElapsed(
+            now: now, sessionStart: model.liveTrackerStartDate,
+            lastSampleTime: samples.last?.time ?? 0, isLive: isLiveRunning, fallback: fallback)
+    }
+
     private var isLiveRunning: Bool {
         BrewSessionSyncPolicy.isLiveRunning(
             stopping: stopping, userStopRequested: userStopRequested, stopUnconfirmed: stopUnconfirmed,
@@ -271,7 +285,7 @@ struct ExtractionRunningView: View {
         TimelineView(.periodic(from: .now, by: 0.25)) { timeline in
             GeometryReader { geo in
                 let now = timeline.date
-                let elapsed = isLiveRunning ? max(0, now.timeIntervalSince(startedAt)) : (finished ? lastFinishedDuration : 0)
+                let elapsed = displayElapsed(now: now)
                 let isLandscape = geo.size.width > geo.size.height
 
                 Group {
@@ -320,7 +334,7 @@ struct ExtractionRunningView: View {
         .task {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 350_000_000)
-                let elapsed = max(0.5, Date().timeIntervalSince(startedAt))
+                let elapsed = max(0.5, displayElapsed(now: Date()))
                 let transitioning = machine.isFreeModeTransitioning || dimensionSwitchInFlight || takeoverInFlight
                 let bodyActive = BrewSessionSyncPolicy.isBodyRunning(runStatus: machine.runStatus, isHostCurveActive: machine.isHostCurveActive)
 
@@ -333,7 +347,7 @@ struct ExtractionRunningView: View {
                     }
                 } else if bodyActive {
                     bodyIdleTicks = 0
-                    if !sawRunning { startedAt = Date() }
+                    // 不再在循环里重置 startedAt（计时零点统一由 model.liveTrackerStartDate 在 tracker 开杯时锚定）
                     sawRunning = true
                     launchedAt = nil
                     if finished { finished = false }
@@ -357,10 +371,23 @@ struct ExtractionRunningView: View {
                             sessionWasFreeHand = false
                         }
                     }
+                    // 非萃取持续满约 5.6 秒（超过 tracker 5s 宽限）确认本杯真正结束并落盘历史；若中途恢复萃取 bodyIdleTicks 清零不触发
+                    if bodyIdleTicks >= 16, bodyIdleTicks < 20 {
+                        model.finalizeLiveTrackerSessionNow()
+                    }
                 }
-                if !machine.isFreeModeTransitioning && completedShot == nil, let s = model.shots.first(where: { $0.startedAt.timeIntervalSince(startedAt) > -10 }) {
+                let anchorDate = model.liveTrackerStartDate ?? startedAt
+                if !machine.isFreeModeTransitioning && completedShot == nil,
+                   let s = model.shots.first(where: { $0.endedAt.timeIntervalSince(anchorDate) >= -1 }) {
                     completedShot = s
                     if reviewText.isEmpty { reviewText = s.aiReview }
+                    if reviewText.isEmpty {
+                        Task { @MainActor in
+                            if let t = await model.requestAutoReviewIfNeeded(for: s), !t.isEmpty, reviewText.isEmpty {
+                                reviewText = t
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -430,8 +457,9 @@ struct ExtractionRunningView: View {
     // MARK: - 1:1 HOYI header & chart widgets
 
     private var telemetryBar: some View {
-        let info = activeStageInfo(elapsed: isLiveRunning ? max(0, Date().timeIntervalSince(startedAt)) : lastFinishedDuration)
-        let shownElapsed: Int? = isLiveRunning ? Int(max(0, Date().timeIntervalSince(startedAt))) : nil
+        let curElapsed = displayElapsed()
+        let info = activeStageInfo(elapsed: curElapsed)
+        let shownElapsed: Int? = (isLiveRunning || finished || !samples.isEmpty) ? Int(max(0, curElapsed)) : nil
         let tempText = hasMachine ? String(format: "%.1f", machine.telemetry.brewTempC) : "--"
         return StudioLiveTelemetryPanel(
             elapsedSeconds: shownElapsed,
@@ -458,11 +486,11 @@ struct ExtractionRunningView: View {
             if let w = st.effectiveStageWeightG, w > 0 {
                 return (idx, max(0, min(1, machine.hostCurveStageYieldG / w)))
             }
-            return (idx, max(0, min(1, machine.hostCurveStagePumpElapsedS / Double(max(1, st.duration)))))
+            return (idx, max(0, min(1, machine.hostCurveStagePumpElapsedS / max(1, st.timelineDurationS))))
         }
         var t = 0.0
         for (i, st) in stages.enumerated() {
-            let d = Double(max(1, st.duration))
+            let d = st.timelineDurationS
             if elapsed <= t + d { return (i, max(0, min(1, (elapsed - t) / d))) }
             t += d
             if i < stages.count - 1 {
@@ -1237,7 +1265,7 @@ struct ExtractionRunningView: View {
 
     private func handCompactTelemetryStrip(elapsed: Double) -> some View {
         let t = machine.telemetry
-        let sec = (isLiveRunning || machine.runStatus == .freeVariable) ? Int(max(0, Date().timeIntervalSince(startedAt))) : max(0, t.shotTimeS)
+        let sec = Int(max(0, displayElapsed()))
         let timeStr = String(format: "%02d:%02d", sec / 60, sec % 60)
         return HStack(spacing: 0) {
             handStatCell(label: "手滑计时", value: timeStr, color: Theme.studioInk(scheme))
@@ -1317,7 +1345,7 @@ struct ExtractionRunningView: View {
             } else {
                 target = 0.0
             }
-            let elapsed = isLiveRunning ? max(0, Date().timeIntervalSince(startedAt)) : 0
+            let elapsed = displayElapsed()
             let dur = max(40, Int(elapsed) + 20)
             let st = BrewStage(label: mode.label, duration: dur, priority: mode,
                                pressure: mode == .pressure ? target : 0,
@@ -1929,9 +1957,8 @@ struct ExtractionRunningView: View {
                 model.freeAutoStopEnabled = fhAutoStop
                 model.freeAutoStopWeightG = fhTargetWeight
                 await model.prepareScaleZeroBeforeBrew()
+                model.prepareFreshLiveCurveForNextBrew()
                 try await machine.switchOrTakeOverToFreeSession(mode: mode, target: initTarget, userMaxPressureBar: model.settings.maxAutoPressure)
-                model.clearLivePreviewSamples()
-                startedAt = Date()
                 sawRunning = true
                 finished = false
                 completedShot = nil
@@ -1995,9 +2022,8 @@ struct ExtractionRunningView: View {
         Task { @MainActor in
             do {
                 await model.prepareScaleZeroBeforeBrew()
+                model.prepareFreshLiveCurveForNextBrew()
                 try await machine.switchOrTakeOverToFreeSession(mode: mode, target: clamped, userMaxPressureBar: model.settings.maxAutoPressure)
-                model.clearLivePreviewSamples()
-                startedAt = Date()
                 sawRunning = true
                 finished = false
                 completedShot = nil
@@ -2129,10 +2155,11 @@ struct ExtractionRunningView: View {
         freeSessionLocked = false
         bodyIdleTicks = 0
         fhDragValue = nil
-        let dur = max(1, Date().timeIntervalSince(startedAt))
+        let dur = max(0.5, displayElapsed(now: Date()))
         Task { @MainActor in
             do {
                 try await machine.stopBrewing()
+                model.finalizeLiveTrackerSessionNow()
                 stopping = false
                 stopUnconfirmed = false
                 freeSessionLocked = false
@@ -2141,9 +2168,10 @@ struct ExtractionRunningView: View {
                 pendingSwitchTarget = 0
                 sawRunning = false
                 launchedAt = nil
-                lastFinishedDuration = dur
+                lastFinishedDuration = max(dur, samples.last?.time ?? 0)
                 finished = true
-                let s = completedShot ?? model.shots.first(where: { $0.startedAt.timeIntervalSince(startedAt) > -10 })
+                let anchorDate = model.liveTrackerStartDate ?? startedAt
+                let s = completedShot ?? model.shots.first(where: { $0.endedAt.timeIntervalSince(anchorDate) >= -1 })
                 completedShot = s
                 if let s {
                     reviewText = s.aiReview
@@ -2200,6 +2228,7 @@ struct ExtractionRunningView: View {
                 }
                 startStageText = "准备电子秤并下发曲线…"
                 await model.prepareScaleZeroBeforeBrew()
+                model.prepareFreshLiveCurveForNextBrew()
                 if Task.isCancelled || userStopRequested {
                     isStarting = false
                     startStageText = ""
@@ -2208,7 +2237,6 @@ struct ExtractionRunningView: View {
                 try await machine.startProfileBrew(profile)
                 model.touchRecentProfile(profile.id)
                 model.recordEvent("brew.started", profile.name)
-                startedAt = Date()
                 isStarting = false
                 startStageText = ""
                 launchedAt = Date()
@@ -2230,9 +2258,11 @@ struct ExtractionRunningView: View {
         sessionWasFreeHand = false
         sawRunning = false
         guard !finished else { return }
-        lastFinishedDuration = max(0.5, elapsed)
+        // 大屏计时立即冻结在曲线右端；历史归档交给 tracker 的 5s 停机宽限（避免短暂停泵误判被拆成两杯）
+        lastFinishedDuration = max(0.5, samples.last?.time ?? elapsed)
         finished = true
-        let s = completedShot ?? model.shots.first(where: { $0.startedAt.timeIntervalSince(startedAt) > -10 })
+        let anchorDate = model.liveTrackerStartDate ?? startedAt
+        let s = completedShot ?? model.shots.first(where: { $0.endedAt.timeIntervalSince(anchorDate) >= -1 })
         completedShot = s
         if let s {
             reviewText = s.aiReview
@@ -2320,7 +2350,7 @@ struct CurveSeriesToggleSheet: View {
                     Text("显示曲线（即时生效）")
                 }
                 Section {
-                    Button("恢复默认 4 条（压力 / 累计注水 / 流量 / 温度）") {
+                    Button("恢复默认 5 条（含秤重曲线）") {
                         visibleSet = CurveMetric.defaultVisible
                         focusMetric = .pressure
                     }

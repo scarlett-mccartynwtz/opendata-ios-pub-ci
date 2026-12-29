@@ -42,6 +42,8 @@ final class AppModel: ObservableObject {
     @Published var toastText: String?
     @Published var isActionBusy = false
     @Published var liveCurveSamples: [BrewSample] = []
+    /// 当前全局曲线会话的统一计时锚点（与 trackerStart 同步维护）：所有工作台计时显示与曲线横轴共用这一个时间零点。
+    @Published private(set) var liveTrackerStartDate: Date? = nil
 
     // OpenHOYI-aligned state: bean inventory, unified proposal inbox, extraction overlay, native editors
     @Published var beanBatches: [BeanBatch] = []
@@ -104,6 +106,8 @@ final class AppModel: ObservableObject {
     private var trackerLastSampleDate: Date? = nil
     private var trackerWasInBrewMode = false
     private var trackerNonBrewTicks = 0
+    private var trackerForceFreshStart = false
+    private var lastTrackerCupWeightG: Double = 0
     private var scaleZeroPresetAt: Date = .distantPast
     @Published private(set) var brewDisplayScaleOffsetG: Double = 0
     // MARK: - v0.8.0 新功能状态
@@ -465,7 +469,9 @@ final class AppModel: ObservableObject {
             return (fresh, age, scale.weightG, true)
         }
         let m = machine
-        let hasScaleSignal = m.connectedScaleName != nil || abs(m.telemetry.weight1415G) > 0.01 || abs(m.telemetry.weight1412G) > 0.01 || m.isMockMode
+        // 机身桥接秤存在与否只看机身 FF55 真实上报的 connectedScaleName（或演示模式）：
+        // 不再看 1415/1412 重量寄存器绝对值，避免秤早已断开但历史残留 0.1g 被当成「有新鲜秤」，导致秤重卡 0.1g、流量误走桥接通道。
+        let hasScaleSignal = m.connectedScaleName != nil || m.isMockMode
         if hasScaleSignal {
             let age = m.telemetryAgeSeconds
             let fresh = m.isConnected && age.isFinite && age >= 0 && age <= 1.5
@@ -484,7 +490,7 @@ final class AppModel: ObservableObject {
             scaleFlowEstimator.addSample(time: nowT, weightG: s.weight)
         }
         let m = machine
-        let hasBridge = m.connectedScaleName != nil || abs(m.telemetry.weight1415G) > 0.01 || abs(m.telemetry.weight1412G) > 0.01 || m.isMockMode
+        let hasBridge = m.connectedScaleName != nil || m.isMockMode
         let pumpFallback = m.estimatedFlowMlS > 0.05 ? m.estimatedFlowMlS : m.telemetry.flowMlS
         let res = ScaleFlowReference.resolve(
             directConnected: scale.isConnected,
@@ -724,6 +730,7 @@ final class AppModel: ObservableObject {
             if Date() < bleRecoveryWindowUntil {
                 if trackerActive {
                     trackerStart = trackerStart.addingTimeInterval(0.2)
+                    liveTrackerStartDate = trackerStart
                     trackerLastSampleDate = Date()
                 }
                 return
@@ -756,17 +763,20 @@ final class AppModel: ObservableObject {
 
         let mStatus = machine.runStatus
         let inBrewMode = (mStatus == .profile || mStatus == .manual || mStatus == .freeVariable || machine.isFreeModeTransitioning)
-        let sampleGapTooLong = trackerActive && trackerLastSampleDate != nil && Date().timeIntervalSince(trackerLastSampleDate!) > 2.5
-        let enteringNewBrewSession = inBrewMode && (!trackerActive || !trackerWasInBrewMode || sampleGapTooLong)
+        let enteringNewBrewSession = BrewSessionClockPolicy.shouldStartNewSession(
+            inBrewMode: inBrewMode, trackerActive: trackerActive, forceFreshStart: trackerForceFreshStart)
 
         if enteringNewBrewSession {
-            // 停止后快速重开：先把上一段未归档记录存进历史，绝不接在旧基准/旧样本上继续累加
+            // 真正的新一杯才重置计时零点与曲线：短停泵/状态位抖动不再触发此分支，彻底根治计时乱跳与曲线清掉重画
             if trackerActive && trackerSamples.count >= 3 {
                 persistTrackerShot(finishSuffix: nil)
             }
             trackerActive = true
             trackerSamples.removeAll()
             trackerStart = Date()
+            liveTrackerStartDate = trackerStart
+            trackerForceFreshStart = false
+            lastTrackerCupWeightG = 0
             trackerIdleTicks = 0
             let curW = currentCupScaleWeight()
             if Date().timeIntervalSince(scaleZeroPresetAt) <= 10.0 {
@@ -793,20 +803,18 @@ final class AppModel: ObservableObject {
         trackerWasInBrewMode = inBrewMode
 
         if !inBrewMode {
-            // 退出运行态立即归档复位（不再等残压<0.7卡死 trackerActive）；停萃后大屏保留本杯克重与曲线，下次开萃自动归零
-            if trackerActive {
-                trackerNonBrewTicks += 1
-                if trackerNonBrewTicks >= 2 && !machine.isFreeModeTransitioning {
-                    let elapsedStop = Date().timeIntervalSince(trackerStart)
-                    if elapsedStop > 1.0 && trackerSamples.count >= 3 {
-                        persistTrackerShot(finishSuffix: nil)
-                    } else {
-                        trackerActive = false
-                        trackerSamples.removeAll()
-                    }
-                }
+            // 非萃取宽限期（5s / 25 拍）：切变压变流停泵泄压、预浸停顿、状态位短暂掉出运行态都不拆杯、不清曲线、不重置计时；
+            // 宽限内继续落入下方公共采样段追加连续样本，满 25 拍确认真正停机后才归档复位。
+            guard trackerActive else { return }
+            trackerNonBrewTicks = BrewSessionClockPolicy.nextNonBrewTicks(
+                current: trackerNonBrewTicks, isTransitioning: machine.isFreeModeTransitioning)
+            if BrewSessionClockPolicy.shouldArchiveOnNonBrew(
+                nonBrewTicks: trackerNonBrewTicks, isTransitioning: machine.isFreeModeTransitioning) {
+                finalizeLiveTrackerSessionNow()
+                return
             }
-            return
+        } else {
+            trackerNonBrewTicks = 0
         }
 
         guard trackerActive else { return }
@@ -830,7 +838,14 @@ final class AppModel: ObservableObject {
                 }
             }
         }
-        let w = scaleSnap.hasFresh ? max(0, scaleSnap.weight - trackerBaselineWeight) : 0.0
+        let w: Double
+        if scaleSnap.hasFresh {
+            w = max(0, scaleSnap.weight - trackerBaselineWeight)
+            lastTrackerCupWeightG = w
+        } else {
+            // 秤短暂不新鲜时沿用本杯最近有效净重，避免秤重曲线掉崖归 0（液重跳段引擎本身仍严格查 scaleFresh）
+            w = lastTrackerCupWeightG
+        }
         let vc = FreehandLiveLogic.volumeCompensation(rawVolume: t.volumeMl, previousRawVolume: trackerLastRawVolumeMl, currentOffset: trackerVolumeOffsetMl)
         trackerVolumeOffsetMl = vc.offset
         trackerLastRawVolumeMl = t.volumeMl
@@ -845,6 +860,7 @@ final class AppModel: ObservableObject {
                                          pressure: t.pressureBar, flow: currentDisplayFlowMlS(), weight: w, volume: vc.compensated, temp: t.brewTempC))
         trackerLastSampleDate = Date()
         liveCurveSamples = trackerSamples
+        liveTrackerStartDate = trackerStart
         trackerPeakP = max(trackerPeakP, t.pressureBar)
 
         // 手滑到液重自动停萃（严格校验新鲜秤；秤掉线自动关闭开关防静默失效）
@@ -870,7 +886,7 @@ final class AppModel: ObservableObject {
 
         // 分段曲线 App 侧保护（原生曲线 + 托管限幅曲线同享）：有秤按重双保险；无新鲜秤用泵水量上限保险丝防超萃
         // 注：LITA 自由手滑若状态线圈报 .profile，litaFreeSessionLive 为 true 时不套用旧曲线的墙钟/液重停止，而由手滑开关与机身安全控制。
-        if (mStatus == .profile || machine.isHostCurveActive) && elapsed > 2.0 && !machine.litaFreeSessionLive {
+        if (inBrewMode || machine.isHostCurveActive) && (mStatus == .profile || machine.isHostCurveActive) && elapsed > 2.0 && !machine.litaFreeSessionLive {
             let tp = machine.isHostCurveActive ? (machine.activeHostProfile ?? trackerProfile) : trackerProfile
             if let tp = tp, tp.finishKind == .weight, tp.finishValue > 0, scaleSnap.hasFresh, !trackerHadFreeHand {
                 if w >= max(5.0, tp.finishValue - settings.preDripCompensation) {
@@ -885,8 +901,9 @@ final class AppModel: ObservableObject {
                 return
             }
             if let tp = tp, !tp.usesRecordingCurve {
-                let planned = Double(tp.plannedWallDuration)
-                let wallLimit = min(200.0, max(45.0, planned + 25.0))
+                let wallLimit = tp.requiresStageWeightStepper
+                    ? StageWeightStepper.recommendedWallTimeoutS(for: tp)
+                    : min(200.0, max(45.0, Double(tp.plannedWallDuration) + 25.0))
                 if elapsed > wallLimit {
                     requestSafetyAutoStop(reason: "萃取墙钟超出安全上限，已自动停泵")
                 }
@@ -895,12 +912,45 @@ final class AppModel: ObservableObject {
 
     }
 
+    /// 用户在 App 内主动点击「开始萃取/开始自由手滑」前调用：标记下一拍开新曲线会话。
+    /// 若当前机身尚未进入萃取态，先清空上一张预览并挂起标记，等 tracker 第一拍真正看到 inBrewMode 时再统一锚定 trackerStart，
+    /// 避免在异步下发曲线/开泵确认的 1–3 秒里提前把计时起点往前拉。
+    func prepareFreshLiveCurveForNextBrew() {
+        trackerForceFreshStart = true
+        let mStatus = machine.runStatus
+        let inBrewNow = (mStatus == .profile || mStatus == .manual || mStatus == .freeVariable || machine.isFreeModeTransitioning)
+        if !inBrewNow {
+            trackerActive = false
+            trackerSamples.removeAll()
+            liveCurveSamples = []
+            liveTrackerStartDate = nil
+            lastTrackerCupWeightG = 0
+            trackerNonBrewTicks = 0
+        }
+    }
+
+    /// 立即收尾当前 tracker 会话（确认停机后调用）：保留已采样本在 liveCurveSamples 供大屏复盘，并同步写入历史。
+    /// 幂等：若 tracker 已停止/已归档则为空操作。
+    func finalizeLiveTrackerSessionNow() {
+        guard trackerActive else { return }
+        if trackerSamples.count >= 3 {
+            liveCurveSamples = trackerSamples
+            persistTrackerShot(finishSuffix: nil)
+        } else {
+            trackerActive = false
+            trackerSamples.removeAll()
+            trackerNonBrewTicks = 0
+        }
+    }
+
     private func persistTrackerShot(finishSuffix: String?) {
         guard trackerActive || !trackerSamples.isEmpty else { return }
         trackerActive = false
+        trackerNonBrewTicks = 0
         let mStatus = machine.runStatus
         let t = machine.telemetry
-        let elapsed = Date().timeIntervalSince(trackerStart)
+        // 历史记录的时长/结束时刻对齐曲线最后一个采样点，不把停机后等待归档的几秒空档算进杯时长
+        let elapsed = trackerSamples.last?.time ?? max(0, Date().timeIntervalSince(trackerStart))
         let scaleSnap = currentScaleSnapshot()
         let w = scaleSnap.hasFresh ? max(0, scaleSnap.weight - trackerBaselineWeight) : (trackerSamples.last?.weight ?? 0)
         let pressures = trackerSamples.map { $0.pressure }
@@ -922,7 +972,7 @@ final class AppModel: ObservableObject {
             }
         }
         if let suffix = finishSuffix { name += suffix }
-        var shot = ShotRecord(startedAt: trackerStart, endedAt: Date(), profileId: snapshot.id, profileName: name,
+        var shot = ShotRecord(startedAt: trackerStart, endedAt: trackerStart.addingTimeInterval(max(0.1, duration)), profileId: snapshot.id, profileName: name,
                               profileSnapshot: snapshot, beanName: preparedBean?.name ?? settings.beanInput.beanName,
                               doseG: preparedBean != nil ? settings.preparedDoseG : settings.beanInput.doseG,
                               targetYieldG: snapshot.finishKind == .weight ? snapshot.finishValue : 0,

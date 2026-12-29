@@ -471,6 +471,7 @@ public struct AcaiaSessionCore: Sendable {
     private var statusRequestAtMs: Int?
     private var scheduledInitialStatus = false
     public private(set) var statusUnit: AcaiaWeightUnit = .grams
+    public private(set) var receivedValidFrameCount: Int = 0
 
     public init(model: AcaiaModelProfile, sendsHeartbeat: Bool = false) {
         self.model = model
@@ -500,6 +501,7 @@ public struct AcaiaSessionCore: Sendable {
         for o in outputs {
             guard case .frame(let type, let payload) = o else { continue }
             hasValidFrame = true
+            receivedValidFrameCount += 1
             switch type {
             case 0x0C:
                 for item in AcaiaScaleCodec.eventItems(in: payload, timerLength: model.timerItemLength) {
@@ -615,11 +617,12 @@ public struct AcaiaFlowEstimator: Sendable {
         }
         guard den > 1e-6 else { return latestFlowMlS }
         var slope = num / den
-        if abs(slope) < 0.05 { slope = 0 }
+        // 出液流速非负：取走容器/放杯回液导致的负斜率不输出为负流速
+        if slope < 0 || abs(slope) < 0.05 { slope = 0 }
         let alpha = 0.5
         let next = ema.map { $0 + alpha * (slope - $0) } ?? slope
-        ema = next
-        latestFlowMlS = next
-        return next
+        ema = max(0, next)
+        latestFlowMlS = max(0, next)
+        return latestFlowMlS
     }
 }

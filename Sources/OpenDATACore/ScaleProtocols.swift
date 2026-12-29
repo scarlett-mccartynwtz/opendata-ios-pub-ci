@@ -190,6 +190,8 @@ public enum DirectScaleClassifier {
         if Moto80Protocol.isMotto80Name(name) || n.contains("motto80") || n.hasPrefix("bgm_") || n.hasPrefix("milo") {
             return isBookooScaleService ? .bookoo : nil
         }
+        // Acaia 专属 GATT 服务 0x1820 兜底：用户在官方 App 改过自定义蓝牙名（不含型号前缀）时仍可识别为 Acaia 直连秤
+        if services.contains(canonicalBLEUUID("1820")) { return .acaia }
         if n.contains("bookoo") { return .bookoo }
         if isBookooScaleService { return .bookoo }
 

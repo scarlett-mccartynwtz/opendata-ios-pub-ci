@@ -176,7 +176,7 @@ public struct BrewProfile: Codable, Hashable, Identifiable, Sendable {
         }
         var total = 0.0
         for (index, s) in stages.enumerated() {
-            total += Double(s.duration) + (index == stages.count - 1 ? 0 : Double(s.waitAfter))
+            total += s.timelineDurationS + (index == stages.count - 1 ? 0 : Double(s.waitAfter))
         }
         return total
     }
@@ -203,7 +203,7 @@ public struct BrewProfile: Codable, Hashable, Identifiable, Sendable {
         }
         var cursor = 0.0
         for (index, s) in stages.enumerated() {
-            let pumpEnd = cursor + Double(s.duration)
+            let pumpEnd = cursor + s.timelineDurationS
             if t < pumpEnd {
                 return (s.priority == .pressure ? s.pressure : 0,
                         s.priority == .flow ? s.flow : 0, true)
