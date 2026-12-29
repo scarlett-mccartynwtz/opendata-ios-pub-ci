@@ -2036,6 +2036,7 @@ final class MachineManager: ObservableObject {
         litaFreeSessionLive = false
         litaSessionIdleStopTicks = 0
         litaIdleFirstShotClockS = nil
+        litaIdleWatchdog.reset()
         // 自由会话目标先尝试清零（只写 1419 不是 toggle，不会启动待机泵）
         try? await writeBlock(WDG.regFreeVarTargetBase, values: [0, 0])
         var st: MachineRunStatus = .unknown
@@ -2043,19 +2044,24 @@ final class MachineManager: ObservableObject {
             if let s = try? await refreshStatusNow(), s != .unknown { st = s; break }
         }
         if st == .profile || st == .manual || st == .freeVariable {
-            log("LITA 回滚：确认机身仍在 \(st.label)，发送对症停止线圈")
-            try? await stopLITARunningPass(initialStatus: st)
-            if (try? await litaIsBrewRunningSafe()) == true {
-                log("LITA 回滚停泵未确认，触发全局安全停泵升级")
-                if let cb = onDualLimitSafetyStop { cb("LITA 手滑/手动回滚停泵未确认，请立即按机身停止键") }
+            let coil = LITAStopSelector.primaryStopCoil(status: st, lastChannel: litaLastPumpChannel, freeLive: false)
+            log("LITA 回滚：确认机身仍在 \(st.label)，经泵活实据通道 \(coil) 执行安全停止（不碰 154）")
+            do {
+                try await stopLITAChannelUntilPumpStill(preferredCoil: coil, allowInitialPulse: true)
+            } catch {
+                log("LITA 回滚停泵异常（内部已触发安全升级）：\(error.localizedDescription)")
             }
         } else if st == .unknown {
             log("LITA 回滚警告：机身状态读取失败，未发送任何 toggle 脉冲；若正在出水请立即按机身停止键")
+            onDualLimitSafetyStop?("LITA 启动回滚时无法读取机身状态，请立即确认并按机身停止键！")
         } else if shotClockAdvanced {
-            // 状态位读成待机但启动期间机内计时器 1405 已确认走动（自由会话线圈位缺失的固件）：补发一次 157 短脉冲退出自由模式
-            log("LITA 回滚：状态位报待机但 1405 计时器已走时，补发一次 157 短脉冲退出自由会话")
-            try? await pulseCoil(WDG.coilFreeVarToggle, overrideHoldMs: LITAControlPolicy.litaFirstPulseHoldMs)
-            try? await Task.sleep(nanoseconds: 250_000_000)
+            // 状态位报待机但 1405 计时器已确认走时：经 157 实据停止（先归零 1419，脉冲后复查 1405/1411，不盲发多余 toggle）
+            log("LITA 回滚：状态位报待机但 1405 计时器已走时，用 157 安全通道复核停泵")
+            do {
+                try await stopLITAChannelUntilPumpStill(preferredCoil: WDG.coilFreeVarToggle, allowInitialPulse: true)
+            } catch {
+                log("LITA 回滚 157 复核停泵异常：\(error.localizedDescription)")
+            }
         } else {
             log("LITA 回滚确认：机身处于待机（\(st.label)），未发送任何启停脉冲")
         }
