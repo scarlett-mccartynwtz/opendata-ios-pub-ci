@@ -461,17 +461,28 @@ struct StudioStageStepperView: View {
         let dark = scheme == .dark
         let dotColor = dark ? Color.white : Color.black
 
-        TimelineView(.periodic(from: .now, by: 0.07)) { context in
-            Canvas { ctx, size in
-                let shimmer = CGFloat(context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.4)) / 1.4
-                let dots = computeDots(canvasW: size.width, canvasH: size.height, shimmer: shimmer, dark: dark)
-                for d in dots {
-                    let rect = CGRect(x: d.cx - d.radius, y: d.cy - d.radius, width: 2 * d.radius, height: 2 * d.radius)
-                    ctx.fill(Path(ellipseIn: rect), with: .color(dotColor.opacity(d.alpha)))
+        Group {
+            if phase == .running {
+                TimelineView(.periodic(from: .now, by: 0.08)) { context in
+                    dotCanvas(dotColor: dotColor, dark: dark, clock: context.date.timeIntervalSinceReferenceDate)
                 }
+            } else {
+                // 待机/完成态点阵静止，关闭 14Hz TimelineView 定时空刷，避免抢占主线程与滚动帧预算
+                dotCanvas(dotColor: dotColor, dark: dark, clock: 0)
             }
         }
         .frame(width: max(10, cappedW), height: naturalH)
+    }
+
+    private func dotCanvas(dotColor: Color, dark: Bool, clock: TimeInterval) -> some View {
+        Canvas { ctx, size in
+            let shimmer = phase == .running ? CGFloat(clock.truncatingRemainder(dividingBy: 1.4)) / 1.4 : 0
+            let dots = computeDots(canvasW: size.width, canvasH: size.height, shimmer: shimmer, dark: dark)
+            for d in dots {
+                let rect = CGRect(x: d.cx - d.radius, y: d.cy - d.radius, width: 2 * d.radius, height: 2 * d.radius)
+                ctx.fill(Path(ellipseIn: rect), with: .color(dotColor.opacity(d.alpha)))
+            }
+        }
     }
 }
 

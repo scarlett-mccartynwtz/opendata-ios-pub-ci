@@ -155,6 +155,16 @@ extension AppModel {
         return count
     }
 
+    /// 单次遍历历史记录生成使用次数表，避免列表渲染与排序时对每个曲线重复全扫 shots
+    func profileUsageCountMap() -> [UUID: Int] {
+        var map: [UUID: Int] = [:]
+        map.reserveCapacity(64)
+        for s in shots {
+            map[s.profileId, default: 0] += 1
+        }
+        return map
+    }
+
     /// Parses an AI/MCP curve JSON dictionary into a validated BrewProfile, preserving unchanged fields if replacing.
     func parseCurveDictionary(_ dict: [String: Any]) throws -> BrewProfile {
         let root: [String: Any]

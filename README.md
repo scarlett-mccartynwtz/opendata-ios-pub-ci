@@ -1,5 +1,14 @@
 # OpenDATA 温豆季联合版（v0.10.6）
 
+
+## v0.10.7 曲线页与设置曲线流畅度专项优化（纯内部性能，界面与功能不变）
+
+- 根除空闲广播风暴：`tickAutoFlushStateMachine` 原先每 0.2s 无条件对 `@Published autoFlushCountdownRemaining` 赋 `nil`（同值赋值也发 `objectWillChange`），导致订阅 `model` 的曲线列表、详情页、曲线编辑器每秒整页空重绘 5 次；现改为判等写入并将判定节流至 0.5s，空闲广播降为 0。
+- 视图订阅与宿主隔离：`RootView` 的页面容器抽成 `Equatable` 的 `RootPageContent`，编辑器弹窗 `ProfileEditorView` 及曲线列表/详情页取消对 `machine` 遥测的 `@EnvironmentObject` 订阅（改由 `model.machine` 按需读取），机器轮询与直连秤 10–20Hz 刷新不再触发曲线页重建。
+- 曲线编辑器渲染隔离：外层卡片列表改为 `LazyVStack`；`StageEditorCard` 实现 `Equatable` 并挂 `.equatable()`（拖动第 N 段只重算该卡片，不再重算全部 12 段）；删除卡片级滚动中触发数据写入的 `.onAppear`（仍由视图级 `normalizeDraftForPressureOnlyIfNeeded` 统一保证单泵压力主控归一）；批量限流/限压滑杆拆为独立局部 `@State` 组件，拖动时仅重绘自身、点按钮才写回 draft。
+- 曲线列表计算降耗：使用次数改为单次扫描生成 `[UUID: Int]` 字典（替代每行与每次排序比较的 `shots.filter` 全扫），最近使用与自定义排序预建索引表，body 内 `filteredProfiles` 只算一次；分享临时文件内存缓存命中去掉每次磁盘 `fileExists` 系统调用。
+- 点阵动画空闲停表：`StudioStageStepperView` 在非萃取（`.idle` / `.completed`）时渲染静态点阵，关闭 14Hz `TimelineView` 空转（画面像素不变，仅 `running` 时驱动水波动画）。
+
 ## v0.10.6 更新要点
 1. **机身停机 / App 停机同步**：去掉管路残压作为“正在萃取”的判定，解除 `freeSessionLocked` 自锁与残压门槛卡死；手滑/托管/曲线运行中提高机身状态线圈轮询优先级；机身实体键停泵、机身到量自停或 App 停机后，App 在连续 2 拍确认机身非运行态后立即停止计时、结束曲线并归档（切维度/接管过渡期间保持会话连续不闪屏）。LITA 自由会话结合 1405 计时器确认停泵后 2 拍退出。
 2. **变流流量参考改用电子秤流速**：变流卡实测流量、滑轨实测参考标记、流速读数与曲线流量线统一优先使用电子秤出液流速（直连秤用秤流速，桥接秤用桥接流速寄存器/秤重差分；秤在但不新鲜显示 0，不用机器泵流量冒充；完全无秤才回退机器估算）。限流保护回路内部反馈保持经整定的泵流量估算以防预浸吸水段积分超压。

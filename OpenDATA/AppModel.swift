@@ -91,6 +91,7 @@ final class AppModel: ObservableObject {
     private var autoFlushWasBrewing = false
     private var autoFlushBrewStartAt: Date? = nil
     private var autoFlushSuppressUntilIdle = false
+    private var lastAutoFlushEvalAt: Date = .distantPast
     private var isPerformingAutoFlush = false
     private var autoFlushTask: Task<Void, Never>? = nil
     private var trackerStopInFlight = false
@@ -377,8 +378,8 @@ final class AppModel: ObservableObject {
 
     /// 带内存缓存的曲线分享临时文件 URL（避免在 SwiftUI body 求值时每次重绘都重写磁盘）
     func cachedProfileShareURL(_ profile: BrewProfile) -> URL? {
-        if let hit = profileShareURLCache[profile.id], hit.updatedAt == profile.updatedAt,
-           FileManager.default.fileExists(atPath: hit.url.path) {
+        // 命中本会话内存缓存直接复用，避免列表 body 每次重算都对每行执行 FileManager.fileExists 磁盘系统调用
+        if let hit = profileShareURLCache[profile.id], hit.updatedAt == profile.updatedAt {
             return hit.url
         }
         guard let url = profileFileURL(profile) else { return nil }
@@ -749,7 +750,7 @@ final class AppModel: ObservableObject {
         let clPhase = closedLoop.phase
         if clPhase == .extracting || clPhase == .taring {
             if trackerActive { trackerActive = false }
-            if clPhase == .extracting { liveCurveSamples = closedLoop.liveSamples }
+            if clPhase == .extracting, liveCurveSamples != closedLoop.liveSamples { liveCurveSamples = closedLoop.liveSamples }
             return
         }
 
@@ -985,15 +986,27 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func setAutoFlushCountdown(_ value: Int?) {
+        // @Published 赋相同值也会发 objectWillChange；必须判等后再写，避免空闲时每 0.2s 触发全 App 重绘
+        if autoFlushCountdownRemaining != value {
+            autoFlushCountdownRemaining = value
+        }
+    }
+
     func cancelAutoFlushCountdown() {
         autoFlushDeadline = nil
-        autoFlushCountdownRemaining = nil
+        setAutoFlushCountdown(nil)
     }
 
     private func tickAutoFlushStateMachine() {
+        // 倒计时显示精度为整秒，内部判定降到每 0.5s 一次即可；配合判等写入保证空闲时 0 次无效广播
+        let now = Date()
+        guard now.timeIntervalSince(lastAutoFlushEvalAt) >= 0.5 else { return }
+        lastAutoFlushEvalAt = now
+
         guard settings.autoFlushEnabled, machine.isConnected, machine.isReady, !machine.isMockMode else {
             autoFlushDeadline = nil
-            autoFlushCountdownRemaining = nil
+            setAutoFlushCountdown(nil)
             autoFlushWasBrewing = false
             autoFlushBrewStartAt = nil
             autoFlushSuppressUntilIdle = false
@@ -1004,40 +1017,40 @@ final class AppModel: ObservableObject {
         if st == .profile || st == .manual || st == .freeVariable {
             if closedLoop.phase == .extracting || closedLoop.phase == .taring { autoFlushSuppressUntilIdle = true }
             autoFlushDeadline = nil
-            autoFlushCountdownRemaining = nil
+            setAutoFlushCountdown(nil)
             if !autoFlushWasBrewing {
                 autoFlushWasBrewing = true
                 autoFlushBrewStartAt = Date()
             }
         } else if st == .idle {
             if autoFlushWasBrewing {
-                let dur = Date().timeIntervalSince(autoFlushBrewStartAt ?? Date())
+                let dur = now.timeIntervalSince(autoFlushBrewStartAt ?? now)
                 autoFlushWasBrewing = false
                 autoFlushBrewStartAt = nil
                 let canTrigger = !autoFlushSuppressUntilIdle && dur >= 5.0 && machine.effectiveErrorCode == 0 && closedLoop.phase != .extracting
                 autoFlushSuppressUntilIdle = false
                 if canTrigger {
                     let delay = min(15, max(3, settings.autoFlushDelayS))
-                    autoFlushDeadline = Date().addingTimeInterval(Double(delay))
-                    autoFlushCountdownRemaining = delay
+                    autoFlushDeadline = now.addingTimeInterval(Double(delay))
+                    setAutoFlushCountdown(delay)
                 }
             } else if let deadline = autoFlushDeadline {
                 if machine.effectiveErrorCode != 0 || closedLoop.phase == .extracting {
                     cancelAutoFlushCountdown()
                     return
                 }
-                let rem = Int(ceil(deadline.timeIntervalSinceNow))
+                let rem = Int(ceil(deadline.timeIntervalSince(now)))
                 if rem <= 0 {
                     cancelAutoFlushCountdown()
                     startAutoFlushNow()
                 } else {
-                    autoFlushCountdownRemaining = rem
+                    setAutoFlushCountdown(rem)
                 }
             }
         } else {
             // .cleaning / .waterFlow / .unknown 期间不自动冲水
             autoFlushDeadline = nil
-            autoFlushCountdownRemaining = nil
+            setAutoFlushCountdown(nil)
             autoFlushWasBrewing = false
             autoFlushBrewStartAt = nil
         }

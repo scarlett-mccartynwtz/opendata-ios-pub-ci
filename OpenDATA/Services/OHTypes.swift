@@ -20,7 +20,7 @@ struct InboxProposal: Identifiable, Codable, Hashable {
     var reviewTags: [String] = []
 }
 
-struct EditorLaunch: Identifiable {
+struct EditorLaunch: Identifiable, Equatable {
     var id: UUID = UUID()
     var profile: BrewProfile
     var sourceProposalID: UUID? = nil

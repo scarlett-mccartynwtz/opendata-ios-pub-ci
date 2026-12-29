@@ -129,18 +129,23 @@ struct CurvesView: View {
         switch sortMode {
         case .recent:
             let order = model.settings.recentProfileIDs
+            var rank: [String: Int] = [:]
+            rank.reserveCapacity(order.count)
+            for (i, id) in order.enumerated() where rank[id] == nil { rank[id] = i }
             list.sort { a, b in
-                let ia = order.firstIndex(of: a.id.uuidString) ?? 999
-                let ib = order.firstIndex(of: b.id.uuidString) ?? 999
+                let ia = rank[a.id.uuidString] ?? 999
+                let ib = rank[b.id.uuidString] ?? 999
                 return ia == ib ? a.updatedAt > b.updatedAt : ia < ib
             }
         case .name:
             list.sort { $0.name.localizedCompare($1.name) == .orderedAscending }
         case .usage:
-            list.sort { model.profileUsageCount($0.id) > model.profileUsageCount($1.id) }
+            let counts = model.profileUsageCountMap()
+            list.sort { (counts[$0.id] ?? 0) > (counts[$1.id] ?? 0) }
         case .custom:
             let userIDs = Set(model.userProfiles.map { $0.id })
-            let orderedUser = model.userProfiles.compactMap { u in list.first(where: { $0.id == u.id }) ?? u }
+            let byID = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            let orderedUser = model.userProfiles.map { byID[$0.id] ?? $0 }
             let rest = list.filter { !userIDs.contains($0.id) }
             list = orderedUser + rest
         }
@@ -149,6 +154,8 @@ struct CurvesView: View {
 
     var body: some View {
         NavigationStack {
+            let rows = filteredProfiles
+            let usageCounts = model.profileUsageCountMap()
             VStack(spacing: 0) {
                 VStack(spacing: 0) {
                     searchToolsRow
@@ -162,13 +169,13 @@ struct CurvesView: View {
                             columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: listWidth >= 980 ? 3 : 2),
                             spacing: 8
                         ) {
-                            if filteredProfiles.isEmpty {
+                            if rows.isEmpty {
                                 Text("没有符合条件的曲线")
                                     .font(.subheadline).foregroundColor(Theme.studioMuted(scheme))
                                     .padding(.vertical, 40)
                             } else {
-                                ForEach(filteredProfiles) { p in
-                                    NavigationLink(value: p.id) { curveRow(p) }
+                                ForEach(rows) { p in
+                                    NavigationLink(value: p.id) { curveRow(p, usageCount: usageCounts[p.id] ?? 0) }
                                         .buttonStyle(.plain)
                                 }
                             }
@@ -176,13 +183,13 @@ struct CurvesView: View {
                         .padding(EdgeInsets(top: 4, leading: 16, bottom: 24, trailing: 16))
                     } else {
                         LazyVStack(spacing: 4) {
-                            if filteredProfiles.isEmpty {
+                            if rows.isEmpty {
                                 Text("没有符合条件的曲线")
                                     .font(.subheadline).foregroundColor(Theme.studioMuted(scheme))
                                     .padding(.vertical, 40).frame(maxWidth: .infinity)
                             } else {
-                                ForEach(filteredProfiles) { p in
-                                    NavigationLink(value: p.id) { curveRow(p) }
+                                ForEach(rows) { p in
+                                    NavigationLink(value: p.id) { curveRow(p, usageCount: usageCounts[p.id] ?? 0) }
                                         .buttonStyle(.plain)
                                 }
                             }
@@ -345,8 +352,8 @@ struct CurvesView: View {
     }
 
     // MARK: Studio list row (cover 50x50 left + marginEnd 12, words weight 1, chevron 16 right)
-    private func curveRow(_ p: BrewProfile) -> some View {
-        let usage = model.profileUsageCount(p.id)
+    private func curveRow(_ p: BrewProfile, usageCount: Int? = nil) -> some View {
+        let usage = usageCount ?? model.profileUsageCount(p.id)
         let cs = curveCoverStyle(p, model: model)
         return HStack(alignment: .center, spacing: 0) {
             MorandiCoverBadgeView(color: cs.0, tag: cs.1, count: "\(max(p.stages.count, 1))", cornerRadius: 12, size: 50)
@@ -441,7 +448,7 @@ struct CurveDetailView: View {
     let profile: BrewProfile
 
     @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var machine: MachineManager
+    private var machine: MachineManager { model.machine }
     @Environment(\.colorScheme) private var scheme
     @State private var planExpanded = false
     @State private var showBindConfirm = false
@@ -542,6 +549,7 @@ struct CurveDetailView: View {
 
                     // Real time-axis target curve preview (matches live workbench style)
                     ProfileTargetTimelineCard(profile: p, focusMetric: $previewFocus, pressureOnly: !machine.capabilities.supportsFlowControl)
+                        .equatable()
                         .padding(.top, 14)
                         .padding(.bottom, 16)
 
@@ -757,11 +765,15 @@ struct CurveDetailView: View {
     }
 }
 
-struct ProfileEditorView: View {
+struct ProfileEditorView: View, Equatable {
     var launch: EditorLaunch
 
+    static func == (lhs: ProfileEditorView, rhs: ProfileEditorView) -> Bool {
+        lhs.launch == rhs.launch
+    }
+
     @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var machine: MachineManager
+    private var machine: MachineManager { model.machine }
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
 
@@ -769,8 +781,6 @@ struct ProfileEditorView: View {
     @State private var saved = false
     @State private var saveErrors: [String] = []
     @State private var uploadStatus = ""
-    @State private var batchFlowLimit: Double = 3.0
-    @State private var batchPressureLimit: Double = 9.0
 
     init(launch: EditorLaunch) {
         self.launch = launch
@@ -799,6 +809,7 @@ struct ProfileEditorView: View {
         let planForNote: CurveExecutionPlan = supportsFlow ? draftExecPlan : .nativeSingle
         return VStack(alignment: .leading, spacing: 8) {
             ProfileTargetTimelineCard(profile: pressurePreviewDraft, focusMetric: .constant(focus), pressureOnly: !supportsFlow)
+                    .equatable()
             Text(supportsFlow
                  ? "虚线为主目标，短点线为限幅上限。每段两个滑块都可调：非主控值 > 0 即设为该段限幅，保持 0 为不限。"
                  : "虚线为压力目标曲线。单泵机型只保留压力主控，按段调整压力（bar）与运行时间。")
@@ -825,7 +836,7 @@ struct ProfileEditorView: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 14) {
+            LazyVStack(spacing: 14) {
                 if launch.sourceProposalID != nil && !saved {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "hand.raised.fill").foregroundColor(accent.accent)
@@ -919,30 +930,20 @@ struct ProfileEditorView: View {
                         .font(.caption.bold()).buttonStyle(.bordered).controlSize(.small).tint(accent.accent)
                         .disabled(!machine.capabilities.supportsFlowControl)
                     }
-                    HStack(spacing: 8) {
-                        Text("限流").font(.caption.bold()).frame(width: 26, alignment: .leading)
-                        Slider(value: $batchFlowLimit, in: 0...ProfileCompiler.defaultMaxFlowMlS, step: 0.1).tint(Theme.pressureBlue)
-                        Text(String(format: "%.1f", batchFlowLimit)).font(.caption.monospacedDigit()).frame(width: 26)
-                        Button("到压力段") {
+                    BatchLimitSlidersEditor(
+                        onApplyFlow: { val in
                             for i in draft.stages.indices where draft.stages[i].priority == .pressure {
-                                draft.stages[i].flow = (batchFlowLimit * 10).rounded() / 10.0
+                                draft.stages[i].flow = (val * 10).rounded() / 10.0
                             }
                             saved = false
-                        }
-                        .font(.caption.bold()).buttonStyle(.bordered).controlSize(.small)
-                    }
-                    HStack(spacing: 8) {
-                        Text("限压").font(.caption.bold()).frame(width: 26, alignment: .leading)
-                        Slider(value: $batchPressureLimit, in: 0...10.0, step: 0.1).tint(Color.orange)
-                        Text(String(format: "%.1f", batchPressureLimit)).font(.caption.monospacedDigit()).frame(width: 26)
-                        Button("到流量段") {
+                        },
+                        onApplyPressure: { val in
                             for i in draft.stages.indices where draft.stages[i].priority == .flow {
-                                draft.stages[i].pressure = (batchPressureLimit * 10).rounded() / 10.0
+                                draft.stages[i].pressure = (val * 10).rounded() / 10.0
                             }
                             saved = false
                         }
-                        .font(.caption.bold()).buttonStyle(.bordered).controlSize(.small)
-                    }
+                    )
                     Text("「到压力段」把所有压力主控段的流量上限设为左值（0 为清除限流），「到流量段」同理设压力上限；切换主控方向会保留另一维度数值并自动补默认主目标。统一为单一主控方向后限幅才会由 App 托管执行。")
                         .font(.caption2).foregroundStyle(Theme.adaptiveMuted).fixedSize(horizontal: false, vertical: true)
                 }
@@ -970,6 +971,7 @@ struct ProfileEditorView: View {
                                     pressureOnly: !machine.capabilities.supportsFlowControl, accent: accent,
                                     onMove: { dir in moveStage(at: idx, by: dir) },
                                     onDelete: { removeStage(at: idx) })
+                        .equatable()
                 }
 
                 Button { addStage() } label: {
@@ -1095,13 +1097,23 @@ struct ProfileEditorView: View {
     }
 }
 
-private struct StageEditorCard: View {
+private struct StageEditorCard: View, Equatable {
     @Binding var stage: BrewStage
     var index: Int
     var total: Int
     var maxPressure: Double
     var pressureOnly: Bool = false
     var accent: OHThemeKey
+
+    /// 仅比较决定卡片外观与数值的属性；闭包捕获的是稳定下标与 State 存储引用，无需触发整卡重绘
+    static func == (lhs: StageEditorCard, rhs: StageEditorCard) -> Bool {
+        lhs.stage == rhs.stage
+            && lhs.index == rhs.index
+            && lhs.total == rhs.total
+            && lhs.maxPressure == rhs.maxPressure
+            && lhs.pressureOnly == rhs.pressureOnly
+            && lhs.accent == rhs.accent
+    }
     var onMove: (Int) -> Void
     var onDelete: () -> Void
 
@@ -1238,9 +1250,7 @@ private struct StageEditorCard: View {
             }
         }
         .cardStyle()
-        .onAppear {
-            if pressureOnly && stage.priority != .pressure { stage.priority = .pressure }
-        }
+
     }
 }
 
@@ -1295,10 +1305,16 @@ struct ProposalInboxView: View {
 }
 
 // MARK: - Real target curve preview on time axis (used by curve detail & editor)
-struct ProfileTargetTimelineCard: View {
+struct ProfileTargetTimelineCard: View, Equatable {
     var profile: BrewProfile
     @Binding var focusMetric: CurveMetric
     var pressureOnly: Bool = false
+
+    static func == (lhs: ProfileTargetTimelineCard, rhs: ProfileTargetTimelineCard) -> Bool {
+        lhs.profile == rhs.profile
+            && lhs.pressureOnly == rhs.pressureOnly
+            && lhs.focusMetric.wrappedValue == rhs.focusMetric.wrappedValue
+    }
     @Environment(\.colorScheme) private var scheme
 
     private var effectiveProfile: BrewProfile {
@@ -1440,5 +1456,36 @@ private struct UserProfileOrderSheet: View {
         guard target >= 0 && target < model.userProfiles.count else { return }
         let item = model.userProfiles.remove(at: idx)
         model.userProfiles.insert(item, at: target)
+    }
+}
+
+/// 批量限流/限压滑杆独立持有临时输入状态：
+/// 拖动滑杆时只重绘本小组件，不再触发整个曲线编辑器、12 张阶段卡与预览曲线图每帧重建；
+/// 只有点“到压力段 / 到流量段”按钮时才一次性写入 draft（与原交互完全一致）。
+private struct BatchLimitSlidersEditor: View {
+    let onApplyFlow: (Double) -> Void
+    let onApplyPressure: (Double) -> Void
+
+    @State private var batchFlowLimit: Double = 3.0
+    @State private var batchPressureLimit: Double = 9.0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("限流").font(.caption.bold()).frame(width: 26, alignment: .leading)
+                Slider(value: $batchFlowLimit, in: 0...ProfileCompiler.defaultMaxFlowMlS, step: 0.1).tint(Theme.pressureBlue)
+                Text(String(format: "%.1f", batchFlowLimit)).font(.caption.monospacedDigit()).frame(width: 26)
+                Button("到压力段") { onApplyFlow(batchFlowLimit) }
+                    .font(.caption.bold()).buttonStyle(.bordered).controlSize(.small)
+            }
+            HStack(spacing: 8) {
+                Text("限压").font(.caption.bold()).frame(width: 26, alignment: .leading)
+                Slider(value: $batchPressureLimit, in: 0...10.0, step: 0.1).tint(Color.orange)
+                Text(String(format: "%.1f", batchPressureLimit)).font(.caption.monospacedDigit()).frame(width: 26)
+                Button("到流量段") { onApplyPressure(batchPressureLimit) }
+                    .font(.caption.bold()).buttonStyle(.bordered).controlSize(.small)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

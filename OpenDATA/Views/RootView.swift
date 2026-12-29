@@ -169,7 +169,7 @@ struct RootView: View {
             .padding(.top, 52)
         }
         .sheet(isPresented: $model.isAIChatPresented) { AIChatView() }
-        .sheet(item: $model.editorLaunch) { launch in NavigationStack { ProfileEditorView(launch: launch) } }
+        .sheet(item: $model.editorLaunch) { launch in NavigationStack { ProfileEditorView(launch: launch).equatable() } }
         .sheet(item: $model.beanFormDraft) { bean in BeanFormSheet(initialBean: bean) }
         .sheet(item: $model.reviewDraftLaunch) { launch in ReviewDraftSheet(launch: launch) }
         .sheet(isPresented: $model.inboxSheetPresented) { NavigationStack { ProposalInboxView() } }
@@ -219,22 +219,13 @@ struct RootView: View {
         }
     }
 
-    @ViewBuilder
     private var pageContent: some View {
-        if model.isExtractionVisible {
-            ExtractionRunningView()
-                .id(model.extractionSessionID)
-        } else {
-            switch destination {
-            case .home: HomeView(onSelectTab: { destination = $0 })
-            case .curves: CurvesView()
-            case .history: HistoryView()
-            case .beans: BeansView()
-            case .scale: ScaleView()
-            case .grinder: GrinderView()
-            case .settings: SettingsView()
-            }
-        }
+        RootPageContent(
+            destination: $destination,
+            isExtractionVisible: model.isExtractionVisible,
+            extractionSessionID: model.extractionSessionID
+        )
+        .equatable()
     }
 
     // MARK: TaskNavigationMode.RAIL (TaskPageFrame.kt + TaskNavigationView STUDIO rail)
@@ -903,5 +894,36 @@ struct OnboardingView: View {
             .padding(20)
         }
         .background(Theme.studioPage(scheme))
+    }
+}
+
+/// 仅关心目标页面与萃取大屏可见性的稳定宿主：
+/// RootView 因机器遥测 / 直连秤高频刷新 body 时，只要导航与萃取会话未变就跳过整棵页面子树重算。
+private struct RootPageContent: View, Equatable {
+    @Binding var destination: OHDest
+    let isExtractionVisible: Bool
+    let extractionSessionID: UUID
+
+    static func == (lhs: RootPageContent, rhs: RootPageContent) -> Bool {
+        lhs.destination == rhs.destination
+            && lhs.isExtractionVisible == rhs.isExtractionVisible
+            && lhs.extractionSessionID == rhs.extractionSessionID
+    }
+
+    var body: some View {
+        if isExtractionVisible {
+            ExtractionRunningView()
+                .id(extractionSessionID)
+        } else {
+            switch destination {
+            case .home: HomeView(onSelectTab: { destination = $0 })
+            case .curves: CurvesView()
+            case .history: HistoryView()
+            case .beans: BeansView()
+            case .scale: ScaleView()
+            case .grinder: GrinderView()
+            case .settings: SettingsView()
+            }
+        }
     }
 }
