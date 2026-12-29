@@ -1197,7 +1197,8 @@ final class MachineManager: ObservableObject {
             }
             if readBack > 0 { config.brewTempTarget = readBack }
             guard readBack == tempC else {
-                throw ModbusProtocolError.verificationFailed("LITA 机身未确认冲泡温度设定 \(tempC)°C（实读回 \(readBack > 0 ? "\(readBack)" : "失败")°C，Open 显示已同步机身实读设定）")
+                let rbText = readBack > 0 ? "\(readBack)" : "读取失败"
+                throw ModbusProtocolError.verificationFailed("LITA 机身未确认冲泡温度设定 \(tempC)°C（实读回 \(rbText)°C，Open 显示已同步机身实读设定）")
             }
             config.brewTempTarget = tempC
             log("LITA 冲泡目标温度 FC10 写入并回读确认 \(tempC)°C")
@@ -1273,7 +1274,8 @@ final class MachineManager: ObservableObject {
             }
             if readBack > 0 { config.steamTempTarget = readBack }
             guard readBack == tempC else {
-                throw ModbusProtocolError.verificationFailed("LITA 机身未确认蒸汽温度设定 \(tempC)°C（实读回 \(readBack > 0 ? "\(readBack)" : "失败")°C，已按机身实读同步）")
+                let rbText = readBack > 0 ? "\(readBack)" : "读取失败"
+                throw ModbusProtocolError.verificationFailed("LITA 机身未确认蒸汽温度设定 \(tempC)°C（实读回 \(rbText)°C，已按机身实读同步）")
             }
             config.steamTempTarget = tempC
             log("LITA 蒸汽目标温度 FC10 写入并回读确认 \(tempC)°C")

@@ -42,7 +42,8 @@ public enum LITAControlPolicy {
     /// LITA 状态线圈读取顺序：mode 2 分段读（182+7 与 193+8 独立 8 线圈块）恒排第一。
     /// 固件 22419 实测单帧 182+24 跨块读第二字节 B=00 看不到 coil 193（自由会话状态位），官方与 Exact Extract 均固定分段读 193 起始的 8 位块。
     public static func litaStatusReadModeOrder(preferred: Int) -> [Int] {
-        let raw = [2, preferred, 1, 0]
+        let p = (0...2).contains(preferred) ? preferred : 2
+        let raw = [2, p, 1, 0]
         var out: [Int] = []
         for m in raw where !out.contains(m) { out.append(m) }
         return out
