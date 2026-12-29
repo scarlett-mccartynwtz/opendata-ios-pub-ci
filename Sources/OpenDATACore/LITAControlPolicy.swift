@@ -4,7 +4,7 @@ import Foundation
 /// 证据交叉核对（LitaLite 2026-05-26 LITA-BA 实测、GeeFlow LITA 正式支持提交、Wendougee-Lita-Patch 实测、官方经销商 Intelligent Disc Control 说明）：
 /// - 曲线与机身启停实测确认：Legacy 曲线写 2048 段表 + reg 87 = 2（流量变压）+ header[0]=1 + coil 150 按放启停；
 /// - 机身手动变压硬件：LITA 冲煮头顶部触摸拨盘 Intelligent Disc Control 即 Agile Ring（reg 28，固件 >=212），无需 App 即可在萃取中滑动调压力（BA 亦可调流量）；
-/// - 手动定压（M 档）：GeeFlow 与 LitaLite manual-M 实测一致使用 reg 17（秒×10）/ reg 19（bar×10）+ coil 154 启停（LitaLite 实测 reg19=90 对应稳压约 8.6–8.8 bar），停止再点 154（以实时状态为准）；
+/// - 手动定压（M 档，v0.10.9 修正）：LITA 上 coil 154 是绕过 brew_state_machine 压力闭环的裸 actuator_on(2) 动作（与手动反冲洗共用，exact-extract 固件逆向确认），在部分固件/阀态下只亮 186 手动状态位「有响应」而不增压出水；App 内定压改用已验证出水的单段恒压 Legacy 曲线 + coil 150 启动/停止，并由 App 按机内 1405 计时到点主动停泵（恒压曲线末段跑完机身仅进 hold 不自停）。机身 reg 17/19 保留给机身实体 M 键预设，App 定压不改写；
 /// - App 实时手滑（157/1419）：LitaLite 仅单独测过 157 与 1459 未走完整序列；GeeFlow 则正式声明 LITA BA 支持实时变压+变流、LITA BR 仅实时变压（同 15=4→1459→157→1419 序列）。故 LITA 滑轨开放但由 MachineManager 做 3 秒真机握手自测，失败自动安全复位；
 /// - LITA 液重计数安全红线：LitaLite 与 LitaPatch 均实测萃取中 1412/1415 重量寄存器恒为 0，机身按 g 停机不可靠；1411（mL）累加正常。故 LITA 曲线统一用水量模式停机，液重目标折算安全等效水量 mL 兜底，有电子秤时由 App 按秤重提前停。
 public enum LITAControlPolicy {
@@ -133,15 +133,22 @@ public enum LITAControlPolicy {
         return (Int((timeS * 10).rounded()), Int((pressureBar * 10).rounded()))
     }
 
-    /// LITA 手动定压：用单段压力优先曲线走已验证的 Legacy 槽位 + coil 150 开/停，不使用 LITA 上语义为「触发已存配方/raw valve」的 154 线圈。
+    /// LITA 手动定压：用单段压力优先曲线走已验证的 Legacy 槽位（2048）+ coil 150 开/停，不使用 LITA 上绕过压力闭环的 154 裸泵/反冲阀动作。
+    /// 注意：恒压曲线末段 duration 走完后机身进入 hold 保持态并不自停（停机条件是水量目标 finishValue 或 450s 硬顶），
+    /// 因此这里按秒数取整到 1–65s 保证段表时长准确，真正的「运行 timeS 秒后停机」由 App 侧 LITAManualTimerState 监督任务到点调 stopBrewing（coil 150）完成；
+    /// finishValue 只是机身 1411 泵水累计量的硬件保险丝（40–250mL），必须 >0 否则机身水量为 0 目标会拦截 150 启动。
     public static func manualPressureProfile(timeS: Double, pressureBar: Double, brewTempC: Int) -> BrewProfile {
-        let dur = min(litaMaxStageSeconds, max(3, Int(timeS.rounded())))
+        let dur = min(litaMaxStageSeconds, max(1, Int(timeS.rounded())))
         let p = min(12.0, max(0.5, pressureBar))
-        let vol = min(250.0, max(40.0, Double(Int((Double(dur) * 5.0).rounded(.up)))))
-        let st = BrewStage(label: "手动定压", duration: dur, priority: .pressure, pressure: p, flow: 0, waitAfter: 0)
+        // 段表 duration 下限取 5 秒以通过 ProfileCompiler 全局「整杯计划总时长需 ≥5s」校验（不改全局曲线校验规则）；
+        // LITA 恒压末段本来就不按 duration 自停，真实运行时长由 LITAManualTimerState 严格按用户选的 timeS（支持 1–4s）到点停泵。
+        let stageDur = max(5, dur)
+        // 机身 1411 泵水量硬件保险丝：短定时（≤4s）给 24mL 紧兜底（既不会提前切断正常萃取，又能在 App 失联时限制出水量），长定时夹紧到 250mL 上限。
+        let vol = min(250.0, max(20.0, Double(Int((Double(max(dur, 4)) * 6.0).rounded(.up)))))
+        let st = BrewStage(label: "手动定压", duration: stageDur, priority: .pressure, pressure: p, flow: 0, waitAfter: 0)
         var out = BrewProfile(name: String(format: "手动定压 %.1fbar", p), brewTempC: brewTempC,
                               finishKind: .volume, finishValue: vol, stages: [st])
-        out.notes = "单段定压曲线（机身原生执行，coil 150 停止）"
+        out.notes = "单段定压曲线（coil 150 启动，App 按机内计时到点经 coil 150 停泵）"
         return out
     }
 
@@ -206,6 +213,93 @@ public enum LITAControlPolicy {
             out[0].duration = max(out[0].duration, 5 - out.dropFirst().reduce(0) { $0 + $1.duration + $1.waitAfter } - out[0].waitAfter)
         }
         return out
+    }
+}
+
+/// LITA 手动定压计时监督动作（纯枚举，便于单测与状态机分支）。
+public enum LITAManualTimerAction: Equatable {
+    /// 继续观察。
+    case keepWaiting
+    /// 到达设定秒数，调用方应主动调 stopBrewing（走 150 停泵并做停机确认）。
+    case stopForTimeElapsed
+    /// 宽限期后仍无压力、无 1405 走时、无泵水增量的「假运行不出水」，调用方应主动停泵并提醒用户。
+    case stopForNoWater
+    /// 机身出现报警码（固件报警状态下泵不出水或异常），调用方应停泵并提醒。
+    case stopForFault(Int)
+    /// 机身已自行回到非萃取运行态（idle / cleaning / waterFlow），调用方只做收尾，绝不发送任何 toggle 脉冲。
+    case endedByMachine
+}
+
+/// LITA 手动定压（coil 150 单段恒压曲线）的计时停机与「有状态位但不出水」监督器（纯逻辑，跨平台可单测）。
+/// 设计依据（exact-extract ShotBackstop / STM32 brew_state_machine 逆向）：
+/// 1) 恒压曲线最后一段 duration 到期后机身进入 hold，直到水量/液重目标或 450s 才停 —— 所以按秒 M 档必须 App 主动到点停泵；
+/// 2) 状态线圈位（如 182/186）可能亮着但泵未建立压力 —— 用「压力 ≥0.4bar 或 1405 走时推进或 1411 水量增量 ≥1.5mL」作为真实泵活证据；
+/// 3) 1405 在新杯开始时会清零重计（如上杯残留 41.7s 跌到 0.2s）—— 检测回落自动重置计时起点；
+/// 4) 墙钟到点兜底保证即便 1405 在部分固件冻结不走，也不会超过用户设定秒数无限运行。
+public struct LITAManualTimerState {
+    public private(set) var originRawElapsed: Double? = nil
+    public private(set) var machineElapsedS: Double = 0
+    public private(set) var sawClockProgress = false
+    public private(set) var peakPressureBar: Double = 0
+    public private(set) var maxVolumeDeltaMl: Double = 0
+
+    public init() {}
+
+    public mutating func tick(
+        status: MachineRunStatus,
+        elapsedNow: Double?,
+        pressureBar: Double?,
+        volumeMl: Double?,
+        baseVolumeMl: Double?,
+        errorCode: Int?,
+        wallElapsedS: Double,
+        targetSeconds: Double,
+        noWaterGraceSeconds: Double = 4.0
+    ) -> LITAManualTimerAction {
+        if let err = errorCode, err != 0 {
+            return .stopForFault(err)
+        }
+
+        if let e = elapsedNow, e.isFinite {
+            if let orig = originRawElapsed {
+                if e < orig - 0.5 {
+                    // 机内计时器归零重开：重置起点与累计运行秒数
+                    originRawElapsed = e
+                    machineElapsedS = 0
+                } else {
+                    let delta = max(0, e - orig)
+                    if delta >= 0.15 { sawClockProgress = true }
+                    machineElapsedS = max(machineElapsedS, delta)
+                }
+            } else {
+                originRawElapsed = e
+            }
+        }
+
+        if let p = pressureBar, p.isFinite {
+            peakPressureBar = max(peakPressureBar, p)
+        }
+        if let v = volumeMl, let bv = baseVolumeMl, v.isFinite, bv.isFinite {
+            maxVolumeDeltaMl = max(maxVolumeDeltaMl, v - bv)
+        }
+
+        if status == .idle || status == .cleaning || status == .waterFlow {
+            return .endedByMachine
+        }
+
+        let pumpMoving = peakPressureBar >= 0.4 || sawClockProgress || maxVolumeDeltaMl >= 1.5
+        if !pumpMoving && wallElapsedS >= noWaterGraceSeconds {
+            return .stopForNoWater
+        }
+
+        let target = max(1.0, targetSeconds)
+        if sawClockProgress && machineElapsedS >= target - 0.05 {
+            return .stopForTimeElapsed
+        }
+        if wallElapsedS >= target {
+            return .stopForTimeElapsed
+        }
+        return .keepWaiting
     }
 }
 

@@ -110,11 +110,13 @@ struct SettingsView: View {
                     HStack { Text("水温容差（±°C）"); Spacer(); Stepper("\(String(format: "%.1f", model.settings.brewTempTolerance))", value: $model.settings.brewTempTolerance, in: 0.1...5, step: 0.1) }
                     HStack { Text("无秤液重曲线泵水量上限（mL）"); Spacer(); Stepper("\(Int(model.settings.volumeCeilingMl))", value: $model.settings.volumeCeilingMl, in: 60...200, step: 5) }
                     Toggle("萃取与手滑时屏幕常亮", isOn: $model.settings.keepScreenOnDuringBrew)
-                    Toggle("萃取后自动冲水降温", isOn: $model.settings.autoFlushEnabled)
-                    if model.settings.autoFlushEnabled {
-                        Stepper("冲水倒计时 \(model.settings.autoFlushDelayS) 秒", value: $model.settings.autoFlushDelayS, in: 3...15, step: 1)
-                        Text("单杯萃取结束回到待机后倒计时，按 4 秒 / 2.5 bar 低压冲水（结束后自动恢复机身 M 键原参数），可点屏幕顶部胶囊随时取消；连杯闭环与清洁后不会触发。")
-                            .font(.caption2).foregroundStyle(Theme.muted)
+                    if !machine.machineModel.isLita {
+                        Toggle("萃取后自动冲水降温", isOn: $model.settings.autoFlushEnabled)
+                        if model.settings.autoFlushEnabled {
+                            Stepper("冲水倒计时 \(model.settings.autoFlushDelayS) 秒", value: $model.settings.autoFlushDelayS, in: 3...15, step: 1)
+                            Text("单杯萃取结束回到待机后倒计时，按 4 秒 / 2.5 bar 低压冲水（结束后自动恢复机身 M 键原参数），可点屏幕顶部胶囊随时取消；连杯闭环与清洁后不会触发。")
+                                .font(.caption2).foregroundStyle(Theme.muted)
+                        }
                     }
 
                     Toggle("全速加热（关闭为脉冲加热）", isOn: Binding(

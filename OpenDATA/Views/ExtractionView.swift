@@ -3013,8 +3013,10 @@ struct ManualControlSheet: View {
             .padding(16)
             .background(Theme.studioPage(scheme).ignoresSafeArea())
             .onAppear {
-                manualSeconds = machine.config.manualBrewTimeS
-                manualBar = machine.config.manualBrewPressureBar
+                let ct = machine.config.manualBrewTimeS
+                manualSeconds = (1...60).contains(ct) ? ct : 4.0
+                let cp = machine.config.manualBrewPressureBar
+                manualBar = (0.5...12).contains(cp) ? cp : 9.0
                 if machine.isFreeSessionInteractive {
                     freeMode = (!machine.capabilities.supportsFlowControl && machine.freeSessionMode == .flow) ? .pressure : machine.freeSessionMode
                     freeTarget = freeMode == .pressure ? machine.freeTargetPressure : machine.freeTargetFlow

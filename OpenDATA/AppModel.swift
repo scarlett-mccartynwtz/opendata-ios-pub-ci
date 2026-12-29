@@ -209,6 +209,9 @@ final class AppModel: ObservableObject {
         machine.onDualLimitSafetyStop = { [weak self] reason in
             self?.requestSafetyAutoStop(reason: reason)
         }
+        machine.onNoticeMessage = { [weak self] msg in
+            self?.showToast(msg)
+        }
     }
 
     private func applySettingsToChildren() {
@@ -1054,7 +1057,7 @@ final class AppModel: ObservableObject {
         guard now.timeIntervalSince(lastAutoFlushEvalAt) >= 0.5 else { return }
         lastAutoFlushEvalAt = now
 
-        guard settings.autoFlushEnabled, machine.isConnected, machine.isReady, !machine.isMockMode else {
+        guard settings.autoFlushEnabled, machine.isConnected, machine.isReady, !machine.isMockMode, !machine.machineModel.isLita else {
             autoFlushDeadline = nil
             setAutoFlushCountdown(nil)
             autoFlushWasBrewing = false

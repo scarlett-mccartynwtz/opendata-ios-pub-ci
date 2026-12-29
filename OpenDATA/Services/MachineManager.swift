@@ -70,6 +70,13 @@ final class MachineManager: ObservableObject {
     private(set) var lastLITAStartDiagnostics: String = ""
     /// 最近一次在 LITA 上确认启动泵所用的线圈通道（150 曲线 / 154 M档手动 / 157 自由手滑），辅助停止选首发线圈。
     private var litaLastPumpChannel: Int = 150
+    /// LITA 手动定压（150 单段曲线）后台定时停机监督任务与代际令牌（防用户手动停止后迟到脉冲误重开泵）。
+    private var litaManualTimerTask: Task<Void, Never>? = nil
+    private var litaManualTimerGeneration: UInt64 = 0
+    /// 进入 LITA 自由手滑前机身模式寄存器 reg 15 的原值（自由模式会把 reg15 改成 4，停泵回待机后恢复，防残留自由模式影响实体键/M 档）。
+    private var litaReg15BeforeFreeSession: Int? = nil
+    /// 轻量非阻塞提示回调（由 AppModel 接到 showToast），用于定压空跑自动停泵等安全告知。
+    var onNoticeMessage: ((String) -> Void)? = nil
     /// 自由会话是否可用于滑轨实时交互（DATA-S 看 .freeVariable 状态；LITA 兼容报 .profile 但已握手成功的会话）。
     var isFreeSessionInteractive: Bool {
         if runStatus == .freeVariable { return true }
@@ -1225,51 +1232,40 @@ final class MachineManager: ObservableObject {
             return
         }
         if usesLITAStageProtocol {
-            // LITA 原生 M 档手动定压：FC10 写 reg 17（时间×10）/ reg 19（压力×10）并回读确认，点动 coil 154 启动；
-            // 不占用 2048 用户曲线槽；停止由按实时状态选线圈的 stopLITAStateAware 处理（154/150 自适应）。
-            guard let preset = LITAControlPolicy.manualPresetRegisters(timeS: timeS, pressureBar: pressureBar) else {
+            // LITA 定压 M 档（v0.10.9 根因修复）：
+            // 不再点 coil 154（LITA 上 154 是绕过 brew_state_machine 压力闭环的裸 actuator_on(2) 动作，与手动反冲洗共用，
+            // 在部分 LITA 固件/阀态下只点亮 186 手动状态位或响阀「有响应」，但不建立萃取压力不出水；旧逻辑看到 .manual 即误报成功）。
+            // 改走用户真机已验证能出水的单段压力优先 Legacy 曲线（2048 工作槽 + reg87=2 + coil 150），与曲线库启动同一条可靠通路；
+            // 并用 LITAManualTimerState 监督任务按机内 1405 计时在 timeS 秒到点主动停泵（恒压曲线末段到期机身只进 hold 不自停）。
+            // 同时不改写机身寄存器 17/19，把机身实体 M 键自身的时间/压力预设完整留给机身。
+            guard LITAControlPolicy.manualPresetRegisters(timeS: timeS, pressureBar: pressureBar) != nil else {
                 throw ModbusProtocolError.invalidArgument("LITA 手动定压参数需为 1–60 秒、0.5–12 bar")
             }
+            cancelLITAManualTimerSupervision()
             let cur = try await refreshStatusNow()
             guard cur == .idle else { throw ModbusProtocolError.deviceNotReady("机器当前为 \(cur.label)，不能启动手动定压") }
             try ensureBrewAllowedNow()
             guard config.brewBoilerEnabled else {
                 throw ModbusProtocolError.deviceNotReady("冲泡锅炉未开启，请先开启冲泡锅炉并等待水温达标")
             }
+            if let tel = try? await readTelemetryNow(), tel.errorCode != 0 {
+                throw ModbusProtocolError.deviceNotReady("LITA 机身当前报警码 \(tel.errorCode)（如缺水/传感告警），报警未清除时按启动只会清故障不出水；请先排除并清除机身报警后再启动。")
+            }
             litaFreeSessionLive = false
             litaSessionIdleStopTicks = 0
             litaIdleFirstShotClockS = nil
-            try await writeSingleFC10(WDG.regManualBrewTime, value: preset.timeRaw)
-            try await writeSingleFC10(WDG.regManualBrewPressure, value: preset.pressureRaw)
-            if let rt = try? await readSingleRegister(WDG.regManualBrewTime, timeout: 0.6),
-               let rp = try? await readSingleRegister(WDG.regManualBrewPressure, timeout: 0.6),
-               (rt != preset.timeRaw || rp != preset.pressureRaw) {
-                throw ModbusProtocolError.verificationFailed("LITA 手动定压参数回读不一致（时间 \(rt)、压力 \(rp)），已取消启动")
-            }
-            try await pulseCoil(WDG.coilManualToggle)
-            var confirmed = false
-            var sawManual = false
-            for i in 0..<13 {
-                if i > 0 { try? await Task.sleep(nanoseconds: 250_000_000) }
-                let st = try? await refreshStatusNow()
-                let t = (i % 2 == 0) ? (try? await readTelemetryNow()) : nil
-                if st == .manual { sawManual = true }
-                if sawManual || st == .profile || st == .freeVariable || (t?.pressureBar ?? 0) >= 0.5 || (t?.volumeMl ?? 0) >= 3 {
-                    confirmed = true
-                    break
-                }
-            }
-            guard confirmed else {
-                await rollbackLITAUnconfirmedStart(reason: "M档手动定压未确认出水")
-                throw ModbusProtocolError.deviceNotReady("LITA 手动定压指令已发送但未检测到泵水响应，已执行安全检查（未盲发第二次启停键）。若机身正在出水请按机身停止键。")
-            }
-            litaLastPumpChannel = WDG.coilManualToggle
+
+            let profile = LITAControlPolicy.manualPressureProfile(timeS: timeS, pressureBar: pressureBar, brewTempC: config.brewTempTarget)
+            log("LITA 手动定压改走已验证出水的 150 单段压力曲线通道（不点 154 裸动作，不改机身 reg17/19）：目标 \(String(format: "%.1f", pressureBar)) bar / \(String(format: "%.1f", timeS)) s")
+            try await startProfileBrew(profile)
+            litaLastPumpChannel = WDG.coilProfileToggle
             litaFreeSessionLive = false
             litaSessionIdleStopTicks = 0
             litaIdleFirstShotClockS = nil
             config.manualBrewTimeS = timeS
             config.manualBrewPressureBar = pressureBar
-            log("LITA 原生 M 档手动定压已启动：\(timeS)s / \(String(format: "%.1f", pressureBar)) bar（reg 17/19 + coil 154）")
+            startLITAManualTimerSupervision(targetSeconds: timeS)
+            log("LITA 手动定压已启动并进入计时监督：\(String(format: "%.1f", pressureBar)) bar，计划 \(String(format: "%.1f", timeS)) 秒后自动停泵（也可随时点停止）")
             return
         }
         _ = try await refreshStatusNow()
@@ -1725,6 +1721,7 @@ final class MachineManager: ObservableObject {
     }
 
     func stopBrewing() async throws {
+        cancelLITAManualTimerSupervision()
         hostCurveGeneration &+= 1
         hostCurveTask?.cancel()
         hostCurveTask = nil
@@ -1800,6 +1797,7 @@ final class MachineManager: ObservableObject {
             litaIdleFirstShotClockS = nil
             litaLastPumpChannel = 150
             log("LITA 停泵已确认（按实时状态/启动通道选停止线圈，机身已退出运行态）")
+            await restoreLITAReg15AfterSessionIfNeeded()
         case .cleaning:
             try await pulseCoil(WDG.coilCleaningToggle)
             _ = try? await refreshStatusNow()
@@ -1835,6 +1833,7 @@ final class MachineManager: ObservableObject {
             litaSessionIdleStopTicks = 0
             litaIdleFirstShotClockS = nil
             log("LITA 停止请求到达时已是待机且机内计时未走，未发送脉冲（防误开泵）")
+            await restoreLITAReg15AfterSessionIfNeeded()
         default:
             log("LITA 停止请求：机身处于「\(s.label)」，未盲目发送 toggle 脉冲")
             throw ModbusProtocolError.deviceNotReady("机身当前处于「\(s.label)」状态，请按咖啡机机身上的出水/停止按键停止水流")
@@ -1860,7 +1859,11 @@ final class MachineManager: ObservableObject {
             try? await writeBlock(WDG.regFreeVarTargetBase, values: [0, 0])
             liveFreeLastSentValues = [0, 0]
         }
-        try await pulseCoil(coil)
+        if coil == WDG.coilManualToggle {
+            try await pulseCoil(coil, overrideHoldMs: LITAControlPolicy.litaRetryPulseHoldMs)
+        } else {
+            try await pulseCoil(coil)
+        }
         try? await Task.sleep(nanoseconds: 260_000_000)
         let after = try await refreshStatusNow()
         if after == .idle || after == .cleaning || after == .waterFlow {
@@ -1872,7 +1875,11 @@ final class MachineManager: ObservableObject {
             if follow == WDG.coilFreeVarToggle {
                 try? await writeBlock(WDG.regFreeVarTargetBase, values: [0, 0])
             }
-            try await pulseCoil(follow)
+            if follow == WDG.coilManualToggle {
+                try await pulseCoil(follow, overrideHoldMs: LITAControlPolicy.litaRetryPulseHoldMs)
+            } else {
+                try await pulseCoil(follow)
+            }
             try? await Task.sleep(nanoseconds: 260_000_000)
             let finalS = try await refreshStatusNow()
             return finalS == .idle || finalS == .cleaning || finalS == .waterFlow
@@ -1935,7 +1942,9 @@ final class MachineManager: ObservableObject {
         if mode == .flow && !capabilities.supportsFlowControl {
             throw ModbusProtocolError.invalidArgument("\(machineModel.displayName) 为单泵机型，不支持变流手滑")
         }
+        cancelLITAManualTimerSupervision()
         let origReg15 = min(4, max(0, (try? await readSingleRegister(WDG.regFreeVarPrepare, timeout: 0.6)) ?? 0))
+        litaReg15BeforeFreeSession = (origReg15 >= 0 && origReg15 < 4) ? origReg15 : 0
         lastLITAModeWord = LITAControlPolicy.stageRealMode(isWeight: false, isLita: true)
         var didRollback = false
         var sawClockAdvance = false
@@ -1948,6 +1957,7 @@ final class MachineManager: ObservableObject {
             litaFreeSessionLive = false
             litaSessionIdleStopTicks = 0
             litaIdleFirstShotClockS = nil
+            litaReg15BeforeFreeSession = nil
         }
 
         let baseTelemetry = try? await readTelemetryNow()
@@ -2161,6 +2171,95 @@ final class MachineManager: ObservableObject {
         }
     }
 
+    // MARK: - LITA 手动定压计时监督与自由模式 reg15 恢复
+
+    private func cancelLITAManualTimerSupervision() {
+        litaManualTimerGeneration &+= 1
+        litaManualTimerTask?.cancel()
+        litaManualTimerTask = nil
+    }
+
+    /// LITA 手动定压启动成功后运行：每 ~180ms 读机内状态与遥测，按机内 1405 计时（墙钟兜底）在设定秒数主动调 stopBrewing 停泵。
+    /// 所有停泵调用都放在独立 `Task { @MainActor ... }` 中执行，避免 stopBrewing 内部取消 litaManualTimerTask 时自取消当前停机流程；
+    /// 且 stopBrewing 自带 activeStopTask 互斥与用户手动停止合并，绝不会因并发停止双发 toggle 脉冲。
+    private func startLITAManualTimerSupervision(targetSeconds: Double) {
+        cancelLITAManualTimerSupervision()
+        let gen = litaManualTimerGeneration
+        let target = max(1.0, targetSeconds)
+        litaManualTimerTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var timer = LITAManualTimerState()
+            let baseT = try? await self.readTelemetryNow()
+            let baseVol = baseT?.volumeMl
+            let startWall = Date()
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                guard !Task.isCancelled, self.litaManualTimerGeneration == gen, self.isConnected, !self.isMockMode else { return }
+                let st = (try? await self.refreshStatusNow()) ?? self.runStatus
+                let tel = try? await self.readTelemetryNow()
+                let wall = Date().timeIntervalSince(startWall)
+                let action = timer.tick(
+                    status: st,
+                    elapsedNow: tel?.elapsedSeconds,
+                    pressureBar: tel?.pressureBar,
+                    volumeMl: tel?.volumeMl,
+                    baseVolumeMl: baseVol,
+                    errorCode: tel?.errorCode,
+                    wallElapsedS: wall,
+                    targetSeconds: target
+                )
+                switch action {
+                case .keepWaiting:
+                    continue
+                case .endedByMachine:
+                    self.log("LITA 手动定压已由机身自行结束（当前状态 \(st.label)），监督任务收尾不发脉冲")
+                    if self.litaManualTimerGeneration == gen { self.litaManualTimerTask = nil }
+                    return
+                case .stopForTimeElapsed:
+                    self.log("LITA 手动定压到达设定 \(String(format: "%.1f", target)) 秒，开始自动停泵（150 通道）")
+                    if self.litaManualTimerGeneration == gen { self.litaManualTimerTask = nil }
+                    do {
+                        try await Task { @MainActor in try await self.stopBrewing() }.value
+                        self.log("LITA 手动定压到点停泵已确认")
+                    } catch {
+                        let msg = "LITA 手动定压到点自动停泵未确认：\(error.localizedDescription)"
+                        self.log(msg)
+                        self.onDualLimitSafetyStop?(msg)
+                    }
+                    return
+                case .stopForNoWater:
+                    self.log("LITA 手动定压宽限期内未检测到压力/机内计时/水量活动，判定状态位亮但泵未出水，自动停泵保护")
+                    if self.litaManualTimerGeneration == gen { self.litaManualTimerTask = nil }
+                    _ = try? await Task { @MainActor in try await self.stopBrewing() }.value
+                    self.onNoticeMessage?("定压已启动但未检测到压力与泵水活动，已自动停泵保护。请检查机身报警、水路供水与冲煮头状态后再试。")
+                    return
+                case .stopForFault(let err):
+                    self.log("LITA 手动定压中出现机身报警码 \(err)，自动停泵保护")
+                    if self.litaManualTimerGeneration == gen { self.litaManualTimerTask = nil }
+                    _ = try? await Task { @MainActor in try await self.stopBrewing() }.value
+                    self.onNoticeMessage?("定压运行中机身报警（代码 \(err)），已自动停泵。请先处理机身报警再启动。")
+                    return
+                }
+            }
+        }
+    }
+
+    /// 自由手滑结束后，在确认机身已回待机且当前 reg 15 仍为自由模式 4 时，恢复进入前的模式值（非开关量写，绝不触碰运行态模式）。
+    private func restoreLITAReg15AfterSessionIfNeeded() async {
+        guard usesLITAStageProtocol, !isMockMode, let restoreVal = litaReg15BeforeFreeSession else { return }
+        litaReg15BeforeFreeSession = nil
+        let st = (try? await refreshStatusNow()) ?? .unknown
+        guard st == .idle else { return }
+        guard let cur = try? await readSingleRegister(WDG.regFreeVarPrepare, timeout: 0.6),
+              cur == WDG.freeVarPrepareValue, restoreVal != WDG.freeVarPrepareValue else { return }
+        do {
+            try await writeSingle(WDG.regFreeVarPrepare, value: restoreVal)
+            log("LITA 会话结束后已将模式寄存器 reg 15 从自由模式 4 恢复为 \(restoreVal)")
+        } catch {
+            log("LITA 恢复 reg 15 未成功（不影响当前待机）：\(error.localizedDescription)")
+        }
+    }
+
     // MARK: - 曲线下发、回读、绑定与启动
 
     func uploadProfile(_ profile: BrewProfile, isBinding: Bool = false,
@@ -2358,6 +2457,7 @@ final class MachineManager: ObservableObject {
     }
 
     func startProfileBrew(_ profile: BrewProfile) async throws {
+        cancelLITAManualTimerSupervision()
         if !isMockMode, !config.brewBoilerEnabled {
             throw ModbusProtocolError.deviceNotReady("冲泡锅炉未开启，已阻止开泵冷萃；请先开启冲泡锅炉并等待水温达标")
         }
@@ -2618,6 +2718,8 @@ final class MachineManager: ObservableObject {
     }
 
     private func teardownDualLimitTasksOnDisconnect() {
+        cancelLITAManualTimerSupervision()
+        litaReg15BeforeFreeSession = nil
         hostCurveGeneration &+= 1
         hostCurveTask?.cancel()
         hostCurveTask = nil
@@ -3343,6 +3445,10 @@ extension MachineManager {
             return
         }
         guard isConnected && isReady else { throw ModbusProtocolError.deviceNotReady("蓝牙未连接就绪") }
+        if usesLITAStageProtocol {
+            // LITA 保护：自动冲水不借用 reg 17/19 + coil 154（154 在 LITA 上不一定出水，且改写/恢复失败会污染机身实体 M 键的时间与压力预设）。
+            throw ModbusProtocolError.deviceNotReady("LITA 已保护机身 M 键参数与出水通道，不使用 M 档 154 低压冲水；请使用机身清洁/冲洗功能。")
+        }
         _ = try await refreshStatusNow()
         guard runStatus == .idle else { throw ModbusProtocolError.deviceNotReady("机器非待机，取消自动冲水") }
         try ensureBrewAllowedNow()
@@ -3352,13 +3458,16 @@ extension MachineManager {
         let origT = (try? await readSingleRegister(WDG.regManualBrewTime)) ?? Int((config.manualBrewTimeS * 10).rounded())
         let origP = (try? await readSingleRegister(WDG.regManualBrewPressure)) ?? Int((config.manualBrewPressureBar * 10).rounded())
 
+        // 防呆：绝不把异常 0 秒 / 0 bar（或越界值）写回机身 M 键寄存器，避免冲水后机身实体 M 键变成 0 bar 不出水
+        let safeT = (5...900).contains(origT) ? origT : Int((min(60, max(1, config.manualBrewTimeS)) * 10).rounded())
+        let safeP = (10...150).contains(origP) ? origP : Int((min(12, max(1, config.manualBrewPressureBar)) * 10).rounded())
         func restoreM() async {
             for _ in 0..<2 {
                 do {
-                    try await self.writeSingleFC10(WDG.regManualBrewTime, value: origT)
-                    try await self.writeSingleFC10(WDG.regManualBrewPressure, value: origP)
-                    self.config.manualBrewTimeS = Double(origT) / 10.0
-                    self.config.manualBrewPressureBar = Double(origP) / 10.0
+                    try await self.writeSingleFC10(WDG.regManualBrewTime, value: safeT)
+                    try await self.writeSingleFC10(WDG.regManualBrewPressure, value: safeP)
+                    self.config.manualBrewTimeS = Double(safeT) / 10.0
+                    self.config.manualBrewPressureBar = Double(safeP) / 10.0
                     return
                 } catch {
                     try? await Task.sleep(nanoseconds: 250_000_000)
