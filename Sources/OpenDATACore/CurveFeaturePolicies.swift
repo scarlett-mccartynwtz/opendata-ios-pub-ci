@@ -50,12 +50,12 @@ public enum BeanCupEstimateCalculator {
         let totalCups = max(1, Int(ceil(refInitial / dose - 1e-6)))
         let canBrew = rem + 1e-6 >= dose
         return BeanCupEstimate(
-            referenceDoseG = dose, doseBasis = basis,
-            remainingCups = remCups, totalCups = totalCups,
-            remainingRatio = min(1, max(0, rem / refInitial)),
-            canBrewAtLeastOneCup = canBrew,
-            formattedRemainingCups = canBrew ? "\(remCups)" : "<1",
-            formattedTotalCups = "\(totalCups)"
+            referenceDoseG: dose, doseBasis: basis,
+            remainingCups: remCups, totalCups: totalCups,
+            remainingRatio: min(1, max(0, rem / refInitial)),
+            canBrewAtLeastOneCup: canBrew,
+            formattedRemainingCups: canBrew ? "\(remCups)" : "<1",
+            formattedTotalCups: "\(totalCups)"
         )
     }
 }
