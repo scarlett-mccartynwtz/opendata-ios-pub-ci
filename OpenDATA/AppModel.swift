@@ -705,6 +705,7 @@ final class AppModel: ObservableObject {
     }
 
     private func postShotBrewIntelligence(_ shot: ShotRecord) {
+        if DefaultBeanPolicy.isGhostShot(durationS: shot.durationS, sampleCount: shot.samples.count, netYieldG: shot.measuredYieldG) { return }
         let interrupted = shot.profileName.contains("中断")
         _ = appendStructuredEvent(
             type: interrupted ? "extraction.interrupted" : "extraction.completed",
@@ -716,7 +717,6 @@ final class AppModel: ObservableObject {
             lastCompletedUnratedShotID = shot.id
         }
 
-        if DefaultBeanPolicy.isGhostShot(durationS: shot.durationS, sampleCount: shot.samples.count, netYieldG: shot.measuredYieldG) { return }
         let resolutionBeforeShot = DefaultBeanPolicy.resolve(activeID: settings.activeBeanIDString, defaultID: settings.defaultBeanIDString,
                                                              skipDefaultNextShot: settings.skipDefaultBeanNextShot,
                                                              validIDs: Set(beanBatches.map { $0.id.uuidString }))

@@ -728,7 +728,7 @@ final class DirectScaleManager: ObservableObject {
     /// 发送去皮并验证新鲜零位（优先回执或接近 0g 的新样本），供手动和闭环启动前调用。
     /// OpenHOYI #365 软件去皮：只记录本地偏移基线，不向电子秤发送任何硬件清零指令。
     func performSoftwareTare() {
-        softwareTareOffsetG = lastRawWeightG
+        softwareTareOffsetG = isDemoScale ? 0 : lastRawWeightG
         if isDemoScale { demoCupWeightG = 0 }
         weightG = 0
         isSoftwareTareActive = true
@@ -796,7 +796,8 @@ final class DirectScaleManager: ObservableObject {
         guard isDemoScale, let provider = machineWeightProvider else { return }
         let real = provider()
         demoCupWeightG += max(0, real.flow) * 0.92 * 0.15
-        weightG = demoCupWeightG + Double.random(in: -0.03...0.03)
+        lastRawWeightG = demoCupWeightG
+        weightG = demoCupWeightG - softwareTareOffsetG + Double.random(in: -0.03...0.03)
         flowMlS = max(0, real.flow)
         lastSampleAt = Date()
     }

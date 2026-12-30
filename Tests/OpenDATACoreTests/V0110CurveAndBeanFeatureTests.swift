@@ -79,9 +79,9 @@ final class V0110CurveAndBeanFeatureTests: XCTestCase {
         XCTAssertEqual(LinkPasteSanitizer.extractFirstURL("https://a.com/curve,1。"), "https://a.com/curve,1")
 
         // Acaia PROCHBT 单位：0 = 克，1 = 盎司，未知值回退克
-        XCTAssertEqual(AcaiaScaleCodec.unit(in: [0, 0, 0, 0], at: 3), .grams)
-        XCTAssertEqual(AcaiaScaleCodec.unit(in: [0, 0, 0, 1], at: 3), .ounces)
-        XCTAssertEqual(AcaiaScaleCodec.unit(in: [0, 0, 0, 3], at: 3), .grams)
+        XCTAssertEqual(AcaiaScaleCodec.unit(in: [0, 0, 0, 0], at: 3), AcaiaWeightUnit.grams)
+        XCTAssertEqual(AcaiaScaleCodec.unit(in: [0, 0, 0, 1], at: 3), AcaiaWeightUnit.ounces)
+        XCTAssertEqual(AcaiaScaleCodec.unit(in: [0, 0, 0, 3], at: 3), AcaiaWeightUnit.grams)
     }
 
     func testBrewSamplePumpFlowCodableBackwardCompatible() throws {

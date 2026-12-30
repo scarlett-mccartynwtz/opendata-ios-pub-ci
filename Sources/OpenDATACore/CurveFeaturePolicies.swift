@@ -166,7 +166,7 @@ public enum SoftwareTarePolicy {
 public enum LinkPasteSanitizer {
     public static func extractFirstURL(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let regex = try? NSRegularExpression(pattern: #"https?://[^\s<>\"'）)\]，,。！!；;]+"#),
+        guard let regex = try? NSRegularExpression(pattern: #"https?://[^\s<>\x22'’）)】\]，。！!；;]+"#),
               let m = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
               let r = Range(m.range, in: trimmed) else {
             return trimmed
