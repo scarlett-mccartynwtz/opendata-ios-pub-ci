@@ -81,7 +81,7 @@ struct HomeView: View {
                     let vBot: CGFloat = isWideLand ? 24 : (isLand ? 8 : 16)
                     let sidePad: CGFloat = isLand ? (isWideLand ? 28 : 12) : 22
                     ScrollView {
-                        contentBody(size: geo.size)
+                        contentBody(size: geo.size, rightSafeInset: geo.safeAreaInsets.right)
                             .frame(minHeight: max(0, geo.size.height - vTop - vBot), alignment: isWideLand ? .center : .top)
                             .padding(EdgeInsets(top: vTop, leading: sidePad, bottom: vBot, trailing: sidePad))
                     }
@@ -124,7 +124,7 @@ struct HomeView: View {
 
     // MARK: Portrait / Landscape (MachineHomeView.kt + HomeLandscapeBudget)
     @ViewBuilder
-    private func contentBody(size: CGSize) -> some View {
+    private func contentBody(size: CGSize, rightSafeInset: CGFloat = 0) -> some View {
         VStack(spacing: 0) {
             if let err = machine.errorBanner, !err.isEmpty {
                 HStack(spacing: 8) {
@@ -151,29 +151,27 @@ struct HomeView: View {
             if size.width > size.height {
                 landscapeBody(size: size)
             } else {
-                portraitBody(size: size)
+                portraitBody(size: size, rightSafeInset: rightSafeInset)
             }
         }
     }
 
-    private func portraitBody(size: CGSize) -> some View {
-        // iPhone Duo 外屏竖屏等矮宽窗口（宽 ≥450 且高 ≤660）：一屏紧凑排布，普通 iPhone（宽 ≤440）不命中
-        if StudioAdaptiveLayoutPolicy.homePortraitCompact(width: Double(size.width), height: Double(size.height)) {
+    private func portraitBody(size: CGSize, rightSafeInset: CGFloat = 0) -> some View {
+        // iPhone Duo 外屏竖屏（右侧竖向状态栏挤占后宽约 370pt、高约 480~540pt）：
+        // 窄宽下双锅炉上下全宽叠放绝不挤压目标行，Hero 压缩为横幅，两个锅炉一屏完整可见，预设轻滚即达。
+        if StudioAdaptiveLayoutPolicy.homePortraitCompact(width: Double(size.width), height: Double(size.height), rightSafeInset: Double(rightSafeInset)) {
             return AnyView(
-                VStack(spacing: 8) {
+                VStack(spacing: 6) {
                     machineHeroView(compact: true)
-                        .frame(height: 124)
-                        .overlay(alignment: .topTrailing) { todayMenuButton.scaleEffect(0.72).padding(2) }
-                    HStack(spacing: 8) {
-                        brewBoilerPanel(compact: true)
-                        steamBoilerPanel(compact: true)
-                    }
+                        .frame(height: 88)
+                        .overlay(alignment: .topTrailing) { todayMenuButton.scaleEffect(0.66).padding(1) }
+                    brewBoilerPanel(compact: true)
+                    steamBoilerPanel(compact: true)
                     if machine.capabilities.supportsHotWater {
                         machineModeFooter
                     }
                     presetStripLandscape(compact: true)
                         .padding(.top, 2)
-                    Spacer(minLength: 8)
                 }
             )
         }
@@ -240,20 +238,17 @@ struct HomeView: View {
         let presetGap: CGFloat = compact ? 8 : 12
 
         if StudioAdaptiveLayoutPolicy.homeCompactLandscapeSideBySide(width: Double(size.width), height: Double(size.height)) {
-            // Duo 外屏横屏等宽 ≥495 的矮横屏：窄 Hero 与双锅炉同一行，避免 180pt 高 Hero 独占首行挤掉锅炉与预设
-            let heroW = CGFloat(StudioAdaptiveLayoutPolicy.homeNarrowHeroWidth(contentW: Double(contentW)))
+            // Duo 外屏横屏（走紧凑左 rail 后宽约 470~490pt、高约 410~450pt）：
+            // 紧凑横幅 Hero + 双锅炉并排（各 ~220pt 宽，目标行宽松）+ 模式/热水底栏 + 预设一屏同框。
             return AnyView(
-                VStack(spacing: 8) {
-                    HStack(alignment: .center, spacing: 8) {
-                        machineHeroView(compact: true)
-                            .frame(width: heroW, height: 176)
-                            .overlay(alignment: .topTrailing) { todayMenuButton.scaleEffect(0.68).padding(1) }
-                        HStack(spacing: 8) {
-                            brewBoilerPanel(compact: true)
-                            steamBoilerPanel(compact: true)
-                        }
+                VStack(spacing: 6) {
+                    machineHeroView(compact: true)
+                        .frame(height: 82)
+                        .overlay(alignment: .topTrailing) { todayMenuButton.scaleEffect(0.66).padding(1) }
+                    HStack(spacing: 8) {
+                        brewBoilerPanel(compact: true)
+                        steamBoilerPanel(compact: true)
                     }
-                    .frame(maxWidth: .infinity)
                     machineModeFooter
                     presetStripLandscape(compact: true)
                         .padding(.top, 2)

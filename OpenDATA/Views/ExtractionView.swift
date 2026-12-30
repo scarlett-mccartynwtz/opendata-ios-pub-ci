@@ -294,7 +294,8 @@ struct ExtractionRunningView: View {
                     switch StudioAdaptiveLayoutPolicy.extractionBenchMode(
                         width: Double(geo.size.width),
                         height: Double(geo.size.height),
-                        horizontalRegular: hSizeClass == .regular
+                        horizontalRegular: hSizeClass == .regular,
+                        rightSafeInset: Double(geo.safeAreaInsets.right)
                     ) {
                     case .compactPhoneLandscape:
                         compactLandscapeBench
@@ -318,6 +319,16 @@ struct ExtractionRunningView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .background(Theme.studioPage(scheme))
+                .overlay(alignment: .topLeading) {
+                    if ProcessInfo.processInfo.arguments.contains("-DuoSizeProbe") {
+                        Text(String(format: "Bench %.0fx%.0f rS=%.0f", geo.size.width, geo.size.height, geo.safeAreaInsets.right))
+                            .font(.system(size: 11, weight: .bold).monospacedDigit())
+                            .foregroundColor(Color.yellow)
+                            .padding(.horizontal, 6).padding(.vertical, 3)
+                            .background(Color.black.opacity(0.85))
+                            .padding(.leading, 2).padding(.top, 42)
+                    }
+                }
             }
         }
         .background(Theme.studioPage(scheme).ignoresSafeArea())
@@ -1320,62 +1331,65 @@ struct ExtractionRunningView: View {
         .accessibilityLabel(embeddedInHome ? "返回机器首页" : "退出萃取工作台")
     }
 
-    /// Duo 外屏竖屏：顶行（返回 + 曲线/自由切换 + 全宽启停）+ 曲线 + 固定 compact 手滑大卡 + 预设一排。
-    /// 曲线高度按可用高自动配平（固定部分约 415pt），外置/内嵌都能把滑轨放在屏幕中央黄金拇指区。
+    /// Duo 外屏竖屏（含右侧竖向状态栏后宽约 370pt、高约 480~540pt）：
+    /// 模式切换顶行 + 图例 + 弹性曲线 + 全宽启停按钮（置于手滑卡正上方拇指区）+ 全宽固定手滑大卡一屏同框。
     private func outerCompactPortraitBench(elapsed: Double, size: CGSize) -> some View {
         let modeLocked = benchRunStatus != .idle || machine.isFreeModeTransitioning
-        let chartH = max(76.0, min(150.0, Double(size.height) - 415.0))
+        // 固定开销（顶行 32 + 图例约 18 + 启停 34 + 手滑大卡 293 + spacing 4*5=20 + 上下 padding 8）≈ 405pt
+        let chartH = max(58.0, min(128.0, Double(size.height) - 405.0))
         return ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
                     benchBackCircleButton
                     extractionModePickerBar(compact: true)
-                        .frame(width: 150)
+                        .frame(maxWidth: .infinity)
                         .disabled(modeLocked)
                         .opacity(modeLocked ? 0.65 : 1.0)
-                    benchInlineActionButton(height: 36, fontSize: 12.5)
-                        .frame(maxWidth: .infinity)
                 }
                 .frame(height: 36)
 
-                curveTitleBlock
+                legendRow
                 liveCurveChart(height: CGFloat(chartH))
+
+                benchInlineActionButton(height: 34, fontSize: 12.5)
 
                 // 待机/运行/接管前后恒为同一张 compact 固定尺寸大卡，滑轨全宽
                 freehandUnifiedCard(compact: true)
 
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     ForEach(1...4, id: \.self) { slot in compactSlotPill(slot: slot) }
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.top, embeddedInHome ? 2 : 6)
-            .padding(.bottom, 8)
+            .padding(.top, 2)
+            .padding(.bottom, 6)
         }
     }
 
-    /// Duo 外屏横屏：上方左曲线（宽）+ 右侧启停/模式，下方全宽手滑大卡（滑轨宽 >500pt）。
-    /// 大卡固定在页面下方全宽渲染 compact: true，接管前后位置尺寸恒定；矮屏下底部预设轻滚即达。
+    /// Duo 外屏横屏（走紧凑左 rail 后可用宽约 470~490pt、高约 410~445pt）：
+    /// 上方左曲线+右侧启停/模式/调豆选豆，下方全宽手滑大卡（滑轨宽 >430pt），曲线高按可用高弹性配平。
     private func outerCompactLandscapeBench(elapsed: Double, size: CGSize) -> some View {
         let modeLocked = benchRunStatus != .idle || machine.isFreeModeTransitioning
+        // 目标：顶行 28 + 间距6 + Row2（约 106~124）+ 间距6 + 手滑大卡 293 ≤ size.height - 8
+        // 留出余量反推曲线图高度
+        let chartH = max(56.0, min(104.0, Double(size.height) - 368.0))
         return ScrollView(showsIndicators: false) {
             VStack(spacing: 6) {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     benchBackCircleButton
                     Circle().fill((statusCaption == "萃取中" || statusCaption == "自由手滑中") ? Theme.readyGreen : Theme.studioMuted(scheme)).frame(width: 7, height: 7)
-                    Text(profile.name).font(.system(size: 12.5, weight: .semibold)).foregroundColor(Theme.studioInk(scheme)).lineLimit(1)
-                    Text(statusCaption).font(.system(size: 10)).foregroundColor(Theme.studioMuted(scheme))
-                    Spacer(minLength: 4)
+                    Text(profile.name).font(.system(size: 12, weight: .semibold)).foregroundColor(Theme.studioInk(scheme)).lineLimit(1)
+                    Spacer(minLength: 2)
                     Button { showSeriesSheet = true } label: {
-                        Text("曲线 \(visibleSet.count)/5").font(.system(size: 11, weight: .semibold)).foregroundColor(Theme.studioInk(scheme))
-                            .padding(.horizontal, 9).padding(.vertical, 4)
+                        Text("曲线 \(visibleSet.count)/5").font(.system(size: 10.5, weight: .semibold)).foregroundColor(Theme.studioInk(scheme))
+                            .padding(.horizontal, 8).padding(.vertical, 4)
                             .background(Theme.studioCard(scheme)).clipShape(Capsule())
                             .overlay(Capsule().stroke(Theme.studioBorder(scheme)))
                     }
                     .accessibilityIdentifier("curveSeriesToggleBtn")
                     Button { showToolsMenu = true } label: {
-                        Text("工具").font(.system(size: 11, weight: .semibold)).foregroundColor(Theme.studioInk(scheme))
-                            .padding(.horizontal, 10).padding(.vertical, 4)
+                        Text("工具").font(.system(size: 10.5, weight: .semibold)).foregroundColor(Theme.studioInk(scheme))
+                            .padding(.horizontal, 8).padding(.vertical, 4)
                             .background(Theme.studioCard(scheme)).clipShape(Capsule())
                             .overlay(Capsule().stroke(Theme.studioBorder(scheme)))
                     }
@@ -1383,11 +1397,11 @@ struct ExtractionRunningView: View {
                 }
                 .frame(height: 28)
 
-                HStack(alignment: .top, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .top, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 3) {
                         legendRow
-                        liveCurveChart(height: 86)
-                        HStack(spacing: 10) {
+                        liveCurveChart(height: CGFloat(chartH))
+                        HStack(spacing: 8) {
                             readoutDot(color: CurveMetric.pressure.color(scheme), label: String(format: "%.1fbar", machine.telemetry.pressureBar))
                             readoutDot(color: CurveMetric.water.color(scheme), label: String(format: "%.0fmL", max(0, machine.telemetry.volumeMl - (samples.first?.volume ?? 0))))
                             readoutDot(color: CurveMetric.temperature.color(scheme), label: String(format: "%.1f°C", machine.telemetry.brewTempC))
@@ -1395,31 +1409,31 @@ struct ExtractionRunningView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .top)
 
-                    VStack(spacing: 6) {
-                        benchInlineActionButton(height: 38, fontSize: 13)
+                    VStack(spacing: 5) {
+                        benchInlineActionButton(height: 34, fontSize: 12.5)
                         extractionModePickerBar(compact: true)
                             .disabled(modeLocked)
                             .opacity(modeLocked ? 0.65 : 1.0)
-                        HStack(spacing: 6) {
+                        HStack(spacing: 5) {
                             Button { showDoseSheet = true } label: {
-                                Text("调豆").font(.system(size: 11.5, weight: .medium)).foregroundColor(Theme.studioInk(scheme))
-                                    .frame(maxWidth: .infinity).frame(height: 28)
-                                    .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 7))
-                                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Theme.studioBorder(scheme)))
+                                Text("调豆").font(.system(size: 11, weight: .medium)).foregroundColor(Theme.studioInk(scheme))
+                                    .frame(maxWidth: .infinity).frame(height: 24)
+                                    .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 6))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.studioBorder(scheme)))
                             }
                             .buttonStyle(.plain)
                             .disabled(isLiveRunning)
                             Button { showBeanSheet = true } label: {
-                                Text("选豆").font(.system(size: 11.5, weight: .medium)).foregroundColor(Theme.studioInk(scheme))
-                                    .frame(maxWidth: .infinity).frame(height: 28)
-                                    .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 7))
-                                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Theme.studioBorder(scheme)))
+                                Text("选豆").font(.system(size: 11, weight: .medium)).foregroundColor(Theme.studioInk(scheme))
+                                    .frame(maxWidth: .infinity).frame(height: 24)
+                                    .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 6))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.studioBorder(scheme)))
                             }
                             .buttonStyle(.plain)
                             .disabled(isLiveRunning)
                         }
                     }
-                    .frame(width: 166)
+                    .frame(width: 158)
                 }
 
                 freehandUnifiedCard(compact: true)
@@ -1428,9 +1442,9 @@ struct ExtractionRunningView: View {
                     ForEach(1...4, id: \.self) { slot in compactSlotPill(slot: slot) }
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.top, embeddedInHome ? 2 : 6)
-            .padding(.bottom, 10)
+            .padding(.horizontal, 10)
+            .padding(.top, 2)
+            .padding(.bottom, 8)
         }
     }
 
@@ -1438,8 +1452,8 @@ struct ExtractionRunningView: View {
     /// 手滑大卡恒以 compact: false 全宽渲染，绝不随接管状态改变骨架。
     private func widePortraitBench(elapsed: Double, size: CGSize) -> some View {
         let modeLocked = benchRunStatus != .idle || machine.isFreeModeTransitioning
-        // 固定开销（顶行 44 + 标题 20 + 读数区 24 + 模式条 36 + 非紧凑手滑大卡 357 + 启停行 42 + 间距 48 + 上下 padding 20）≈ 591pt
-        let chartH = max(150.0, min(220.0, Double(size.height) - 591.0))
+        // 固定开销（顶行 44 + 标题 20 + 读数区 24 + 模式条 36 + 非紧凑手滑大卡 357 + 启停行 42 + 间距 48 + 上下 padding 22）≈ 593pt
+        let chartH = max(102.0, min(220.0, Double(size.height) - 594.0))
         return ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {

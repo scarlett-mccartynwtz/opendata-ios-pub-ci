@@ -903,7 +903,9 @@ struct StudioCapsuleSegments<Option: Hashable>: View {
 // MARK: - TaskLayoutPolicy.kt STUDIO navigation/two-pane policy
 enum StudioLayoutPolicy {
     static func useRail(size: CGSize) -> Bool {
-        size.width > size.height && size.width >= 600
+        // 阈值 540 覆盖 iPhone Duo 外屏横屏（扣左侧摄像头/圆角安全区后宽 ~586pt）；
+        // 普通 iPhone 横屏内容宽最小为 667pt（SE）或 692pt（mini），原本就 >=600 走 rail，结果完全不变。
+        size.width > size.height && size.width >= 540
     }
     static func railWidth(size: CGSize) -> CGFloat { size.height <= 520 ? 108 : 168 }
     static func isPhoneLandscapeHeight(size: CGSize) -> Bool {

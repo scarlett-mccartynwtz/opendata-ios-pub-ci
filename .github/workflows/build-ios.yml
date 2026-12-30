@@ -222,7 +222,7 @@ jobs:
           # 轮 1：首页机器面板
           "$HINGE_BIN" close --wait >> "$LOG" 2>&1 || true
           "$HINGE_BIN" orient portrait >> "$LOG" 2>&1 || true
-          xcrun simctl launch "$UDID" io.opendata.mobile -DuoDemo >> "$LOG" 2>&1 || true
+          xcrun simctl launch "$UDID" io.opendata.mobile -DuoDemo -DuoSizeProbe >> "$LOG" 2>&1 || true
           sleep 5
           capture_four "home"
 
@@ -230,7 +230,7 @@ jobs:
           xcrun simctl terminate "$UDID" io.opendata.mobile >> "$LOG" 2>&1 || true
           "$HINGE_BIN" close --wait >> "$LOG" 2>&1 || true
           "$HINGE_BIN" orient portrait >> "$LOG" 2>&1 || true
-          xcrun simctl launch "$UDID" io.opendata.mobile -DuoDemo -DuoDemoBench >> "$LOG" 2>&1 || true
+          xcrun simctl launch "$UDID" io.opendata.mobile -DuoDemo -DuoDemoBench -DuoSizeProbe >> "$LOG" 2>&1 || true
           sleep 5
           capture_four "bench"
 
@@ -238,7 +238,7 @@ jobs:
           xcrun simctl terminate "$UDID" io.opendata.mobile >> "$LOG" 2>&1 || true
           "$HINGE_BIN" close --wait >> "$LOG" 2>&1 || true
           "$HINGE_BIN" orient portrait >> "$LOG" 2>&1 || true
-          xcrun simctl launch "$UDID" io.opendata.mobile -DuoDemo -DuoDemoHomeBench >> "$LOG" 2>&1 || true
+          xcrun simctl launch "$UDID" io.opendata.mobile -DuoDemo -DuoDemoHomeBench -DuoSizeProbe >> "$LOG" 2>&1 || true
           sleep 5
           capture_four "homebench"
 

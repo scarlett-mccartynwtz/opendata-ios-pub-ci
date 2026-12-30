@@ -77,7 +77,7 @@ final class V0119LitaLA_LRAndDuoLayoutTests: XCTestCase {
         // 现售所有普通 iPhone 宽度（SE 375 / 标准 390·393 / Pro Max 430·440），含含 rail 或全宽场景
         for w in [320.0, 360.0, 375.0, 390.0, 393.0, 402.0, 414.0, 428.0, 430.0, 440.0] {
             for h in [500.0, 600.0, 700.0, 800.0, 900.0] where h >= w {
-                let mode = StudioAdaptiveLayoutPolicy.extractionBenchMode(width: w, height: h, horizontalRegular: false)
+                let mode = StudioAdaptiveLayoutPolicy.extractionBenchMode(width: w, height: h, horizontalRegular: false, rightSafeInset: 0)
                 XCTAssertEqual(mode, .phonePortrait, "普通 iPhone 竖屏 \(w)x\(h) 必须保持原 portraitBench")
             }
         }
@@ -96,29 +96,31 @@ final class V0119LitaLA_LRAndDuoLayoutTests: XCTestCase {
     }
 
     func testDuoFourPosturesRouteToDedicatedLayouts() {
-        // Duo 外屏竖屏：内嵌工作台约 466×500，外置全屏工作台约 466×550
-        XCTAssertEqual(StudioAdaptiveLayoutPolicy.extractionBenchMode(width: 466, height: 500, horizontalRegular: false), .outerCompactPortrait)
-        XCTAssertEqual(StudioAdaptiveLayoutPolicy.extractionBenchMode(width: 466, height: 550, horizontalRegular: false), .outerCompactPortrait)
-        // Duo 外屏横屏：扣左 rail 108pt 后约 570×420（内嵌可能更矮至 ~380）
-        XCTAssertEqual(StudioAdaptiveLayoutPolicy.extractionBenchMode(width: 570, height: 420, horizontalRegular: false), .outerCompactLandscape)
+        // Duo 外屏竖屏（iOS 27.1 SDK 右侧竖向状态栏占宽约 90pt，实际可用宽约 370pt，rightSafeInset ≈ 90+）
+        XCTAssertEqual(StudioAdaptiveLayoutPolicy.extractionBenchMode(width: 370, height: 510, horizontalRegular: false, rightSafeInset: 94), .outerCompactPortrait)
+        XCTAssertEqual(StudioAdaptiveLayoutPolicy.extractionBenchMode(width: 466, height: 500, horizontalRegular: false, rightSafeInset: 0), .outerCompactPortrait)
+        // 普通 iPhone SE 矮竖屏（h≈527）rightSafeInset == 0，绝不误判为 Duo 外屏
+        XCTAssertEqual(StudioAdaptiveLayoutPolicy.extractionBenchMode(width: 375, height: 527, horizontalRegular: false, rightSafeInset: 0), .phonePortrait)
+        // Duo 外屏横屏走紧凑左 rail 后可用宽约 478、高约 420（内嵌可能更矮至 ~380）
+        XCTAssertEqual(StudioAdaptiveLayoutPolicy.extractionBenchMode(width: 478, height: 420, horizontalRegular: false), .outerCompactLandscape)
         XCTAssertEqual(StudioAdaptiveLayoutPolicy.extractionBenchMode(width: 526, height: 380, horizontalRegular: false), .outerCompactLandscape)
-        // Duo 内屏竖屏：宽约 669，高约 750~850，horizontalRegular = true（内屏 size class 两方向均 regular）
-        XCTAssertEqual(StudioAdaptiveLayoutPolicy.extractionBenchMode(width: 669, height: 780, horizontalRegular: true), .widePortrait)
+        // Duo 内屏竖屏：宽约 669，高约 700~850，horizontalRegular = true
+        XCTAssertEqual(StudioAdaptiveLayoutPolicy.extractionBenchMode(width: 669, height: 703, horizontalRegular: true), .widePortrait)
         XCTAssertEqual(StudioAdaptiveLayoutPolicy.extractionBenchMode(width: 645, height: 820, horizontalRegular: true), .widePortrait)
-        // Duo 内屏横屏：扣左 rail 后约 783×630，应走 iPad 同款「曲线在上 + 手滑大卡正下方」
+        // Duo 内屏横屏：扣左 rail 后约 783×630，实测 iPad 布局一屏完整呈现
         XCTAssertEqual(StudioAdaptiveLayoutPolicy.extractionBenchMode(width: 783, height: 630, horizontalRegular: true), .ipadStackedLandscape)
     }
 
     func testDuoHomeAdaptiveRules() {
-        // Duo 外屏竖屏首页约 466×504 命中紧凑；普通 iPhone 最宽 440 永不命中
-        XCTAssertTrue(StudioAdaptiveLayoutPolicy.homePortraitCompact(width: 466, height: 504))
-        XCTAssertFalse(StudioAdaptiveLayoutPolicy.homePortraitCompact(width: 440, height: 600))
-        XCTAssertFalse(StudioAdaptiveLayoutPolicy.homePortraitCompact(width: 390, height: 700))
-        XCTAssertFalse(StudioAdaptiveLayoutPolicy.homePortraitCompact(width: 466, height: 700), "偏高窗口走原竖屏")
-        // Duo 外屏横屏 532/570×440 命中并排紧凑；普通大屏手机横屏 h≤520 但 w≥495 若 stacked 时也属于窄横屏优化范围
-        XCTAssertTrue(StudioAdaptiveLayoutPolicy.homeCompactLandscapeSideBySide(width: 532, height: 440))
-        XCTAssertTrue(StudioAdaptiveLayoutPolicy.homeCompactLandscapeSideBySide(width: 570, height: 420))
-        XCTAssertFalse(StudioAdaptiveLayoutPolicy.homeCompactLandscapeSideBySide(width: 480, height: 400))
+        // Duo 外屏竖屏首页（宽约 370、rightSafeInset ≈ 94）命中紧凑；普通 iPhone 右侧安全区为 0 永不命中
+        XCTAssertTrue(StudioAdaptiveLayoutPolicy.homePortraitCompact(width: 370, height: 490, rightSafeInset: 94))
+        XCTAssertTrue(StudioAdaptiveLayoutPolicy.homePortraitCompact(width: 466, height: 504, rightSafeInset: 0))
+        XCTAssertFalse(StudioAdaptiveLayoutPolicy.homePortraitCompact(width: 375, height: 527, rightSafeInset: 0))
+        XCTAssertFalse(StudioAdaptiveLayoutPolicy.homePortraitCompact(width: 440, height: 600, rightSafeInset: 0))
+        XCTAssertFalse(StudioAdaptiveLayoutPolicy.homePortraitCompact(width: 370, height: 780, rightSafeInset: 94), "偏高窗口不命中")
+        // Duo 外屏横屏走左 rail 后约 478×430 命中紧凑横屏；常规大屏手机横屏（宽 ≥660）不命中
+        XCTAssertTrue(StudioAdaptiveLayoutPolicy.homeCompactLandscapeSideBySide(width: 478, height: 430))
+        XCTAssertFalse(StudioAdaptiveLayoutPolicy.homeCompactLandscapeSideBySide(width: 692, height: 390))
         XCTAssertFalse(StudioAdaptiveLayoutPolicy.homeCompactLandscapeSideBySide(width: 700, height: 560))
     }
 }

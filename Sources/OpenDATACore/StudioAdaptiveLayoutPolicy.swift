@@ -1,45 +1,55 @@
 import Foundation
 
-// MARK: - STUDIO 自适应布局预算（iPhone Duo 内外屏 / iPhone 镜像分屏 / iPad，纯宽高驱动，不依赖 idiom 或方向 API）
+// MARK: - STUDIO 自适应布局预算（iPhone Duo 内外屏 / 镜像分屏 / iPad，纯宽高与安全区驱动，不依赖 idiom 或方向 API）
 //
-// 背景（Apple 官方 iPhone Duo 适配指南 + Tech Talk 111461）：
-// 1. iPhone Duo 外屏逻辑尺寸约 466×678pt（横屏 678×466），比例约 1.45，比普通 iPhone 宽得多但矮得多；
-//    竖屏 size class 仍为 compact/regular，横屏 compact/compact。
-// 2. iPhone Duo 内屏逻辑尺寸约 669×951pt（横屏 951×669，右侧状态栏/安全区会再扣几十 pt）；
-//    内屏两个方向 horizontalSizeClass 与 verticalSizeClass 均为 regular，且不遵守 App 方向锁定。
-// 3. 因此绝不能靠 horizontalSizeClass == .regular 就断定是 iPad 横屏，也不能靠「宽 > 高」把外屏竖屏当普通 iPhone 长条屏排。
-// 本文件所有函数只接收可用宽高（Double）与 horizontalRegular，输出布局模式，方便 Core 单测穷举断言：
-// - 所有现售普通 iPhone（宽 375/390/393/402/430/440pt）竖屏 100% 命中原有 phonePortrait，布局一字不变；
-// - 普通 iPad 横屏（Extraction 可用宽 ≥860）保持原 ipadStackedLandscape；普通 iPhone 大屏横屏保持原 compactPhoneLandscape。
+// 依据 Apple iOS 27.1 SDK Duo 实机/模拟器截图几何实测：
+// - Duo 外屏竖屏（iOS 27.1 SDK）：右侧竖向系统状态栏占据约 90~96pt 宽（geo.safeAreaInsets.right ≥ 30），
+//   App 实际可用宽度约 370pt（与普通窄屏手机宽度接近），可用高度约 480~540pt，比普通 iPhone 矮很多。
+// - Duo 外屏横屏：左侧有较大的圆角/摄像头安全区，RootView 宽度约 580~590pt，通过 useRail 走紧凑左 rail 后，
+//   工作台可用宽度约 470~490pt、可用高度约 410~445pt。
+// - Duo 内屏：逻辑分辨率约 669×951pt（内屏两个方向 size class 均为 regular 且不遵守方向锁定），
+//   内屏状态栏主要位于顶部边缘，竖屏工作台可用宽约 669pt、高约 700~760pt（扣 shellStatusBar 与 bottomBar 后）；
+//   内屏横屏扣左 rail 后宽约 780pt、高约 630pt（实测 iPad 布局一屏完整呈现无遮挡）。
+//
+// 普通 iPhone 保护承诺：
+// - 普通 iPhone 竖屏 `safeAreaInsets.right == 0` 且宽度 ≤ 440pt，所有新分支均不命中，100% 保持原 portraitBench / portraitBody；
+// - 普通 iPhone 横屏工作台可用宽 ≥ 690pt（`w > h` 横屏下 `>= 660` 保持原 compactLandscapeBench）；
+// - 普通 iPad 竖屏全屏宽 ≥ 744pt（保持原 portraitBench），横屏保持原 ipadLandscapeBench。
 public enum StudioExtractionBenchMode: String, Equatable, Sendable {
     case compactPhoneLandscape    // 原 compactLandscapeBench
-    case outerCompactLandscape    // Duo 外屏横屏等矮窄横屏：全宽滑轨紧凑工作台
+    case outerCompactLandscape    // Duo 外屏横屏等窄横屏：上方曲线+右侧启停，下方全宽手滑大卡
     case ipadStackedLandscape     // 原 ipadLandscapeBench（曲线在上 + 固定手滑大卡正下方）
     case classicLandscape         // 原 landscapeBench
-    case outerCompactPortrait     // Duo 外屏竖屏：一屏紧凑纵向 + 全宽滑轨
-    case widePortrait             // Duo 内屏竖屏：曲线弹性高 + 全宽手滑大卡 + 启停紧跟手滑卡
-    case phonePortrait            // 原 portraitBench（普通 iPhone / iPad 竖屏全屏原样）
+    case outerCompactPortrait     // Duo 外屏竖屏：全宽滑轨紧凑纵向一屏（适配含右状态栏后的窄宽）
+    case widePortrait             // Duo 内屏竖屏：曲线弹性高 + 全宽手滑大卡 + 启停紧跟卡底
+    case phonePortrait            // 原 portraitBench（普通 iPhone / iPad 竖屏原样）
 }
 
 public enum StudioAdaptiveLayoutPolicy {
 
     // MARK: - 萃取工作台路由
-    public static func extractionBenchMode(width w: Double, height h: Double, horizontalRegular: Bool) -> StudioExtractionBenchMode {
+    public static func extractionBenchMode(
+        width w: Double,
+        height h: Double,
+        horizontalRegular: Bool,
+        rightSafeInset: Double = 0
+    ) -> StudioExtractionBenchMode {
         guard w > h else {
             // 竖屏或近方屏（w <= h）
             if w >= 560 && w < 730 { return .widePortrait }
-            if w >= 445 && w < 560 { return .outerCompactPortrait }
+            // Duo 外屏竖屏特征：右侧竖向状态栏安全区 ≥30pt（普通 iPhone 竖屏 rightSafeInset 恒为 0，绝不误伤）
+            if rightSafeInset >= 30.0 && h <= 640.0 { return .outerCompactPortrait }
+            if w >= 445 && w < 560 && rightSafeInset >= 20.0 { return .outerCompactPortrait }
             return .phonePortrait
         }
         // 横屏（w > h）
         if h <= 500 {
-            // Duo 外屏横屏扣左 rail 与安全区后宽约 482~570；mini/SE 等窄横屏进入此分支也能获得全宽手滑大卡而非 186pt 窄右栏。
-            // 常规大屏 iPhone 横屏内容宽 ≥700，继续走原 compactPhoneLandscape 一字不动。
-            if w >= 460 && w < 660 { return .outerCompactLandscape }
+            // Duo 外屏横屏（扣左紧凑 rail 后宽约 470~490pt）与 mini 等窄横屏（含安全区）均给全宽手滑大卡；
+            // 常规大屏 iPhone 横屏内容宽 ≥690pt，继续走原 compactPhoneLandscape 不变。
+            if w >= 420 && w < 660 { return .outerCompactLandscape }
             return .compactPhoneLandscape
         }
         if horizontalRegular || w >= 700 {
-            // 宽度 700~820 且高度不足 560 的窄横屏退回弹性经典横屏，避免 iPad 大卡纵向挤压
             if h < 560 && w < 820 { return .classicLandscape }
             return .ipadStackedLandscape
         }
@@ -47,19 +57,19 @@ public enum StudioAdaptiveLayoutPolicy {
     }
 
     // MARK: - 首页布局辅助
-    /// Duo 外屏竖屏等「宽 ≥450 且矮 ≤660」的矮宽竖屏首页：改用紧凑 Hero + 双锅炉并排 + 紧凑预设一屏呈现。
-    /// 普通 iPhone 首页宽度最大 440pt，永远不会命中，保持原 portraitBody。
-    public static func homePortraitCompact(width w: Double, height h: Double) -> Bool {
-        w >= 450 && w <= h && h <= 660
+    /// Duo 外屏竖屏首页：右侧竖向状态栏安全区 ≥30pt 且高度 ≤640 时命中（普通 iPhone 右侧安全区为 0，永不命中）。
+    public static func homePortraitCompact(width w: Double, height h: Double, rightSafeInset: Double = 0) -> Bool {
+        if rightSafeInset >= 30.0 && h <= 640.0 && w <= h { return true }
+        return w >= 450 && w <= h && h <= 660
     }
 
-    /// 横屏紧凑（h ≤ 520）且按原预算会退化成竖排 stacked 时，若可用宽 ≥495，改为「窄 Hero 与双锅炉同行 + 模式/热水 + 底部预设条」，
-    /// 避免 180pt 高 Hero 独占首行把双锅炉与预设挤到屏幕外。
+    /// Duo 外屏横屏（走紧凑左 rail 后宽约 470~495、高约 410~450）：使用「紧凑横幅 Hero + 双锅炉并排 + 模式/热水底栏 + 预设」一屏布局。
+    /// 普通 iPhone 横屏可用宽 ≥660 不命中此窗口，保持原版横屏布局。
     public static func homeCompactLandscapeSideBySide(width w: Double, height h: Double) -> Bool {
-        w > h && h <= 520 && w >= 495
+        w > h && h <= 520 && w >= 430 && w < 560
     }
 
-    /// 首页紧凑 Hero 在窄列（横屏同行）时的推荐宽度
+    /// 首页紧凑 Hero 在窄列时的推荐宽度
     public static func homeNarrowHeroWidth(contentW: Double) -> Double {
         min(132.0, max(96.0, contentW * 0.24))
     }
