@@ -98,7 +98,8 @@ final class V0119LitaLA_LRAndDuoLayoutTests: XCTestCase {
     func testDuoFourPosturesRouteToDedicatedLayouts() {
         // Duo 外屏竖屏（iOS 27.1 SDK 右侧竖向状态栏占宽约 90pt，实际可用宽约 370pt，rightSafeInset ≈ 90+）
         XCTAssertEqual(StudioAdaptiveLayoutPolicy.extractionBenchMode(width: 370, height: 510, horizontalRegular: false, rightSafeInset: 94), .outerCompactPortrait)
-        XCTAssertEqual(StudioAdaptiveLayoutPolicy.extractionBenchMode(width: 466, height: 500, horizontalRegular: false, rightSafeInset: 0), .outerCompactPortrait)
+        XCTAssertEqual(StudioAdaptiveLayoutPolicy.extractionBenchMode(width: 466, height: 500, horizontalRegular: false, rightSafeInset: 90), .outerCompactPortrait)
+        XCTAssertEqual(StudioAdaptiveLayoutPolicy.extractionBenchMode(width: 466, height: 500, horizontalRegular: false, rightSafeInset: 0), .phonePortrait, "宽 466 但无右侧状态栏安全区的窗口不误触外屏布局")
         // 普通 iPhone SE 矮竖屏（h≈527）rightSafeInset == 0，绝不误判为 Duo 外屏
         XCTAssertEqual(StudioAdaptiveLayoutPolicy.extractionBenchMode(width: 375, height: 527, horizontalRegular: false, rightSafeInset: 0), .phonePortrait)
         // Duo 外屏横屏走紧凑左 rail 后可用宽约 478、高约 420（内嵌可能更矮至 ~380）
