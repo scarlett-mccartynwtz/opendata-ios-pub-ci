@@ -209,6 +209,10 @@ struct AppSettings: Codable {
     var brewTempTolerance: Double = 2.5
     var preDripCompensation: Double = 0.4
     var volumeCeilingMl: Double = 160
+    /// 定重自动流速前馈补偿开关（按当前流速提前触发换段/停萃，抵消链路与泵惯性延迟）。
+    var autoWeightLeadEnabled: Bool = true
+    /// 定重额外提前量(g)：正数更提前触发，负数延后，配合自动补偿微调。
+    var weightAdvanceG: Double = 0.0
     var autoFlushEnabled: Bool = false
     var autoFlushDelayS: Int = 6
     var keepScreenOnDuringBrew: Bool = true
@@ -316,6 +320,8 @@ struct AppSettings: Codable {
         brewTempTolerance = try c.decodeIfPresent(Double.self, forKey: .brewTempTolerance) ?? d.brewTempTolerance
         preDripCompensation = try c.decodeIfPresent(Double.self, forKey: .preDripCompensation) ?? d.preDripCompensation
         volumeCeilingMl = try c.decodeIfPresent(Double.self, forKey: .volumeCeilingMl) ?? d.volumeCeilingMl
+        autoWeightLeadEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoWeightLeadEnabled) ?? d.autoWeightLeadEnabled
+        weightAdvanceG = try c.decodeIfPresent(Double.self, forKey: .weightAdvanceG) ?? d.weightAdvanceG
         autoFlushEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoFlushEnabled) ?? d.autoFlushEnabled
         autoFlushDelayS = min(15, max(3, try c.decodeIfPresent(Int.self, forKey: .autoFlushDelayS) ?? d.autoFlushDelayS))
         keepScreenOnDuringBrew = try c.decodeIfPresent(Bool.self, forKey: .keepScreenOnDuringBrew) ?? d.keepScreenOnDuringBrew

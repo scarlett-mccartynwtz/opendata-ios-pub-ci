@@ -166,6 +166,8 @@ struct LiveCurveChartView: View {
     var fixedAxes: Bool = false
     var initialTimeSeconds: Double = 40
     var referenceSamples: [BrewSample] = []
+    /// 流速显示单位标签：连秤 g/s，无秤 mL/s（仅标签展示，不改变流量数值）。
+    var flowUnitLabel: String = "mL/s"
     var height: CGFloat = 260
 
     @Environment(\.colorScheme) private var scheme
@@ -173,6 +175,10 @@ struct LiveCurveChartView: View {
 
     private var baselineVolume: Double {
         samples.first?.volume ?? 0
+    }
+
+    private func unitText(for m: CurveMetric) -> String {
+        m == .flow ? flowUnitLabel : m.unit
     }
 
     private func value(of metric: CurveMetric, sample s: BrewSample, baseVol: Double) -> Double {
@@ -349,7 +355,7 @@ struct LiveCurveChartView: View {
                      at: CGPoint(x: leftPad - 19, y: y))
         }
         // Left axis caption
-        ctx.draw(ctx.resolve(Text("\(focusMetric.title) \(focusMetric.unit)").font(.system(size: 9, weight: .medium)).foregroundColor(Theme.studioMuted(scheme))),
+        ctx.draw(ctx.resolve(Text("\(focusMetric.title) \(unitText(for: focusMetric))").font(.system(size: 9, weight: .medium)).foregroundColor(Theme.studioMuted(scheme))),
                  at: CGPoint(x: leftPad + 32, y: 7))
 
         // Bottom time axis ticks
@@ -535,7 +541,7 @@ struct LiveCurveChartView: View {
                     let txt: String
                     switch metric {
                     case .pressure: txt = String(format: "%.1f bar", v)
-                    case .flow: txt = String(format: "%.1f mL/s", v)
+                    case .flow: txt = String(format: "%.1f %@", v, flowUnitLabel)
                     case .temperature: txt = String(format: "%.1f°C", v)
                     case .yield: txt = String(format: "%.1fg", v)
                     case .water: txt = String(format: "%.0f mL", v)
@@ -603,7 +609,7 @@ struct LiveCurveChartView: View {
             Text(String(format: "%.1fs", snap.time))
                 .font(.caption.bold().monospacedDigit()).foregroundColor(Theme.studioInk(scheme))
             ForEach(visList) { m in
-                Text("\(m.title) \(String(format: m == .temperature ? "%.1f" : "%.2f", value(of: m, sample: snap, baseVol: baseVol))) \(m.unit)")
+                Text("\(m.title) \(String(format: m == .temperature ? "%.1f" : "%.2f", value(of: m, sample: snap, baseVol: baseVol))) \(unitText(for: m))")
                     .font(.caption2.monospacedDigit()).foregroundColor(m.color(scheme))
             }
         }

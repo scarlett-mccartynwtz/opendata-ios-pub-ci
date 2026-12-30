@@ -98,6 +98,15 @@ struct HistoryView: View {
 private struct ShotRowView: View {
     var shot: ShotRecord
     var accent: OHThemeKey
+    private var rowSubtitle: String {
+        let dateStr = shot.startedAt.formatted(date: .abbreviated, time: .shortened)
+        let b = shot.beanName.trimmingCharacters(in: .whitespaces)
+        if !b.isEmpty && b != "当前咖啡豆" && b != "未指定豆" {
+            return dateStr + " · " + b
+        }
+        if shot.doseG > 0 { return dateStr + String(format: " · %.0fg 粉", shot.doseG) }
+        return dateStr
+    }
     var body: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 5) {
@@ -105,9 +114,11 @@ private struct ShotRowView: View {
                     Text(shot.profileName).font(.subheadline.bold()).lineLimit(1)
                     if shot.isMock { Text("演示").font(.system(size: 9)).padding(.horizontal, 4).background(Color.orange.opacity(0.2)).clipShape(Capsule()) }
                 }
-                Text(shot.startedAt.formatted(date: .abbreviated, time: .shortened) + (shot.beanName.isEmpty ? "" : " · " + shot.beanName))
+                Text(rowSubtitle)
                     .font(.caption).foregroundStyle(Theme.adaptiveMuted)
-                Text(String(format: "出液 %.1fg · 时长 %.0fs · 峰值 %.1fbar", shot.measuredYieldG, shot.durationS, shot.peakPressure))
+                Text(shot.yieldIsPumpedEstimate == true
+                     ? String(format: "泵水估算 %.0fmL · 时长 %.0fs · 峰值 %.1fbar", shot.measuredYieldG, shot.durationS, shot.peakPressure)
+                     : String(format: "出液 %.1fg · 时长 %.0fs · 峰值 %.1fbar", shot.measuredYieldG, shot.durationS, shot.peakPressure))
                     .font(.caption2).foregroundStyle(Theme.adaptiveMuted)
                 if !shot.tasteTags.isEmpty {
                     Text(shot.tasteTags.joined(separator: " · ")).font(.caption2).foregroundStyle(accent.accent)
@@ -138,12 +149,14 @@ struct ShotDetailView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(s.profileName).font(.title2.bold())
                             Text(s.startedAt.formatted(date: .long, time: .standard)).font(.caption).foregroundStyle(Theme.adaptiveMuted)
+                            if let meta = beanMetaLine { Text(meta).font(.caption).foregroundStyle(Theme.adaptiveMuted) }
                             HStack(spacing: 10) {
-                                statBox("液重", String(format: "%.1fg", s.measuredYieldG))
+                                statBox(s.yieldIsPumpedEstimate == true ? "泵水估算" : "液重",
+                                        s.yieldIsPumpedEstimate == true ? String(format: "%.0fmL", s.measuredYieldG) : String(format: "%.1fg", s.measuredYieldG))
                                 statBox("时长", String(format: "%.0fs", s.durationS))
                                 statBox("峰值压力", String(format: "%.1fbar", s.peakPressure))
                             }
-                            CurveChartView(profile: s.profileSnapshot, samples: s.samples, showTargets: false, showWeight: true, compact: false, height: 220)
+                            ShotReplayCurveChart(shot: s, fallbackScaleFlow: model.isCurrentFlowScaleMeasured())
                         }.cardStyle()
 
                         VStack(alignment: .leading, spacing: 10) {
@@ -203,8 +216,10 @@ struct ShotDetailView: View {
                             let p = s.profileSnapshot
                             if true {
                                 Text(p.usesRecordingCurve
-                                     ? "水温 \(p.brewTempC)°C · 目标 \(Int(p.finishValue))\(p.finishKind == .weight ? "g" : "mL") · 原生 128 点无损轨迹"
+                                     ? "水温 \(p.brewTempC)°C · 目标 \(Int(p.finishValue))\(p.finishKind == .weight ? "g" : "mL") · 无损手滑轨迹"
                                      : "水温 \(p.brewTempC)°C · 目标 \(Int(p.finishValue))\(p.finishKind == .weight ? "g" : "mL") · \(p.stages.count) 阶段").font(.caption).foregroundStyle(Theme.adaptiveMuted)
+                            Text("计量来源：\(s.yieldIsPumpedEstimate == true ? "未连电子秤，出液量按机器泵水累计差值估算(mL)" : "电子秤实称净液重(g)")；流速口径：\(((s.flowIsScaleMeasured ?? model.isCurrentFlowScaleMeasured()) ? "电子秤出液流速(g/s)" : "机器泵端流量(mL/s)"))")
+                                .font(.caption2).foregroundStyle(Theme.adaptiveMuted).fixedSize(horizontal: false, vertical: true)
                             }
                         }.cardStyle()
 
@@ -277,6 +292,15 @@ struct ShotDetailView: View {
             }
         }
         return s.profileSnapshot
+    }
+
+    private var beanMetaLine: String? {
+        var parts: [String] = []
+        let b = s.beanName.trimmingCharacters(in: .whitespaces)
+        if !b.isEmpty && b != "当前咖啡豆" && b != "未指定豆" { parts.append("豆子：\(b)") }
+        if s.doseG > 0 { parts.append(String(format: "粉量 %.1fg", s.doseG)) }
+        if s.doseG > 0 && s.measuredYieldG > 0 { parts.append(String(format: "粉水比 1:%.2f", s.measuredYieldG / s.doseG)) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private func statBox(_ title: String, _ val: String) -> some View {
@@ -481,5 +505,168 @@ struct ShotCompareSheet: View {
             Text("峰值 \(String(format: "%.1f", s.peakPressure))bar").font(.caption)
             Text("标签：\(s.tasteTags.joined(separator: "、"))").font(.caption2).foregroundStyle(Theme.adaptiveMuted)
         }.frame(maxWidth: .infinity, alignment: .leading).cardStyle()
+    }
+}
+
+
+// MARK: - 历史复盘完整曲线图（压力 + 流速(g/s或mL/s) + 出液量/泵水量 + 水温，带图例与精确量程）
+
+private struct ShotReplayCurveChart: View {
+    var shot: ShotRecord
+    var fallbackScaleFlow: Bool
+
+    @State private var showPressure = true
+    @State private var showFlow = true
+    @State private var showYield = true
+    @State private var showTemp = true
+
+    private var samples: [BrewSample] { shot.samples }
+    private var flowUsesScale: Bool { shot.flowIsScaleMeasured ?? fallbackScaleFlow }
+    private var flowUnit: String { flowUsesScale ? "g/s" : "mL/s" }
+    private var yieldUsesWaterMl: Bool { shot.yieldIsPumpedEstimate == true }
+
+    private func yieldValue(_ s: BrewSample, baseVol: Double) -> Double {
+        yieldUsesWaterMl ? max(0, s.volume - baseVol) : max(0, s.weight)
+    }
+
+    private var maxDuration: Double { max(1.0, samples.last?.time ?? shot.durationS) }
+    private var peakP: Double { max(1, samples.map { $0.pressure }.max() ?? shot.peakPressure) }
+    private var pressureAxisMax: Double { max(12.0, (peakP / 3.0).rounded(.up) * 3.0) }
+    private var peakFlow: Double { samples.map { $0.flow }.max() ?? shot.peakFlow }
+    private var flowAxisMax: Double { max(flowUsesScale ? 4.0 : 4.0, (peakFlow * 1.15).rounded(.up)) }
+    private var baseVolume: Double { samples.first?.volume ?? 0 }
+    private var yieldAxisMax: Double { max(10.0, (samples.map { yieldValue($0, baseVol: baseVolume) }.max() ?? 1) * 1.12) }
+    private var avgFlow: Double {
+        guard !samples.isEmpty else { return 0 }
+        return samples.map { $0.flow }.reduce(0, +) / Double(samples.count)
+    }
+    private var tempMin: Double {
+        let vals = samples.map { $0.temp }.filter { $0 > 5 }
+        return vals.isEmpty ? 80 : max(0, (vals.min() ?? 80) - 4)
+    }
+    private var tempMax: Double {
+        let vals = samples.map { $0.temp }.filter { $0 > 5 }
+        return vals.isEmpty ? 100 : min(110, (vals.max() ?? 96) + 3)
+    }
+
+    private func legendChip(title: String, value: String, color: Color, on: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Circle().fill(on ? color : Color.gray.opacity(0.35)).frame(width: 7, height: 7)
+                Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(on ? Theme.ink : Theme.adaptiveMuted)
+                Text(value).font(.system(size: 10)).foregroundStyle(Theme.adaptiveMuted)
+            }
+            .padding(.horizontal, 7).padding(.vertical, 5)
+            .background(on ? color.opacity(0.10) : Color.gray.opacity(0.06))
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), alignment: .leading)], alignment: .leading, spacing: 6) {
+                legendChip(title: "压力", value: String(format: "%.1fbar", peakP), color: Theme.pressureBlue, on: showPressure) { showPressure.toggle() }
+                legendChip(title: "流速", value: String(format: "%.1f%@", peakFlow, flowUnit), color: Color.orange, on: showFlow) { showFlow.toggle() }
+                legendChip(title: yieldUsesWaterMl ? "泵水量" : "液重",
+                           value: yieldUsesWaterMl ? String(format: "%.0fmL", yieldAxisMax / 1.12) : String(format: "%.1fg", yieldAxisMax / 1.12),
+                           color: Theme.waterGreen, on: showYield) { showYield.toggle() }
+                legendChip(title: "水温", value: String(format: "%.0f°C", Double(shot.profileSnapshot.brewTempC)), color: Color.purple, on: showTemp) { showTemp.toggle() }
+            }
+
+            Canvas { ctx, size in
+                let leftPad: CGFloat = 26
+                let rightPad: CGFloat = 34
+                let topPad: CGFloat = 10
+                let bottomPad: CGFloat = 22
+                let w = max(1, size.width - leftPad - rightPad)
+                let h = max(1, size.height - topPad - bottomPad)
+                let totalH = topPad + h
+                let maxT = maxDuration
+                func xAt(_ t: Double) -> CGFloat { leftPad + CGFloat(max(0, min(1, t / maxT))) * w }
+                func yPressure(_ v: Double) -> CGFloat { totalH - CGFloat(max(0, min(1, v / pressureAxisMax))) * h }
+                func yFlow(_ v: Double) -> CGFloat { totalH - CGFloat(max(0, min(1, v / flowAxisMax))) * h }
+                func yYield(_ v: Double) -> CGFloat { totalH - CGFloat(max(0, min(1, v / yieldAxisMax))) * h }
+                func yTemp(_ v: Double) -> CGFloat {
+                    let span = max(1, tempMax - tempMin)
+                    return totalH - CGFloat(max(0, min(1, (v - tempMin) / span))) * h
+                }
+
+                // 网格与压力左轴刻度
+                for step in stride(from: 0.0, through: pressureAxisMax, by: 3.0) {
+                    let y = yPressure(step)
+                    var grid = Path()
+                    grid.move(to: CGPoint(x: leftPad, y: y))
+                    grid.addLine(to: CGPoint(x: leftPad + w, y: y))
+                    ctx.stroke(grid, with: .color(Theme.chartGrid.opacity(0.8)), lineWidth: 0.7)
+                    ctx.draw(ctx.resolve(Text(String(format: "%.0f", step)).font(.system(size: 9)).foregroundColor(Theme.adaptiveMuted)),
+                             at: CGPoint(x: leftPad / 2, y: y), anchor: .center)
+                }
+                // 右侧流速刻度（0 / 中值 / 峰值量程）
+                for ratio in [0.0, 0.5, 1.0] {
+                    let fv = flowAxisMax * ratio
+                    let y = totalH - CGFloat(ratio) * h
+                    ctx.draw(ctx.resolve(Text(String(format: "%.0f", fv)).font(.system(size: 9)).foregroundColor(Color.orange.opacity(0.85))),
+                             at: CGPoint(x: leftPad + w + rightPad / 2, y: y), anchor: .center)
+                }
+
+                let totalDur = max(0.01, samples.last?.time ?? maxT)
+                func drawLine(ctx: inout GraphicsContext, color: Color, width: CGFloat, dash: [CGFloat] = [], point: (BrewSample) -> (CGFloat, CGFloat)?) {
+                    guard samples.count > 1 else { return }
+                    var path = Path()
+                    var started = false
+                    for s in samples {
+                        if let (px, py) = point(s) {
+                            let pt = CGPoint(x: px, y: py)
+                            if !started { path.move(to: pt); started = true } else { path.addLine(to: pt) }
+                        }
+                    }
+                    ctx.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round, dash: dash))
+                }
+
+                // 压力目标虚线（若有曲线快照目标参考意义则叠加浅色虚线，不喧宾夺主）
+                drawLine(ctx: &ctx, color: Theme.waterGreen, width: 1.6) { s in
+                    guard showYield else { return nil }
+                    return (xAt(s.time), yYield(yieldValue(s, baseVol: baseVolume)))
+                }
+                drawLine(ctx: &ctx, color: Color.purple.opacity(0.75), width: 1.2, dash: [3, 3]) { s in
+                    guard showTemp, s.temp > 5 else { return nil }
+                    return (xAt(s.time), yTemp(s.temp))
+                }
+                drawLine(ctx: &ctx, color: Color.orange, width: 1.5) { s in
+                    guard showFlow else { return nil }
+                    return (xAt(s.time), yFlow(max(0, s.flow)))
+                }
+                drawLine(ctx: &ctx, color: Theme.pressureBlue, width: 2.2) { s in
+                    guard showPressure else { return nil }
+                    return (xAt(s.time), yPressure(s.pressure))
+                }
+
+                // 时间轴
+                let timeLabelY = topPad + h + 12
+                ctx.draw(ctx.resolve(Text("0s").font(.system(size: 9)).foregroundColor(Theme.adaptiveMuted)),
+                         at: CGPoint(x: leftPad + 8, y: timeLabelY), anchor: .center)
+                ctx.draw(ctx.resolve(Text(String(format: "%.0fs", totalDur / 2)).font(.system(size: 9)).foregroundColor(Theme.adaptiveMuted)),
+                         at: CGPoint(x: leftPad + w / 2, y: timeLabelY), anchor: .center)
+                ctx.draw(ctx.resolve(Text(String(format: "%.0fs", totalDur)).font(.system(size: 9)).foregroundColor(Theme.adaptiveMuted)),
+                         at: CGPoint(x: leftPad + w - 10, y: timeLabelY), anchor: .center)
+            }
+            .frame(height: 230)
+            .background(Theme.softCard.opacity(0.55))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+
+            Text("量程：左轴压力 0–\(Int(pressureAxisMax)) bar · 右轴流速 0–\(String(format: "%.1f", flowAxisMax)) \(flowUnit) · \(yieldUsesWaterMl ? "泵水量满幅" : "液重满幅") 0–\(String(format: "%.1f", yieldAxisMax)) \(yieldUsesWaterMl ? "mL" : "g") · 水温 \(String(format: "%.0f", tempMin))–\(String(format: "%.0f", tempMax))°C（点击上方胶囊可显隐单条曲线）")
+                .font(.system(size: 10)).foregroundStyle(Theme.adaptiveMuted).fixedSize(horizontal: false, vertical: true)
+
+            let pList = samples.map { $0.pressure }
+            let avgP = pList.isEmpty ? shot.avgPressure : pList.reduce(0, +) / Double(pList.count)
+            Text(String(format: "均值压力 %.2f bar · 平均流速 %.2f %@ · 峰值流速 %.2f %@",
+                        avgP, avgFlow, flowUnit, peakFlow, flowUnit))
+                .font(.caption2).foregroundStyle(Theme.adaptiveMuted)
+            Text(yieldUsesWaterMl
+                 ? String(format: "计量方式：无秤泵水估算（%dmL 为本杯泵端累计净增水量）", Int(shot.measuredYieldG.rounded()))
+                 : String(format: "计量方式：电子秤实称净出液（峰值液重 %.1fg）", samples.map { $0.weight }.max() ?? shot.measuredYieldG))
+                .font(.caption2).foregroundStyle(Theme.adaptiveMuted)
+        }
     }
 }

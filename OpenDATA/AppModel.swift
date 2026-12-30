@@ -109,6 +109,11 @@ final class AppModel: ObservableObject {
     private var trackerNonBrewTicks = 0
     private var trackerForceFreshStart = false
     private var lastTrackerCupWeightG: Double = 0
+    private var trackerFlowUsesScale = false
+    private var trackerBaselineCompMl: Double? = nil
+    private var trackerMaxScaleWeightG: Double = 0
+    private var trackerMaxNetPumpedMl: Double = 0
+    private var trackerCurveLedStart = false
     private var scaleZeroPresetAt: Date = .distantPast
     @Published private(set) var brewDisplayScaleOffsetG: Double = 0
     // MARK: - v0.8.0 新功能状态
@@ -203,6 +208,9 @@ final class AppModel: ObservableObject {
         }
         machine.litaScaleFreshProvider = { [weak self] in
             self?.currentScaleSnapshot().hasFresh ?? false
+        }
+        machine.weightLeadAdvanceProvider = { [weak self] in
+            self?.effectiveWeightLeadG() ?? 0.0
         }
         machine.litaDoseGProvider = { [weak self] in
             guard let self else { return 20.0 }
@@ -549,6 +557,40 @@ final class AppModel: ObservableObject {
 
     /// 实时展示与曲线统计流量：有电子秤一律用秤的出液流速；秤在但数据不新鲜返回 0（不用机器泵流量冒充）；
     /// 完全没连任何秤时才回退机器泵流量估算，保证无秤用户曲线不全为 0。
+    /// 定重提前补偿总克数（自动流速前馈 + 手动额外提前量），手滑定重停、曲线定重停与托管分段液重共用同一口径。
+    func effectiveWeightLeadG() -> Double {
+        let fState = sampleScaleFlowState()
+        return WeightTargetLead.effectiveAdvanceG(flowGPerS: fState.flowMlS,
+                                                 autoEnabled: settings.autoWeightLeadEnabled,
+                                                 manualExtraG: settings.weightAdvanceG)
+    }
+
+    /// 本杯曲线采样的流量值：开杯锁定口径（有秤恒用秤出液流速，秤不新鲜为 0 不回退泵；无秤恒用泵流量 mL/s），保证一条曲线单位纯一。
+    private func sampleLockedCupFlowMlS(usesScale: Bool) -> Double {
+        if usesScale {
+            let hasBridge = !scale.isConnected
+            let s = currentScaleSnapshot(bridgePresent: hasBridge)
+            let nowT = Date().timeIntervalSince1970
+            if s.hasFresh, nowT - lastScaleFlowSampleAtS >= 0.06 {
+                lastScaleFlowSampleAtS = nowT
+                scaleFlowEstimator.addSample(time: nowT, weightG: s.weight)
+            }
+            return ScaleFlowReference.resolve(
+                directConnected: scale.isConnected,
+                directFresh: s.hasFresh && scale.isConnected,
+                directScaleFlowMlS: scale.flowMlS,
+                bridgeScalePresent: hasBridge,
+                bridgeTelemetryFresh: s.hasFresh && !scale.isConnected,
+                bridgeWeightRateG: machine.telemetry.weightRateG,
+                weightDerivedFlowMlS: scaleFlowEstimator.latestFlowMlS,
+                machinePumpFallbackFlowMlS: 0
+            ).flowMlS
+        }
+        let m = machine
+        let pf = m.estimatedFlowMlS > 0.05 ? m.estimatedFlowMlS : m.telemetry.flowMlS
+        return (pf.isFinite && pf > 0) ? min(15.0, pf) : 0
+    }
+
     func currentDisplayFlowMlS() -> Double {
         sampleScaleFlowState().flowMlS
     }
@@ -810,8 +852,10 @@ final class AppModel: ObservableObject {
 
         let mStatus = machine.runStatus
         let inBrewMode = (mStatus == .profile || mStatus == .manual || mStatus == .freeVariable || machine.isFreeModeTransitioning || machine.litaFreeSessionLive)
+        // 机身仍在连续运行时切手滑/接管不强制拆杯（避免一条完整萃取被拆成 2s 碎片 + 44s 手滑两条记录）；停机回 idle 后再启动才拆新杯
+        let allowForcedSplit = trackerForceFreshStart && (trackerNonBrewTicks > 0 || machine.runStatus == .idle || machine.runStatus == .unknown)
         let enteringNewBrewSession = BrewSessionClockPolicy.shouldStartNewSession(
-            inBrewMode: inBrewMode, trackerActive: trackerActive, forceFreshStart: trackerForceFreshStart)
+            inBrewMode: inBrewMode, trackerActive: trackerActive, forceFreshStart: allowForcedSplit)
 
         if enteringNewBrewSession {
             // 真正的新一杯才重置计时零点与曲线：短停泵/状态位抖动不再触发此分支，彻底根治计时乱跳与曲线清掉重画
@@ -846,6 +890,11 @@ final class AppModel: ObservableObject {
             trackerLastFreeMode = machine.freeSessionMode
             trackerScaleLossTicks = 0
             scaleFlowEstimator.reset()
+            trackerFlowUsesScale = scale.isConnected || isBridgeScalePresent() || machine.isMockMode
+            trackerBaselineCompMl = nil
+            trackerMaxScaleWeightG = 0
+            trackerMaxNetPumpedMl = 0
+            trackerCurveLedStart = (mStatus == .profile || machine.isHostCurveActive)
         }
         trackerWasInBrewMode = inBrewMode
 
@@ -903,8 +952,13 @@ final class AppModel: ObservableObject {
             trackerHadFreeHand = true
             trackerLastFreeMode = machine.freeSessionMode
         }
+        if trackerBaselineCompMl == nil { trackerBaselineCompMl = vc.compensated }
+        let netPumpedMl = max(0, vc.compensated - (trackerBaselineCompMl ?? vc.compensated))
+        trackerMaxNetPumpedMl = max(trackerMaxNetPumpedMl, netPumpedMl)
+        if scaleSnap.hasFresh { trackerMaxScaleWeightG = max(trackerMaxScaleWeightG, w) }
+        let sampledFlow = sampleLockedCupFlowMlS(usesScale: trackerFlowUsesScale)
         trackerSamples.append(BrewSample(seq: trackerSamples.count, time: elapsed, machineTime: t.elapsedSeconds,
-                                         pressure: t.pressureBar, flow: currentDisplayFlowMlS(), weight: w, volume: vc.compensated, temp: t.brewTempC))
+                                         pressure: t.pressureBar, flow: sampledFlow, weight: w, volume: vc.compensated, temp: t.brewTempC))
         trackerLastSampleDate = Date()
         liveCurveSamples = trackerSamples
         liveTrackerStartDate = trackerStart
@@ -921,10 +975,12 @@ final class AppModel: ObservableObject {
                 }
             } else {
                 trackerScaleLossTicks = 0
-                if FreehandLiveLogic.isAutoStopReached(netWeightG: w, targetWeightG: freeAutoStopWeightG, enabled: true) {
+                let adv = effectiveWeightLeadG()
+                if WeightTargetLead.isReached(netWeightG: w, targetG: freeAutoStopWeightG, preDripG: 0, advanceG: adv) {
                     freeAutoStopEnabled = false
                     let targetStr = String(format: "%.0f", freeAutoStopWeightG)
-                    requestSafetyAutoStop(reason: "已达目标液重 \(targetStr)g，已自动停泵")
+                    let wStr = String(format: "%.1f", w)
+                    requestSafetyAutoStop(reason: "已达目标液重 \(targetStr)g（净液重 \(wStr)g 提前触发，含停泵延迟补偿），已自动停泵")
                 }
             }
         } else if mStatus != .freeVariable && !machine.litaFreeSessionLive {
@@ -937,8 +993,8 @@ final class AppModel: ObservableObject {
         if (inBrewMode || machine.isHostCurveActive) && (mStatus == .profile || machine.isHostCurveActive || (machine.machineModel.isLita && (mStatus == .manual || mStatus == .freeVariable))) && elapsed > 2.0 && !machine.litaFreeSessionLive {
             let tp = machine.isHostCurveActive ? (machine.activeHostProfile ?? trackerProfile) : trackerProfile
             if let tp = tp, tp.finishKind == .weight, tp.finishValue > 0, scaleSnap.hasFresh, !trackerHadFreeHand {
-                if w >= max(5.0, tp.finishValue - settings.preDripCompensation) {
-                    requestSafetyAutoStop(reason: "已达目标液重 \(Int((tp.finishValue).rounded()))g（App 辅助停泵）")
+                if WeightTargetLead.isReached(netWeightG: w, targetG: tp.finishValue, preDripG: settings.preDripCompensation, advanceG: effectiveWeightLeadG()) {
+                    requestSafetyAutoStop(reason: "已达目标液重 \(Int((tp.finishValue).rounded()))g（含停泵延迟提前补偿，App 辅助停泵）")
                 }
             }
             if !scaleSnap.hasFresh && vc.compensated >= settings.volumeCeilingMl, settings.volumeCeilingMl > 20 {
@@ -991,6 +1047,11 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func cleanHistoryBeanName() -> String {
+        let raw = (preparedBean?.name ?? settings.beanInput.beanName).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw.isEmpty || raw == "当前咖啡豆") ? "未指定豆" : raw
+    }
+
     private func persistTrackerShot(finishSuffix: String?) {
         guard trackerActive || !trackerSamples.isEmpty else { return }
         trackerActive = false
@@ -999,34 +1060,46 @@ final class AppModel: ObservableObject {
         let t = machine.telemetry
         // 历史记录的时长/结束时刻对齐曲线最后一个采样点，不把停机后等待归档的几秒空档算进杯时长
         let elapsed = trackerSamples.last?.time ?? max(0, Date().timeIntervalSince(trackerStart))
+        let duration = (elapsed * 10).rounded() / 10
+        // 过滤极短碎片与空跑假启动（泵从未出水且未出压），不进历史库
+        if duration < 3.0 || (trackerPeakP < 0.5 && trackerMaxNetPumpedMl < 5.0 && trackerMaxScaleWeightG < 3.0) {
+            log("跳过未出水/极短空跑历史归档（时长 \(String(format: "%.1f", duration))s，峰值 \(String(format: "%.1f", trackerPeakP))bar）")
+            trackerSamples.removeAll()
+            return
+        }
         let scaleSnap = currentScaleSnapshot()
-        let w = scaleSnap.hasFresh ? max(0, scaleSnap.weight - trackerBaselineWeight) : (trackerSamples.last?.weight ?? 0)
+        let liveNetW = scaleSnap.hasFresh ? max(0, scaleSnap.weight - trackerBaselineWeight) : 0
+        // 归档时用户常已端走杯子，秤实时值已归 0：必须取本杯采样历史峰值与实时值的最大者，绝不被 0 覆盖！
+        let sampledPeakW = trackerSamples.map { $0.weight }.max() ?? 0
+        let scaleYield = max(trackerMaxScaleWeightG, max(liveNetW, sampledPeakW))
+        let yieldIsEst = scaleYield < 0.5
+        let yield = (yieldIsEst ? trackerMaxNetPumpedMl : scaleYield).rounded()
         let pressures = trackerSamples.map { $0.pressure }
         let avgP = pressures.isEmpty ? trackerPeakP : pressures.reduce(0, +) / Double(pressures.count)
-        let yield = w.rounded()
-        let duration = (elapsed * 10).rounded() / 10
         let p = trackerProfile ?? selectedProfile
         var name = (mStatus == .manual && !trackerHadFreeHand) ? "手动萃取" : p.name
         var snapshot = p
         if trackerHadFreeHand {
-            name = trackerLastFreeMode == .pressure ? "自由手滑变压" : "自由手滑变流"
+            let baseHandName = trackerLastFreeMode == .pressure ? "自由手滑变压" : "自由手滑变流"
+            name = trackerCurveLedStart ? "\(p.name) · 手滑接管" : baseHandName
             let brewC: Int = t.brewTempC > 1 ? Int(t.brewTempC.rounded()) : machine.config.brewTempTarget
             let rawPts = trackerSamples.map { FreeCurvePoint(tMs: Int(($0.time * 1000).rounded()), pressure: $0.pressure, flow: $0.flow, volumeMl: $0.volume, weightG: $0.weight) }
             let rec = FreeCurveRecording(mode: trackerLastFreeMode, points: rawPts)
-            if let built = FreeCurveLosslessBuilder.build(recording: rec, brewTempC: brewC, name: name) {
+            if let built = FreeCurveLosslessBuilder.build(recording: rec, brewTempC: brewC, name: baseHandName) {
                 snapshot = built
-            } else if let compressed = FreehandRecordingCompressor.compress(samples: trackerSamples.map { FreehandSample(t: $0.time, pressure: $0.pressure, flow: $0.flow) }, mode: trackerLastFreeMode, brewTempC: brewC, name: name) {
+            } else if let compressed = FreehandRecordingCompressor.compress(samples: trackerSamples.map { FreehandSample(t: $0.time, pressure: $0.pressure, flow: $0.flow) }, mode: trackerLastFreeMode, brewTempC: brewC, name: baseHandName) {
                 snapshot = compressed
             }
         }
         if let suffix = finishSuffix { name += suffix }
         var shot = ShotRecord(startedAt: trackerStart, endedAt: trackerStart.addingTimeInterval(max(0.1, duration)), profileId: snapshot.id, profileName: name,
-                              profileSnapshot: snapshot, beanName: preparedBean?.name ?? settings.beanInput.beanName,
+                              profileSnapshot: snapshot, beanName: cleanHistoryBeanName(),
                               doseG: preparedBean != nil ? settings.preparedDoseG : settings.beanInput.doseG,
                               targetYieldG: snapshot.finishKind == .weight ? snapshot.finishValue : 0,
                               measuredYieldG: yield, durationS: max(0.1, duration), peakPressure: trackerPeakP,
                               avgPressure: avgP, peakFlow: trackerSamples.map { $0.flow }.max() ?? 0,
-                              samples: trackerSamples, isMock: machine.isMockMode)
+                              samples: trackerSamples, isMock: machine.isMockMode,
+                              flowIsScaleMeasured: trackerFlowUsesScale, yieldIsPumpedEstimate: yieldIsEst)
         if let ctx = pourOverLogContext {
             let ctxEnd = ctx.endedAt
             let withinTime = (ctxEnd == nil || Date().timeIntervalSince(ctxEnd!) < 6.0) && trackerStart >= ctx.startedAt.addingTimeInterval(-5)

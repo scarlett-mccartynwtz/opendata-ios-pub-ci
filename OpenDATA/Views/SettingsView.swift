@@ -109,6 +109,16 @@ struct SettingsView: View {
                     }
                     HStack { Text("水温容差（±°C）"); Spacer(); Stepper("\(String(format: "%.1f", model.settings.brewTempTolerance))", value: $model.settings.brewTempTolerance, in: 0.1...5, step: 0.1) }
                     HStack { Text("无秤液重曲线泵水量上限（mL）"); Spacer(); Stepper("\(Int(model.settings.volumeCeilingMl))", value: $model.settings.volumeCeilingMl, in: 60...200, step: 5) }
+                    Toggle("定重自动提前补偿（按流速预估停泵延迟）", isOn: $model.settings.autoWeightLeadEnabled)
+                    HStack {
+                        Text("定重额外提前量")
+                        Spacer()
+                        Text(model.settings.weightAdvanceG == 0 ? "0.0g（标准）" : String(format: "%+.1fg", model.settings.weightAdvanceG))
+                            .foregroundStyle(Theme.muted)
+                    }
+                    Slider(value: $model.settings.weightAdvanceG, in: -5...10, step: 0.5)
+                    Text("自动补偿按当前出液流速提前约 0.8 秒水量触发换段/停泵，抵消下发链路与泵惯性延迟（3g/s 时自动提前约 2.4g）。若 28g 目标仍停在 31g，把上方额外提前量调到 +0.5~+3g；若停得偏早可调负数。换段、手滑到重自停与整杯定重均生效。")
+                        .font(.caption2).foregroundStyle(Theme.muted)
                     Toggle("萃取与手滑时屏幕常亮", isOn: $model.settings.keepScreenOnDuringBrew)
                     if !machine.machineModel.isLita {
                         Toggle("萃取后自动冲水降温", isOn: $model.settings.autoFlushEnabled)
@@ -514,7 +524,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本").font(.subheadline)
                         Spacer()
-                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.10.16") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "55")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
+                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.10.17") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "56")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
                     }
                     Text("本 App 基于 OpenHOYI（GPL-2.0-only）的界面、图标、表盘、提示词与工具/权限架构移植并适配温豆季 DATA-S，非 OpenHOYI 或温豆季官方出品。协议实现参考公开开源社区资料，尚未经你的真机全面回归，请先使用演示模式和小粉量测试。")
                         .font(.caption2).foregroundStyle(Theme.muted)

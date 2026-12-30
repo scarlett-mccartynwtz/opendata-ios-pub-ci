@@ -131,7 +131,8 @@ public struct StageWeightStepper: Equatable, Sendable {
                               finishKind: FinishKind,
                               finishValue: Double,
                               preDripG: Double,
-                              wallElapsedS: TimeInterval) -> Decision {
+                              wallElapsedS: TimeInterval,
+                              weightAdvanceG: Double = 0.0) -> Decision {
         let d = min(max(dt.isFinite ? dt : 0.05, 0), 0.5)
         guard !stages.isEmpty else {
             finished = true
@@ -156,7 +157,7 @@ public struct StageWeightStepper: Equatable, Sendable {
         if wallElapsedS >= 1.5 {
             if finishKind == .weight, finishValue > 0, scaleFresh {
                 let goal = max(5.0, finishValue - max(0, preDripG))
-                if netWeightG >= goal {
+                if netWeightG + weightAdvanceG >= goal {
                     finished = true
                     finishReason = String(format: "已达整杯目标液重 %.0fg（当前净液重 %.1fg），自动停萃", finishValue, netWeightG)
                 }
@@ -202,7 +203,7 @@ public struct StageWeightStepper: Equatable, Sendable {
         let wLim = s.effectiveStageWeightG
         let timeLimitEnabled = s.duration > 0
         let timeReached = timeLimitEnabled && pumpElapsedS >= Double(s.duration)
-        let weightReached = scaleFresh && (wLim.map { (netWeightG - stageStartNetWeightG) >= $0 } ?? false)
+        let weightReached = scaleFresh && (wLim.map { (netWeightG - stageStartNetWeightG + weightAdvanceG) >= $0 } ?? false)
         let noLimitFallbackReached = (!timeLimitEnabled && wLim == nil && pumpElapsedS >= Self.noLimitFallbackDurationS)
 
         // 纯液重段安全保护：电子秤持续失联绝不按时间盲目跳段，满 15 秒直接自动安全停泵
@@ -474,5 +475,33 @@ public extension BrewProfile {
     /// 这些曲线绝不能下发给机身原生定时段表（0 秒段表在机身上无意义），必须 DATA-S 托管执行。
     var requiresStageWeightStepper: Bool {
         !usesRecordingCurve && isPourOverSeq != true && (hasStageWeightLimits || stages.contains { $0.duration <= 0 })
+    }
+}
+
+
+// MARK: - 定重提前补偿（前馈流速延迟预估 + 手动微调，纯逻辑可单测）
+
+public enum WeightTargetLead {
+    /// 根据当前出液流速估算停泵链路+泵惯性期间还会流出多少克（默认 0.8s 补偿时间窗，流速夹在 0.5...6.0 g/s）。
+    public static func autoLeadG(flowGPerS: Double, baseLeadSeconds: Double = 0.8) -> Double {
+        let f = flowGPerS.isFinite ? min(6.0, max(0.5, flowGPerS)) : 2.0
+        let raw = f * max(0.0, baseLeadSeconds)
+        return min(5.0, max(0.4, raw))
+    }
+
+    /// 总提前克数 = 自动流速前馈（开关可控）+ 手动额外提前量（正数更提前、负数延后，夹紧 -5...+10g）。
+    public static func effectiveAdvanceG(flowGPerS: Double, autoEnabled: Bool, manualExtraG: Double, baseLeadSeconds: Double = 0.8) -> Double {
+        let auto = autoEnabled ? autoLeadG(flowGPerS: flowGPerS, baseLeadSeconds: baseLeadSeconds) : 0.0
+        let manual = manualExtraG.isFinite ? min(10.0, max(-5.0, manualExtraG)) : 0.0
+        return auto + manual
+    }
+
+    public static func triggerThreshold(targetG: Double, preDripG: Double, advanceG: Double) -> Double {
+        max(3.0, targetG - max(0, preDripG) - advanceG)
+    }
+
+    public static func isReached(netWeightG: Double, targetG: Double, preDripG: Double, advanceG: Double) -> Bool {
+        guard netWeightG.isFinite, targetG > 0 else { return false }
+        return netWeightG >= triggerThreshold(targetG: targetG, preDripG: preDripG, advanceG: advanceG)
     }
 }

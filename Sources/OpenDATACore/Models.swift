@@ -496,12 +496,17 @@ public struct ShotRecord: Codable, Identifiable, Sendable {
     public var notes: String
     public var aiReview: String
     public var isMock: Bool
+    /// 本杯曲线 flow 采样口径：true=电子秤出液流速(g/s)，false=机器泵流量(mL/s)；nil 为旧记录。
+    public var flowIsScaleMeasured: Bool?
+    /// 本杯出液量是否为无秤泵端水量估算（UI 显示 mL 而非 g）；nil 为旧记录按 false 处理。
+    public var yieldIsPumpedEstimate: Bool?
 
     public init(id: UUID = UUID(), startedAt: Date, endedAt: Date, profileId: UUID, profileName: String,
                 profileSnapshot: BrewProfile, beanName: String, doseG: Double, targetYieldG: Double,
                 measuredYieldG: Double, durationS: Double, peakPressure: Double, avgPressure: Double,
                 peakFlow: Double, samples: [BrewSample], tasteTags: [String] = [], rating: Int = 0,
-                notes: String = "", aiReview: String = "", isMock: Bool = false) {
+                notes: String = "", aiReview: String = "", isMock: Bool = false,
+                flowIsScaleMeasured: Bool? = nil, yieldIsPumpedEstimate: Bool? = nil) {
         self.id = id
         self.startedAt = startedAt
         self.endedAt = endedAt
@@ -522,6 +527,8 @@ public struct ShotRecord: Codable, Identifiable, Sendable {
         self.notes = notes
         self.aiReview = aiReview
         self.isMock = isMock
+        self.flowIsScaleMeasured = flowIsScaleMeasured
+        self.yieldIsPumpedEstimate = yieldIsPumpedEstimate
     }
 
     public var ratioText: String {

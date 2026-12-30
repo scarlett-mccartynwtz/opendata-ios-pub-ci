@@ -626,7 +626,7 @@ struct ExtractionRunningView: View {
             if samples.isEmpty {
                 Text(isHostCurveSession ? "虚线=主目标 点线=限幅" : "虚线=目标 实线=实测").font(.system(size: 10)).foregroundColor(Theme.studioMuted(scheme))
             } else {
-                Text(String(format: "%.1f mL/s", model.currentDisplayFlowMlS()))
+                Text(String(format: "%.1f %@", model.currentDisplayFlowMlS(), model.isCurrentFlowScaleMeasured() ? "g/s" : "mL/s"))
                     .font(.system(size: 10, weight: .medium).monospacedDigit()).foregroundColor(CurveMetric.flow.color(scheme))
             }
         }
@@ -644,6 +644,7 @@ struct ExtractionRunningView: View {
             fixedAxes: fixedAxes,
             initialTimeSeconds: initialTime,
             referenceSamples: showReferenceOverlay ? (referenceShot?.samples ?? []) : [],
+            flowUnitLabel: model.isCurrentFlowScaleMeasured() ? "g/s" : "mL/s",
             height: height ?? 260
         )
         .onChange(of: machine.freeSessionMode) { m in
@@ -662,7 +663,7 @@ struct ExtractionRunningView: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 14) {
                 readoutDot(color: CurveMetric.water.color(scheme), label: String(format: "累计注水 %.1f mL", samples.last?.volume ?? 0))
-                readoutDot(color: CurveMetric.flow.color(scheme), label: String(format: "%@ %.1f mL/s", model.isCurrentFlowScaleMeasured() ? "秤流速" : "泵流量", model.currentDisplayFlowMlS()))
+                readoutDot(color: CurveMetric.flow.color(scheme), label: String(format: "%@ %.1f %@", model.isCurrentFlowScaleMeasured() ? "秤流速" : "泵流量", model.currentDisplayFlowMlS(), model.isCurrentFlowScaleMeasured() ? "g/s" : "mL/s"))
                 readoutDot(color: CurveMetric.temperature.color(scheme), label: String(format: "温度 %.1f °C", machine.telemetry.brewTempC))
             }
             if let startError {
@@ -1284,7 +1285,7 @@ struct ExtractionRunningView: View {
         return HStack(spacing: 0) {
             handStatCell(label: "手滑计时", value: timeStr, color: Theme.studioInk(scheme))
             handStatCell(label: "实测压力 bar", value: String(format: "%.1f", t.pressureBar), color: Theme.pressureBlue)
-            handStatCell(label: model.isCurrentFlowScaleMeasured() ? "秤流速 ml/s" : "泵流量 ml/s", value: String(format: "%.1f", model.currentDisplayFlowMlS()), color: Theme.readyGreen)
+            handStatCell(label: model.isCurrentFlowScaleMeasured() ? "秤流速 g/s" : "泵流量 ml/s", value: String(format: "%.1f", model.currentDisplayFlowMlS()), color: Theme.readyGreen)
             handStatCell(label: "秤重 g", value: weightDisplay, color: Theme.studioInk(scheme))
         }
         .padding(.vertical, 7)
@@ -1496,7 +1497,7 @@ struct ExtractionRunningView: View {
         let refScaleFlow = model.currentDisplayFlowMlS()
         let measuredVal = mode == .pressure ? machine.telemetry.pressureBar : refScaleFlow
         let secondaryVal = mode == .pressure ? refScaleFlow : machine.telemetry.pressureBar
-        let secondaryUnit = mode == .pressure ? "ml/s" : "bar"
+        let secondaryUnit = mode == .pressure ? (model.isCurrentFlowScaleMeasured() ? "g/s" : "mL/s") : "bar"
         let idleBaseTarget: Double = 0
         let targetVal = fhDragValue ?? (isHostSess ? machine.hostCurveCommandedMain : (isHandActive ? (mode == .pressure ? machine.freeTargetPressure : machine.freeTargetFlow) : (isCurveRunning ? max(0, min(upper, measuredVal)) : idleBaseTarget)))
         let isTrans = machine.isFreeModeTransitioning || fhActionBusy || takeoverInFlight || isStarting
@@ -1587,7 +1588,7 @@ struct ExtractionRunningView: View {
                 VStack(alignment: .trailing, spacing: 1) {
                     Text(mode == .pressure
                          ? "实测 \(String(format: "%.1f", measuredVal)) bar"
-                         : "\(model.isCurrentFlowScaleMeasured() ? "秤流速" : "泵流量") \(String(format: "%.1f", measuredVal)) ml/s")
+                         : "\(model.isCurrentFlowScaleMeasured() ? "秤流速" : "泵流量") \(String(format: "%.1f", measuredVal)) \(model.isCurrentFlowScaleMeasured() ? "g/s" : "mL/s")")
                         .font(.system(size: compact ? 10.5 : 12, weight: .semibold).monospacedDigit())
                         .foregroundColor(Theme.pressureBlue)
                     Text("\(mode == .pressure ? (model.isCurrentFlowScaleMeasured() ? "秤流速" : "泵流量") : "压力") \(String(format: "%.1f", secondaryVal)) \(secondaryUnit)")
@@ -2368,7 +2369,7 @@ struct CurveSeriesToggleSheet: View {
                             Circle().fill(m.color(scheme)).frame(width: 11, height: 11)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(m.title).font(.subheadline.weight(.medium)).foregroundColor(Theme.studioInk(scheme))
-                                Text("单位 \(m.unit)" + (focusMetric == m ? " · 当前左轴" : ""))
+                                Text("单位 \(m == .flow ? (model.isCurrentFlowScaleMeasured() ? "g/s" : "mL/s") : m.unit)" + (focusMetric == m ? " · 当前左轴" : ""))
                                     .font(.caption2).foregroundColor(Theme.studioMuted(scheme))
                             }
                             Spacer()
