@@ -1,4 +1,9 @@
-# OpenDATA 温豆季联合版（v0.10.19）
+# OpenDATA 温豆季联合版（v0.10.20）
+
+## v0.10.20（构建号 59）Duo 右侧竖向导航 + Liquid Glass 液态玻璃
+- Duo 外屏竖屏（右侧竖向状态栏安全区 ≥50pt 且竖屏）隐藏底部横向 tab 栏，主内容直通底部，导航以液态玻璃竖向胶囊放到右侧状态栏下方的空白带（避开顶部时钟/5G 图标区域，选中项为交互染色玻璃块）。
+- 底部 tab bar（非侧向导航机型）与工作台「返回 / 曲线 / 工具」等悬浮控制按钮在 iOS 26+ 适配原生 Liquid Glass（GlassEffectContainer + glassEffect + interactive）；内容卡片保留 STUDIO 原版实色骨架，iOS 16–25 自动回退原样式。
+
 
 ## v0.10.19 LITA LA/LR 机型开放与 iPhone Duo 内外屏适配（构建号 58）
 - 机型选择放开五款（顺序与 GeeFlow 一致）：DATA-S、LITA BA（双泵）、LITA LA（双泵·带热水）、LITA BR（单泵）、LITA LR（单泵·带热水）。

@@ -135,3 +135,21 @@ final class V0119LitaLA_LRAndDuoLayoutTests: XCTestCase {
         XCTAssertFalse(StudioAdaptiveLayoutPolicy.homePreferPortraitLayout(width: 1026, height: 680))
     }
 }
+
+final class V0120TrailingSideNavTests: XCTestCase {
+    func testDuoOuterPortraitUsesTrailingSideNav() {
+        XCTAssertTrue(StudioAdaptiveLayoutPolicy.shouldUseTrailingSideNav(width: 382, height: 644, rightSafeInset: 84))
+        XCTAssertTrue(StudioAdaptiveLayoutPolicy.shouldUseTrailingSideNav(width: 360, height: 580, rightSafeInset: 64))
+    }
+
+    func testOtherDevicesDoNotUseTrailingSideNav() {
+        // 普通 iPhone 竖屏：rightSafeInset == 0
+        XCTAssertFalse(StudioAdaptiveLayoutPolicy.shouldUseTrailingSideNav(width: 393, height: 852, rightSafeInset: 0))
+        // Duo 内屏竖屏：无右侧竖向状态栏安全区
+        XCTAssertFalse(StudioAdaptiveLayoutPolicy.shouldUseTrailingSideNav(width: 669, height: 835, rightSafeInset: 0))
+        // Duo 内屏横屏：w > h（虽有 rS=84，但横屏仍走左侧 rail）
+        XCTAssertFalse(StudioAdaptiveLayoutPolicy.shouldUseTrailingSideNav(width: 867, height: 635, rightSafeInset: 84))
+        // 外屏横屏：w > h
+        XCTAssertFalse(StudioAdaptiveLayoutPolicy.shouldUseTrailingSideNav(width: 594, height: 432, rightSafeInset: 0))
+    }
+}

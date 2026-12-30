@@ -81,6 +81,13 @@ public enum StudioAdaptiveLayoutPolicy {
         return false
     }
 
+    /// Duo 外屏竖屏右侧竖向导航模式：右侧系统竖向状态栏安全区 ≥50pt（实测约 84pt）且视口为竖屏且高度 ≥560。
+    /// 命中后底部横向 tab 栏移除、主内容直通底部，主导航以液态玻璃胶囊形式放入右侧状态栏下方空白带。
+    /// 普通 iPhone 竖屏 rightSafeInset == 0、Duo 内屏竖屏 rightSafeInset == 0，均不会命中。
+    public static func shouldUseTrailingSideNav(width w: Double, height h: Double, rightSafeInset: Double) -> Bool {
+        return rightSafeInset >= 50.0 && w < h && h >= 560.0
+    }
+
     /// 首页紧凑 Hero 在窄列时的推荐宽度
     public static func homeNarrowHeroWidth(contentW: Double) -> Double {
         min(132.0, max(96.0, contentW * 0.24))

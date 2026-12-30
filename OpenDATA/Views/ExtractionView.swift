@@ -537,9 +537,7 @@ struct ExtractionRunningView: View {
                 }
                 .foregroundColor(Theme.studioInk(scheme))
                 .padding(.horizontal, 12).padding(.vertical, 8)
-                .background(Theme.studioCard(scheme))
-                .clipShape(Capsule())
-                .overlay(Capsule().stroke(Theme.studioBorder(scheme), lineWidth: 1))
+                .studioGlassCapsule(scheme: scheme)
             }
             .accessibilityIdentifier("curveSeriesToggleBtn")
 
@@ -550,9 +548,7 @@ struct ExtractionRunningView: View {
                 }
                 .foregroundColor(Theme.studioInk(scheme))
                 .padding(.horizontal, 13).padding(.vertical, 8)
-                .background(Theme.studioCard(scheme))
-                .clipShape(Capsule())
-                .overlay(Capsule().stroke(Theme.studioBorder(scheme), lineWidth: 1))
+                .studioGlassCapsule(scheme: scheme)
             }
             .accessibilityIdentifier("extractionToolsBtn")
 
@@ -573,8 +569,7 @@ struct ExtractionRunningView: View {
                     Image(systemName: "xmark").font(.system(size: 12, weight: .bold))
                         .foregroundColor(Theme.studioMuted(scheme))
                         .frame(width: 32, height: 32)
-                        .background(Theme.studioCard(scheme))
-                        .clipShape(Circle())
+                        .studioGlassCircle(scheme: scheme)
                 }
             }
         }
@@ -1314,8 +1309,7 @@ struct ExtractionRunningView: View {
             if embeddedInHome { onExitEmbedded?() } else { model.isExtractionVisible = false }
         } label: {
             Image(systemName: "arrow.left").font(.system(size: 11, weight: .bold)).foregroundColor(Theme.studioMuted(scheme))
-                .frame(width: 26, height: 26).background(Theme.studioCard(scheme)).clipShape(Circle())
-                .overlay(Circle().stroke(Theme.studioBorder(scheme), lineWidth: 1))
+                .frame(width: 26, height: 26).studioGlassCircle(scheme: scheme)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(embeddedInHome ? "返回机器首页" : "退出萃取工作台")
@@ -1373,15 +1367,13 @@ struct ExtractionRunningView: View {
                     Button { showSeriesSheet = true } label: {
                         Text("曲线 \(visibleSet.count)/5").font(.system(size: 10.5, weight: .semibold)).foregroundColor(Theme.studioInk(scheme))
                             .padding(.horizontal, 8).padding(.vertical, 4)
-                            .background(Theme.studioCard(scheme)).clipShape(Capsule())
-                            .overlay(Capsule().stroke(Theme.studioBorder(scheme)))
+                            .studioGlassCapsule(scheme: scheme)
                     }
                     .accessibilityIdentifier("curveSeriesToggleBtn")
                     Button { showToolsMenu = true } label: {
                         Text("工具").font(.system(size: 10.5, weight: .semibold)).foregroundColor(Theme.studioInk(scheme))
                             .padding(.horizontal, 8).padding(.vertical, 4)
-                            .background(Theme.studioCard(scheme)).clipShape(Capsule())
-                            .overlay(Capsule().stroke(Theme.studioBorder(scheme)))
+                            .studioGlassCapsule(scheme: scheme)
                     }
                     .accessibilityIdentifier("extractionToolsBtn")
                 }

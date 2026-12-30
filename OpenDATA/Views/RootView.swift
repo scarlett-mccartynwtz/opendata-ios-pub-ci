@@ -113,28 +113,61 @@ struct RootView: View {
     var body: some View {
         GeometryReader { geo in
             let useRail = StudioLayoutPolicy.useRail(size: geo.size)
-            if useRail {
-                // TaskPageFrame RAIL branch: HStack [left rail (nav top + shellStatus bottom), pageContent]
-                HStack(spacing: 0) {
-                    railBar(size: geo.size)
-                    pageContent
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Theme.studioPage(scheme))
+            let useSideNav = StudioAdaptiveLayoutPolicy.shouldUseTrailingSideNav(
+                width: Double(geo.size.width),
+                height: Double(geo.size.height),
+                rightSafeInset: Double(geo.safeAreaInsets.trailing)
+            )
+            Group {
+                if useRail {
+                    // TaskPageFrame RAIL branch: HStack [left rail (nav top + shellStatus bottom), pageContent]
+                    HStack(spacing: 0) {
+                        railBar(size: geo.size)
+                        pageContent
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Theme.studioPage(scheme))
+                    }
+                    .background(Theme.shellBg(scheme))
+                } else if useSideNav {
+                    // Duo 外屏竖屏：移除底部横向 tab 栏，主内容直通底部；导航移到右侧竖向状态栏下方空白区
+                    VStack(spacing: 0) {
+                        shellStatusBar
+                        pageContent
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Theme.studioPage(scheme))
+                    }
+                    .background(Theme.shellBg(scheme))
+                } else {
+                    // TaskPageFrame BOTTOM branch: shellStatusBar + pageContent + bottomBar
+                    VStack(spacing: 0) {
+                        shellStatusBar
+                        pageContent
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(Theme.studioPage(scheme))
+                        bottomBar
+                    }
+                    .background(Theme.shellBg(scheme))
                 }
-                .background(Theme.shellBg(scheme))
-            } else {
-                // TaskPageFrame BOTTOM branch: shellStatusBar + pageContent + bottomBar
-                VStack(spacing: 0) {
-                    shellStatusBar
-                    pageContent
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Theme.studioPage(scheme))
-                    bottomBar
+            }
+            .overlay(alignment: .topLeading) {
+                if useSideNav {
+                    let itemWidth: CGFloat = 52
+                    let itemHeight: CGFloat = 46
+                    let itemSpacing: CGFloat = 4
+                    let hPad: CGFloat = 6
+                    let railW = itemWidth + hPad * 2
+                    let count = CGFloat(visibleDests.count)
+                    let totalH = count * itemHeight + max(0, count - 1) * itemSpacing + hPad * 2
+                    let xPos = geo.size.width + (geo.safeAreaInsets.trailing - railW) / 2
+                    let yPos = max(170, geo.size.height - 36 - totalH)
+                    sideGlassNav(itemWidth: itemWidth, itemHeight: itemHeight, itemSpacing: itemSpacing, hPad: hPad)
+                        .frame(width: railW, height: totalH)
+                        .offset(x: xPos, y: yPos)
+                        .zIndex(30)
                 }
-                .background(Theme.shellBg(scheme))
             }
         }
-        .background(Theme.shellBg(scheme))
+        .background(Theme.shellBg(scheme).ignoresSafeArea())
         .overlay(alignment: .top) {
             VStack(spacing: 8) {
                 crossPageActivityPills
@@ -747,8 +780,139 @@ struct RootView: View {
         .buttonStyle(.plain)
     }
 
+    // MARK: Duo 外屏右侧竖向液态玻璃导航胶囊（参考竖向悬浮胶囊：外层玻璃胶囊 + 选中项交互染色玻璃块）
+    private func sideGlassNav(itemWidth: CGFloat, itemHeight: CGFloat, itemSpacing: CGFloat, hPad: CGFloat) -> some View {
+        let content = VStack(spacing: itemSpacing) {
+            ForEach(visibleDests, id: \.self) { item in
+                let activeDest: OHDest = model.isExtractionVisible ? .home : destination
+                let isActive = activeDest == item
+                Button {
+                    if model.isExtractionVisible {
+                        model.showToast("萃取进行中，暂不可切换页面")
+                        return
+                    }
+                    destination = item
+                } label: {
+                    sideNavItemLabel(item: item, isActive: isActive, itemWidth: itemWidth, itemHeight: itemHeight)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(item.label)
+                .accessibilityIdentifier("duoSideNav_\(item.rawValue)")
+            }
+        }
+        .padding(hPad)
+        return sideGlassNavContainer(content: content)
+    }
+
+    @ViewBuilder
+    private func sideGlassNavContainer<Content: View>(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 6) {
+                content
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 30, style: .continuous))
+            }
+        } else {
+            content
+                .background(Theme.studioCard(scheme))
+                .clipShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
+                .shadow(color: Color.black.opacity(0.12), radius: 10, x: 0, y: 4)
+        }
+    }
+
+    @ViewBuilder
+    private func sideNavItemLabel(item: OHDest, isActive: Bool, itemWidth: CGFloat, itemHeight: CGFloat) -> some View {
+        let tint = isActive ? Theme.studioOnPrimary(scheme) : Theme.studioInk(scheme)
+        let base = VStack(spacing: 3) {
+            StudioNavIcon(dest: item, color: tint).frame(width: 19, height: 19)
+            Text(item.label)
+                .font(.system(size: 9.5, weight: isActive ? .bold : .medium))
+                .foregroundColor(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(width: itemWidth, height: itemHeight)
+        if #available(iOS 26.0, *) {
+            if isActive {
+                base
+                    .glassEffect(.regular.tint(Theme.shellInk(scheme)).interactive(), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            } else {
+                base
+                    .glassEffect(.identity, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            }
+        } else {
+            base
+                .background(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .fill(isActive ? Theme.shellInk(scheme) : Color.clear)
+                )
+        }
+    }
+
     // MARK: TaskNavigationView STUDIO BOTTOM (active: #111113 bg radius 14 + #FFFFFF icon/label)
     private var bottomBar: some View {
+        Group {
+            if #available(iOS 26.0, *) {
+                liquidGlassBottomBar
+            } else {
+                classicBottomBar
+            }
+        }
+    }
+
+    private var liquidGlassBottomBar: some View {
+        GlassEffectContainer(spacing: 4) {
+            HStack(spacing: 2) {
+                ForEach(visibleDests, id: \.self) { item in
+                    let activeDest: OHDest = model.isExtractionVisible ? .home : destination
+                    let isActive = activeDest == item
+                    let tint = isActive ? Theme.studioOnPrimary(scheme) : Theme.studioInk(scheme)
+                    Button {
+                        if model.isExtractionVisible {
+                            model.showToast("萃取进行中，暂不可切换页面")
+                            return
+                        }
+                        destination = item
+                    } label: {
+                        liquidGlassBottomItemLabel(item: item, isActive: isActive, tint: tint)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(5)
+            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        }
+        .padding(.horizontal, 10)
+        .padding(EdgeInsets(top: 3, leading: 0, bottom: 2, trailing: 0))
+        .background(Color.clear)
+    }
+
+    @ViewBuilder
+    private func liquidGlassBottomItemLabel(item: OHDest, isActive: Bool, tint: Color) -> some View {
+        let base = VStack(spacing: 2) {
+            StudioNavIcon(dest: item, color: tint).frame(width: 20, height: 20)
+            Text(item.label)
+                .font(.system(size: 10.5, weight: isActive ? .bold : .medium))
+                .foregroundColor(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(minHeight: 44)
+        if #available(iOS 26.0, *) {
+            if isActive {
+                base
+                    .padding(.horizontal, 2)
+                    .glassEffect(.regular.tint(Theme.shellInk(scheme)).interactive(), in: RoundedRectangle(cornerRadius: 17, style: .continuous))
+            } else {
+                base
+                    .glassEffect(.identity, in: RoundedRectangle(cornerRadius: 17, style: .continuous))
+            }
+        } else {
+            base
+        }
+    }
+
+    private var classicBottomBar: some View {
         HStack(spacing: 0) {
             ForEach(visibleDests, id: \.self) { item in
                 let activeDest: OHDest = model.isExtractionVisible ? .home : destination

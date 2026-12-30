@@ -243,6 +243,27 @@ jobs:
           capture_four "homebench"
 
           ls -la build/duo-shots >> "$LOG" 2>&1 || true
+          # 轮 4：外屏竖屏右侧液态玻璃导航专项验证 + 模拟点击右侧「设置」项测试命中
+          xcrun simctl terminate "$UDID" io.opendata.mobile >> "$LOG" 2>&1 || true
+          "$HINGE_BIN" close --wait >> "$LOG" 2>&1 || true
+          "$HINGE_BIN" orient portrait >> "$LOG" 2>&1 || true
+          xcrun simctl launch "$UDID" io.opendata.mobile -DuoDemo >> "$LOG" 2>&1 || true
+          sleep 5
+          shoot_pose "sidenav_cover_home"
+
+          xcrun simctl io --help >> "$LOG" 2>&1 || true
+          # 右侧导航胶囊 x 中心约 424pt；7 项时第 7 项「设置」中心 y 约 579pt
+          xcrun simctl io "$UDID" tap 424 579 >> "$LOG" 2>&1 || true
+          sleep 2
+          shoot_pose "sidenav_tap_points_settings"
+          # 若 tap 使用物理像素坐标（scale 3x），再测一组像素坐标
+          xcrun simctl terminate "$UDID" io.opendata.mobile >> "$LOG" 2>&1 || true
+          xcrun simctl launch "$UDID" io.opendata.mobile -DuoDemo >> "$LOG" 2>&1 || true
+          sleep 4
+          xcrun simctl io "$UDID" tap 1272 1737 >> "$LOG" 2>&1 || true
+          sleep 2
+          shoot_pose "sidenav_tap_pixels_settings"
+
           echo "=== capture done ===" >> "$LOG"
           exit 0
 

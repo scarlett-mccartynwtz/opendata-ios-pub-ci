@@ -915,3 +915,31 @@ enum StudioLayoutPolicy {
         size.width > size.height && size.height <= 500
     }
 }
+
+
+// MARK: - Liquid Glass 悬浮控制层背景（iOS 26+ 原生液态玻璃；更早系统回退原 STUDIO 实色胶囊/圆钮）
+extension View {
+    @ViewBuilder
+    func studioGlassCapsule(scheme: ColorScheme) -> some View {
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular.interactive(), in: Capsule())
+        } else {
+            self
+                .background(Theme.studioCard(scheme))
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(Theme.studioBorder(scheme), lineWidth: 1))
+        }
+    }
+
+    @ViewBuilder
+    func studioGlassCircle(scheme: ColorScheme, fallbackTint: Color? = nil) -> some View {
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular.interactive(), in: Circle())
+        } else {
+            self
+                .background(fallbackTint ?? Theme.studioCard(scheme))
+                .clipShape(Circle())
+                .overlay(Circle().stroke(Theme.studioBorder(scheme), lineWidth: 1))
+        }
+    }
+}
