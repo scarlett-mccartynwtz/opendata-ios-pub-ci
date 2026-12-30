@@ -1,4 +1,4 @@
-# OpenDATA 温豆季联合版（v0.10.21）
+# OpenDATA 温豆季联合版（v0.10.22）
 
 ## v0.10.21（构建号 60）LITA 13 mini 曲线不出水 / 休眠写 reg7 超时 / 待机锁页修复
 - LITA 150/157 点动脉冲恢复官方短按窗：ON 收到 FC05 echo 后额外保持梯度由 50/85/115ms 修正为 0/15/30ms（ON echo 立即 OFF，空中高电平约 30–55ms，对齐官方 HCI 43ms 与 exact-extract pressCoil；消除 80–175ms 长按点动导致的「泵动一下、OFF 即停、1405 仅走 0.2s 冻结」）。DATA-S 恒 100ms 不变。
