@@ -19,7 +19,7 @@ final class V0117WeightLeadAndHistoryTests: XCTestCase {
         // 手动额外 +1g 更提前；关自动后只用手动量；负数延后；夹紧范围生效
         XCTAssertEqual(WeightTargetLead.effectiveAdvanceG(flowGPerS: 3.0, autoEnabled: false, manualExtraG: 1.5), 1.5, accuracy: 0.001)
         XCTAssertEqual(WeightTargetLead.effectiveAdvanceG(flowGPerS: 3.0, autoEnabled: false, manualExtraG: -2.0), -2.0, accuracy: 0.001)
-        XCTAssertEqual(WeightTargetLead.effectiveAdvanceG(flowGPerS: 3.0, autoEnabled: true, manualExtraG: 99), auto + 10.0, accuracy: 0.001)
+        XCTAssertEqual(WeightTargetLead.effectiveAdvanceG(flowGPerS: 3.0, autoEnabled: true, manualExtraG: 99), WeightTargetLead.autoLeadG(flowGPerS: 3.0) + 10.0, accuracy: 0.001)
         XCTAssertEqual(WeightTargetLead.effectiveAdvanceG(flowGPerS: 3.0, autoEnabled: false, manualExtraG: -99), -5.0, accuracy: 0.001)
         // 低流速提前量有下限保护，高流速上限封顶
         XCTAssertGreaterThanOrEqual(WeightTargetLead.autoLeadG(flowGPerS: 0.2), 0.2)
