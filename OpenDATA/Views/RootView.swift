@@ -206,7 +206,32 @@ struct RootView: View {
         }
         .onAppear {
             model.bootstrapOnAppear()
-            showOnboarding = !UserDefaults.standard.bool(forKey: "opendata.oh.onboarded")
+            let launchArgs = ProcessInfo.processInfo.arguments
+            if launchArgs.contains("-DuoDemo") {
+                // 仅供 CI 模拟器多姿态截图验证使用：自动进入演示模式与指定页，正常用户启动不会触发
+                UserDefaults.standard.set(true, forKey: "opendata.oh.onboarded")
+                showOnboarding = false
+                if !machine.isMockMode {
+                    model.settings.isMockMode = true
+                    machine.setMockMode(true)
+                }
+                UserDefaults.standard.set("machine", forKey: "opendata.home.viewMode")
+                if launchArgs.contains("-DuoDemoBench") {
+                    model.isExtractionVisible = true
+                } else if launchArgs.contains("-DuoDemoHomeBench") {
+                    model.isExtractionVisible = false
+                    destination = .home
+                    UserDefaults.standard.set("curves", forKey: "opendata.home.viewMode")
+                } else if launchArgs.contains("-DuoDemoCurves") {
+                    model.isExtractionVisible = false
+                    destination = .curves
+                } else if launchArgs.contains("-DuoDemoHistory") {
+                    model.isExtractionVisible = false
+                    destination = .history
+                }
+            } else {
+                showOnboarding = !UserDefaults.standard.bool(forKey: "opendata.oh.onboarded")
+            }
         }
         .onChange(of: model.settings.showBeansInNav) { v in if !v && destination == .beans { destination = .home } }
         .onChange(of: model.settings.showScaleInNav) { v in if !v && destination == .scale { destination = .home } }
@@ -441,6 +466,13 @@ struct RootView: View {
                         Toggle("智能拨环（reg 28）", isOn: Binding(
                             get: { machine.config.agileRingEnabled ?? false },
                             set: { v in model.runAsyncAction("设置拨环") { try await machine.setAgileRingEnabled(v) } }
+                        ))
+                        .font(.subheadline)
+                    }
+                    if machine.capabilities.supportsHotWater {
+                        Toggle("电控热水出水（reg 1631）", isOn: Binding(
+                            get: { machine.hotWaterDispensing },
+                            set: { v in model.runAsyncAction(v ? "开启热水" : "关闭热水") { try await machine.setHotWaterDispensing(v) } }
                         ))
                         .font(.subheadline)
                     }

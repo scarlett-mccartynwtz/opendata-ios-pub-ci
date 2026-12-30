@@ -157,32 +157,59 @@ struct HomeView: View {
     }
 
     private func portraitBody(size: CGSize) -> some View {
+        // iPhone Duo 外屏竖屏等矮宽窗口（宽 ≥450 且高 ≤660）：一屏紧凑排布，普通 iPhone（宽 ≤440）不命中
+        if StudioAdaptiveLayoutPolicy.homePortraitCompact(width: Double(size.width), height: Double(size.height)) {
+            return AnyView(
+                VStack(spacing: 8) {
+                    machineHeroView(compact: true)
+                        .frame(height: 124)
+                        .overlay(alignment: .topTrailing) { todayMenuButton.scaleEffect(0.72).padding(2) }
+                    HStack(spacing: 8) {
+                        brewBoilerPanel(compact: true)
+                        steamBoilerPanel(compact: true)
+                    }
+                    if machine.capabilities.supportsHotWater {
+                        machineModeFooter
+                    }
+                    presetStripLandscape(compact: true)
+                        .padding(.top, 2)
+                    Spacer(minLength: 8)
+                }
+            )
+        }
         // MachineHomeView.onMeasure portrait: stackBoilers = contentWidthDp < 520; hero 164 / 204
         let innerW = size.width - 44
         let stackBoilers = innerW < 520
-        return VStack(spacing: 0) {
-            machineHeroView(compact: false)
-                .frame(height: stackBoilers ? 232 : 240)
-                .overlay(alignment: .topTrailing) {
-                    todayMenuButton.padding(4)
-                }
-                .padding(.bottom, 10)
+        return AnyView(
+            VStack(spacing: 0) {
+                machineHeroView(compact: false)
+                    .frame(height: stackBoilers ? 232 : 240)
+                    .overlay(alignment: .topTrailing) {
+                        todayMenuButton.padding(4)
+                    }
+                    .padding(.bottom, 10)
 
-            if stackBoilers {
-                VStack(spacing: 10) {
-                    brewBoilerPanel(compact: false)
-                    steamBoilerPanel(compact: false)
+                if stackBoilers {
+                    VStack(spacing: 10) {
+                        brewBoilerPanel(compact: false)
+                        steamBoilerPanel(compact: false)
+                    }
+                } else {
+                    HStack(spacing: 12) {
+                        brewBoilerPanel(compact: false)
+                        steamBoilerPanel(compact: false)
+                    }
                 }
-            } else {
-                HStack(spacing: 12) {
-                    brewBoilerPanel(compact: false)
-                    steamBoilerPanel(compact: false)
+
+                // LITA LA / LR 专属：竖屏保留原版模式底栏并带热水胶囊按钮（DATA-S / BA / BR 不显示，原布局完全不变）
+                if machine.capabilities.supportsHotWater {
+                    machineModeFooter
+                        .padding(.top, 8)
                 }
+                presetGrid(wide: innerW >= 560)
+                    .padding(.top, 8)
             }
-
-            presetGrid(wide: innerW >= 560)
-                .padding(.top, 8)
-        }
+        )
     }
 
     private func landscapeBody(size: CGSize) -> some View {
@@ -211,6 +238,30 @@ struct HomeView: View {
 
         let presetH: CGFloat = compact ? 48 : 72
         let presetGap: CGFloat = compact ? 8 : 12
+
+        if StudioAdaptiveLayoutPolicy.homeCompactLandscapeSideBySide(width: Double(size.width), height: Double(size.height)) {
+            // Duo 外屏横屏等宽 ≥495 的矮横屏：窄 Hero 与双锅炉同一行，避免 180pt 高 Hero 独占首行挤掉锅炉与预设
+            let heroW = CGFloat(StudioAdaptiveLayoutPolicy.homeNarrowHeroWidth(contentW: Double(contentW)))
+            return AnyView(
+                VStack(spacing: 8) {
+                    HStack(alignment: .center, spacing: 8) {
+                        machineHeroView(compact: true)
+                            .frame(width: heroW, height: 176)
+                            .overlay(alignment: .topTrailing) { todayMenuButton.scaleEffect(0.68).padding(1) }
+                        HStack(spacing: 8) {
+                            brewBoilerPanel(compact: true)
+                            steamBoilerPanel(compact: true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    machineModeFooter
+                    presetStripLandscape(compact: true)
+                        .padding(.top, 2)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 2)
+            )
+        }
 
         if b.stacked {
             return AnyView(
@@ -361,6 +412,10 @@ struct HomeView: View {
             .buttonStyle(.plain)
             .disabled(!hasMachine)
             .opacity(hasMachine ? 1 : 0.45)
+
+            if machine.capabilities.supportsHotWater {
+                hotWaterCapsuleButton
+            }
         }
         .onAppear {
             if !machine.capabilities.supportsFlowControl && freeVarMode == .flow { freeVarMode = .pressure }
@@ -372,6 +427,30 @@ struct HomeView: View {
         .background(Theme.studioCard(scheme))
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.studioBorder(scheme), lineWidth: 1))
+    }
+
+    /// 电控热水胶囊按钮（仅 LITA LA / LR 显示）：关闭态灰底「热水」，开启态橙底「关水」，与右侧「启动/停止」同一交互语言
+    private var hotWaterCapsuleButton: some View {
+        let on = machine.hotWaterDispensing
+        return Button {
+            model.runAsyncAction(on ? "关闭热水" : "开启热水") {
+                try await machine.setHotWaterDispensing(!on)
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "drop.fill").font(.system(size: 9.5))
+                Text(on ? "关水" : "热水").font(.system(size: 11.5, weight: .medium))
+            }
+            .foregroundColor(on ? Color.white : Theme.studioInk(scheme))
+            .frame(width: 60, height: 30)
+            .background(on ? Color.orange : Theme.actionIdleBg(scheme))
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(!hasMachine)
+        .opacity(hasMachine ? 1 : 0.45)
+        .accessibilityLabel(on ? "关闭电控热水" : "开启电控热水")
+        .accessibilityIdentifier("homeHotWaterButton")
     }
 
     private func modeOptionButton(_ title: String, value: StagePriority) -> some View {

@@ -1,12 +1,13 @@
 import Foundation
 
-// MARK: - 温豆季联合版：机型族与能力矩阵（DATA-S / LITA BA / LITA BR）
+// MARK: - 温豆季联合版：机型族与能力矩阵（DATA-S / LITA BA / LITA LA / LITA BR / LITA LR）
 // 依据 GeeFlow SupportedDevice、LitaCapabilitiesTest、LitaSinglePumpTest、
-// WendougeeFirmware.supportsAgileRing 与 WendougeeProfileFormat 交叉核对：
-// - DATA-S：变压/变流全支持；固件 >= 18706 走 Packed，否则 Legacy；无 LITA 拨环。
-// - LITA BA（国内双泵款）：变压/变流全支持（与 DATA-S 同一套双泵控制）；固定 Legacy；固件 >= 212 支持拨环；无电控热水。
-// - LITA BR（国内单泵款）：仅变压（手滑/曲线/录制回放均限压力维度）；固定 Legacy；固件 >= 212 支持拨环；无电控热水。
-// - LA / LR 仅为海外代码代号，不进入用户可选列表；底层保留常量以便意外广播名不崩溃。
+// WendougeeHotWaterControl、WendougeeFirmware.supportsAgileRing 与 WendougeeProfileFormat 交叉核对：
+// - DATA-S：变压/变流全支持；固件 >= 18706 走 Packed，否则 Legacy；无 LITA 拨环；无 1631 电控热水。
+// - LITA BA（双泵）：变压/变流全支持；固定 Legacy；固件 >= 212 支持拨环；无电控热水。
+// - LITA LA（双泵·带热水）：冲煮/曲线/泵控能力与 BA 完全一致（LitaCapabilitiesTest 证实仅多热水能力），额外支持 1631 电控热水出水。
+// - LITA BR（单泵）：仅变压（手滑/曲线/录制回放均限压力维度）；固定 Legacy；固件 >= 212 支持拨环；无电控热水。
+// - LITA LR（单泵·带热水）：泵控/单泵门控与 BR 完全一致，额外支持 1631 电控热水出水。
 
 public enum WendougeeMachineFamily: String, Codable, Sendable, Equatable {
     case data
@@ -20,8 +21,8 @@ public enum WendougeeMachineModel: String, Codable, CaseIterable, Sendable, Equa
     case litaLA = "litaLA"
     case litaLR = "litaLR"
 
-    /// 用户可手动选择的机型：国内真实在售的 DATA-S、LITA BA（双泵）、LITA BR（单泵）。
-    public static let userSelectable: [WendougeeMachineModel] = [.dataS, .litaBA, .litaBR]
+    /// 用户可手动选择的机型：DATA-S、LITA BA / LA / BR / LR（顺序对齐 GeeFlow SupportedDevice.all()）。
+    public static let userSelectable: [WendougeeMachineModel] = [.dataS, .litaBA, .litaLA, .litaBR, .litaLR]
 
     public var family: WendougeeMachineFamily { self == .dataS ? .data : .lita }
     public var isLita: Bool { family == .lita }
@@ -47,14 +48,14 @@ public enum WendougeeMachineModel: String, Codable, CaseIterable, Sendable, Equa
         }
     }
 
-    /// 选择器友好名称（不暴露 LA/LR）
+    /// 选择器友好名称（明确区分双/单泵与是否带热水出水）
     public var pickerLabel: String {
         switch self {
         case .dataS: return "DATA-S"
         case .litaBA: return "LITA BA（双泵）"
+        case .litaLA: return "LITA LA（双泵·带热水）"
         case .litaBR: return "LITA BR（单泵）"
-        case .litaLA: return "LITA LA（兼容）"
-        case .litaLR: return "LITA LR（兼容）"
+        case .litaLR: return "LITA LR（单泵·带热水）"
         }
     }
 
@@ -111,13 +112,13 @@ public struct WendougeeModelCapabilities: Equatable, Sendable {
 
     public var family: WendougeeMachineFamily { model.family }
 
-    /// 是否支持自由变压（全部三款国内机型均支持）
+    /// 是否支持自由变压（DATA-S / LITA 全系均支持）
     public var supportsPressureControl: Bool { true }
 
-    /// 是否支持自由变流与变流曲线下发（DATA-S、LITA BA 支持；LITA BR 单泵不支持）
+    /// 是否支持自由变流与变流曲线下发（DATA-S、LITA BA、LITA LA 双泵支持；LITA BR、LITA LR 单泵不支持）
     public var supportsFlowControl: Bool { !model.isSinglePump }
 
-    /// 是否支持电控热水出水（1631）：国内 DATA-S / LITA BA / LITA BR 均无此配置，统一关闭
+    /// 是否支持电控热水出水（0x065F = 1631）：仅 LITA LA / LR 配置热水阀；DATA-S / BA / BR 均无此配置，统一关闭
     public var supportsHotWater: Bool { model == .litaLA || model == .litaLR }
 
     /// 是否支持智能拨环（reg 28）：仅 LITA 且固件 >= 212

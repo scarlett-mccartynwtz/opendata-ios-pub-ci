@@ -291,16 +291,28 @@ struct ExtractionRunningView: View {
                 let isLandscape = geo.size.width > geo.size.height
 
                 Group {
-                    if isLandscape {
-                        if StudioLayoutPolicy.compactLandscapeExtraction(size: geo.size) {
-                            compactLandscapeBench
-                        } else if hSizeClass == .regular || geo.size.width >= 700 {
-                            // iPad 横屏专属：萃取曲线在上，手动变压大卡横铺在曲线正下方（滑轨更宽更长）
-                            ipadLandscapeBench(elapsed: elapsed)
-                        } else {
-                            landscapeBench(elapsed: elapsed)
-                        }
-                    } else {
+                    switch StudioAdaptiveLayoutPolicy.extractionBenchMode(
+                        width: Double(geo.size.width),
+                        height: Double(geo.size.height),
+                        horizontalRegular: hSizeClass == .regular
+                    ) {
+                    case .compactPhoneLandscape:
+                        compactLandscapeBench
+                    case .outerCompactLandscape:
+                        // Duo 外屏横屏等窄横屏：上方全宽曲线+右侧启停，下方全宽手滑大卡与超宽滑轨
+                        outerCompactLandscapeBench(elapsed: elapsed, size: geo.size)
+                    case .ipadStackedLandscape:
+                        // iPad 与 Duo 内屏横屏：萃取曲线在上，手动变压大卡横铺在曲线正下方（滑轨更宽更长）
+                        ipadLandscapeBench(elapsed: elapsed)
+                    case .classicLandscape:
+                        landscapeBench(elapsed: elapsed)
+                    case .outerCompactPortrait:
+                        // Duo 外屏竖屏：曲线 + 全宽手滑大卡 + 预设一屏同框，滑轨在拇指正中区
+                        outerCompactPortraitBench(elapsed: elapsed, size: geo.size)
+                    case .widePortrait:
+                        // Duo 内屏竖屏（含内屏近方窗口）：曲线弹性高 + 全宽非紧凑手滑大卡 + 启停紧跟卡底一屏呈现
+                        widePortraitBench(elapsed: elapsed, size: geo.size)
+                    case .phonePortrait:
                         portraitBench(elapsed: elapsed)
                     }
                 }
@@ -1234,6 +1246,251 @@ struct ExtractionRunningView: View {
                 Color.clear.frame(height: 24)
             }
             .padding(14)
+        }
+    }
+
+    // MARK: - iPhone Duo 专属自适应工作台（复用原版组件；普通 iPhone/iPad 尺寸不会进入以下分支）
+
+    /// 紧凑内联启停主按钮（与 ipadPrimaryActionButton 同一逻辑与 accessibilityIdentifier，仅高度/字号可调）；
+    /// 每个 Bench 分支内只放一枚启停主按钮，绝不同屏重复。
+    private func benchInlineActionButton(height: CGFloat, fontSize: CGFloat = 13) -> some View {
+        Group {
+            if isLiveRunning || stopping || stopUnconfirmed {
+                Button { stopBrewNow() } label: {
+                    HStack(spacing: 5) {
+                        if stopping { ProgressView().tint(Color.white).scaleEffect(0.75) }
+                        Text(stopping ? "停止中…" : (stopUnconfirmed ? "再点停止" : "立即停止")).font(.system(size: fontSize, weight: .bold)).lineLimit(1)
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity).frame(height: height)
+                    .background(Theme.stopRed)
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("workbenchStopBtn")
+            } else if freehandModePref {
+                Button {
+                    if let blocker = freeHandStartBlocker {
+                        model.showToast(blocker)
+                    } else {
+                        startFreeHandBrew()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if isStarting { ProgressView().tint(freeHandStartBlocker == nil ? Theme.studioOnPrimary(scheme) : Theme.studioMuted(scheme)).scaleEffect(0.75) }
+                        Image(systemName: "hand.draw.fill").font(.system(size: fontSize - 1))
+                        Text(isStarting ? (startStageText.isEmpty ? "准备中…" : startStageText) : (finished ? "再来一杯自由手滑" : "开始自由手滑"))
+                            .font(.system(size: fontSize, weight: .semibold)).lineLimit(1)
+                    }
+                    .foregroundColor(freeHandStartBlocker == nil ? Theme.studioOnPrimary(scheme) : Theme.studioMuted(scheme))
+                    .frame(maxWidth: .infinity).frame(height: height)
+                    .background(freeHandStartBlocker == nil ? Theme.studioPrimary(scheme) : Theme.actionIdleBg(scheme))
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(isStarting)
+                .accessibilityIdentifier("workbenchFreehandStartBtn")
+            } else {
+                Button { if canStartNow || isStarting { startBrew() } else { model.showToast(startBlockerReason) } } label: {
+                    HStack(spacing: 5) {
+                        if isStarting { ProgressView().tint(Theme.studioOnPrimary(scheme)).scaleEffect(0.75) }
+                        Text(isStarting ? "准备中…" : (finished ? "再来一杯" : "开始萃取")).font(.system(size: fontSize, weight: .semibold)).lineLimit(1)
+                    }
+                    .foregroundColor(Theme.studioOnPrimary(scheme))
+                    .frame(maxWidth: .infinity).frame(height: height)
+                    .background(canStartNow || isStarting ? Theme.studioPrimary(scheme) : Theme.actionIdleBg(scheme))
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(isStarting)
+                .accessibilityIdentifier("workbenchStartBtn")
+            }
+        }
+    }
+
+    private var benchBackCircleButton: some View {
+        Button {
+            if embeddedInHome { onExitEmbedded?() } else { model.isExtractionVisible = false }
+        } label: {
+            Image(systemName: "arrow.left").font(.system(size: 11, weight: .bold)).foregroundColor(Theme.studioMuted(scheme))
+                .frame(width: 26, height: 26).background(Theme.studioCard(scheme)).clipShape(Circle())
+                .overlay(Circle().stroke(Theme.studioBorder(scheme), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(embeddedInHome ? "返回机器首页" : "退出萃取工作台")
+    }
+
+    /// Duo 外屏竖屏：顶行（返回 + 曲线/自由切换 + 全宽启停）+ 曲线 + 固定 compact 手滑大卡 + 预设一排。
+    /// 曲线高度按可用高自动配平（固定部分约 415pt），外置/内嵌都能把滑轨放在屏幕中央黄金拇指区。
+    private func outerCompactPortraitBench(elapsed: Double, size: CGSize) -> some View {
+        let modeLocked = benchRunStatus != .idle || machine.isFreeModeTransitioning
+        let chartH = max(76.0, min(150.0, Double(size.height) - 415.0))
+        return ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    benchBackCircleButton
+                    extractionModePickerBar(compact: true)
+                        .frame(width: 150)
+                        .disabled(modeLocked)
+                        .opacity(modeLocked ? 0.65 : 1.0)
+                    benchInlineActionButton(height: 36, fontSize: 12.5)
+                        .frame(maxWidth: .infinity)
+                }
+                .frame(height: 36)
+
+                curveTitleBlock
+                liveCurveChart(height: CGFloat(chartH))
+
+                // 待机/运行/接管前后恒为同一张 compact 固定尺寸大卡，滑轨全宽
+                freehandUnifiedCard(compact: true)
+
+                HStack(spacing: 8) {
+                    ForEach(1...4, id: \.self) { slot in compactSlotPill(slot: slot) }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, embeddedInHome ? 2 : 6)
+            .padding(.bottom, 8)
+        }
+    }
+
+    /// Duo 外屏横屏：上方左曲线（宽）+ 右侧启停/模式，下方全宽手滑大卡（滑轨宽 >500pt）。
+    /// 大卡固定在页面下方全宽渲染 compact: true，接管前后位置尺寸恒定；矮屏下底部预设轻滚即达。
+    private func outerCompactLandscapeBench(elapsed: Double, size: CGSize) -> some View {
+        let modeLocked = benchRunStatus != .idle || machine.isFreeModeTransitioning
+        return ScrollView(showsIndicators: false) {
+            VStack(spacing: 6) {
+                HStack(spacing: 8) {
+                    benchBackCircleButton
+                    Circle().fill((statusCaption == "萃取中" || statusCaption == "自由手滑中") ? Theme.readyGreen : Theme.studioMuted(scheme)).frame(width: 7, height: 7)
+                    Text(profile.name).font(.system(size: 12.5, weight: .semibold)).foregroundColor(Theme.studioInk(scheme)).lineLimit(1)
+                    Text(statusCaption).font(.system(size: 10)).foregroundColor(Theme.studioMuted(scheme))
+                    Spacer(minLength: 4)
+                    Button { showSeriesSheet = true } label: {
+                        Text("曲线 \(visibleSet.count)/5").font(.system(size: 11, weight: .semibold)).foregroundColor(Theme.studioInk(scheme))
+                            .padding(.horizontal, 9).padding(.vertical, 4)
+                            .background(Theme.studioCard(scheme)).clipShape(Capsule())
+                            .overlay(Capsule().stroke(Theme.studioBorder(scheme)))
+                    }
+                    .accessibilityIdentifier("curveSeriesToggleBtn")
+                    Button { showToolsMenu = true } label: {
+                        Text("工具").font(.system(size: 11, weight: .semibold)).foregroundColor(Theme.studioInk(scheme))
+                            .padding(.horizontal, 10).padding(.vertical, 4)
+                            .background(Theme.studioCard(scheme)).clipShape(Capsule())
+                            .overlay(Capsule().stroke(Theme.studioBorder(scheme)))
+                    }
+                    .accessibilityIdentifier("extractionToolsBtn")
+                }
+                .frame(height: 28)
+
+                HStack(alignment: .top, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        legendRow
+                        liveCurveChart(height: 86)
+                        HStack(spacing: 10) {
+                            readoutDot(color: CurveMetric.pressure.color(scheme), label: String(format: "%.1fbar", machine.telemetry.pressureBar))
+                            readoutDot(color: CurveMetric.water.color(scheme), label: String(format: "%.0fmL", max(0, machine.telemetry.volumeMl - (samples.first?.volume ?? 0))))
+                            readoutDot(color: CurveMetric.temperature.color(scheme), label: String(format: "%.1f°C", machine.telemetry.brewTempC))
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .top)
+
+                    VStack(spacing: 6) {
+                        benchInlineActionButton(height: 38, fontSize: 13)
+                        extractionModePickerBar(compact: true)
+                            .disabled(modeLocked)
+                            .opacity(modeLocked ? 0.65 : 1.0)
+                        HStack(spacing: 6) {
+                            Button { showDoseSheet = true } label: {
+                                Text("调豆").font(.system(size: 11.5, weight: .medium)).foregroundColor(Theme.studioInk(scheme))
+                                    .frame(maxWidth: .infinity).frame(height: 28)
+                                    .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 7))
+                                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Theme.studioBorder(scheme)))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isLiveRunning)
+                            Button { showBeanSheet = true } label: {
+                                Text("选豆").font(.system(size: 11.5, weight: .medium)).foregroundColor(Theme.studioInk(scheme))
+                                    .frame(maxWidth: .infinity).frame(height: 28)
+                                    .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 7))
+                                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Theme.studioBorder(scheme)))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isLiveRunning)
+                        }
+                    }
+                    .frame(width: 166)
+                }
+
+                freehandUnifiedCard(compact: true)
+
+                HStack(spacing: 8) {
+                    ForEach(1...4, id: \.self) { slot in compactSlotPill(slot: slot) }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, embeddedInHome ? 2 : 6)
+            .padding(.bottom, 10)
+        }
+    }
+
+    /// Duo 内屏竖屏：曲线（弹性配平高）+ 手滑大卡正下方 + 全宽启停行紧跟手滑卡正下方，一屏完整呈现主交互；
+    /// 手滑大卡恒以 compact: false 全宽渲染，绝不随接管状态改变骨架。
+    private func widePortraitBench(elapsed: Double, size: CGSize) -> some View {
+        let modeLocked = benchRunStatus != .idle || machine.isFreeModeTransitioning
+        // 固定开销（顶行 44 + 标题 20 + 读数区 24 + 模式条 36 + 非紧凑手滑大卡 357 + 启停行 42 + 间距 48 + 上下 padding 20）≈ 591pt
+        let chartH = max(150.0, min(220.0, Double(size.height) - 591.0))
+        return ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    benchBackCircleButton
+                    handCompactTelemetryStrip(elapsed: elapsed)
+                        .frame(maxWidth: .infinity)
+                    chartControlButtons
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .frame(height: 44)
+
+                curveTitleBlock
+                liveCurveChart(height: CGFloat(chartH))
+                readoutsRow
+
+                extractionModePickerBar(compact: true)
+                    .disabled(modeLocked)
+                    .opacity(modeLocked ? 0.65 : 1.0)
+
+                freehandUnifiedCard(compact: false)
+                actionButtonsRow
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("预设槽位快捷切换").font(.caption.weight(.semibold)).foregroundColor(Theme.studioMuted(scheme))
+                    HStack(spacing: 8) {
+                        ForEach(1...4, id: \.self) { slot in compactSlotPill(slot: slot) }
+                    }
+                    HStack(spacing: 8) {
+                        Button { showBeanSheet = true } label: {
+                            Text("选豆").font(.caption.weight(.medium)).foregroundColor(Theme.studioInk(scheme))
+                                .frame(maxWidth: .infinity).frame(height: 34)
+                                .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 9))
+                                .overlay(RoundedRectangle(cornerRadius: 9).stroke(Theme.studioBorder(scheme)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isLiveRunning)
+                        Button { showManualSheet = true } label: {
+                            Text("手动定压 / 自由变压").font(.caption.weight(.medium)).foregroundColor(Theme.studioInk(scheme))
+                                .frame(maxWidth: .infinity).frame(height: 34)
+                                .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 9))
+                                .overlay(RoundedRectangle(cornerRadius: 9).stroke(Theme.studioBorder(scheme)))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.top, 4)
+                if let shot = completedShot { reviewSection(shot) }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, embeddedInHome ? 4 : 8)
+            .padding(.bottom, 14)
         }
     }
 

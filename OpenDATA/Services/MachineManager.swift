@@ -16,6 +16,8 @@ final class MachineManager: ObservableObject {
     @Published var runStatus: MachineRunStatus = .unknown
     @Published var telemetry = MachineTelemetry()
     @Published var config = MachineConfig()
+    /// 电控热水阀（reg 1631）当前是否处于 App 已确认的开启态（仅 LITA LA / LR 支持）
+    @Published private(set) var hotWaterDispensing: Bool = false
     @Published var firmwareVersion: Int?
     @Published var lastPollAt: Date?
 
@@ -137,6 +139,9 @@ final class MachineManager: ObservableObject {
     private func applyActiveModel(_ model: WendougeeMachineModel, uncertain: Bool) {
         machineModel = model
         modelIsUncertain = uncertain
+        if !(model == .litaLA || model == .litaLR) {
+            hotWaterDispensing = false
+        }
         if model.isSinglePump && runStatus == .idle && freeSessionMode == .flow {
             freeSessionMode = .pressure
         }
@@ -501,6 +506,7 @@ final class MachineManager: ObservableObject {
         isConnected = false
         isReady = false
         runStatus = .unknown
+        hotWaterDispensing = false
         litaFreeSessionLive = false
         litaIdleClearTicks = 0
         litaSessionIdleStopTicks = 0
@@ -554,10 +560,10 @@ final class MachineManager: ObservableObject {
             }
             firmwareVersion = try? await readSingleRegister(WDG.firmwareRegister, timeout: 1.2)
             // 广播名无法判明机型（如通用 WDG_Data_XXXXXX）：绝不按固件版本号位数猜机型（新版 LITA 实测固件号为五位数 22419，与 DATA-S 18xxx 同区间重叠）。
-            // 若机器实为 LITA 却按 DATA-S 协议运行，曲线会走 Packed 格式导致 LITA 拒绝执行——明确提示用户手动选定 LITA BA/BR。
+            // 若机器实为 LITA 却按 DATA-S 协议运行，曲线会走 Packed 格式导致 LITA 拒绝执行——明确提示用户手动选定具体 LITA 型号。
             if modelIsUncertain && machineModel == .dataS {
-                onNoticeMessage?("已连接，但广播名未标明机型，暂按 DATA-S 协议运行。若这台是 LITA，请先在设置里改选 LITA BA 或 LITA BR 再启动。")
-                log("机型未确认（通用广播名）：暂按 DATA-S 协议初始化，已提示若本机为 LITA 请在设置手动选 LITA BA/BR")
+                onNoticeMessage?("已连接，但广播名未标明机型，暂按 DATA-S 协议运行。若这台是 LITA，请先在设置里改选对应的 LITA 型号（BA / LA / BR / LR）再启动。")
+                log("机型未确认（通用广播名）：暂按 DATA-S 协议初始化，已提示若本机为 LITA 请在设置手动选 LITA（BA/LA/BR/LR）")
             }
             if ble.hasControlChannel {
                 ble.writeControl(FF55Codec.setLanguage)
@@ -1427,15 +1433,37 @@ final class MachineManager: ObservableObject {
         log("拨环开关已设为 \(enabled ? "开启" : "关闭")（reg 28）")
     }
 
-    /// 电控热水出水（reg 1631，FC06 写 1/0）：国内 DATA-S / BA / BR 均关闭此入口
+    /// 电控热水出水（reg 0x065F = 1631，FC06 写 1=开 / 0=关，与 GeeFlow WendougeeHotWaterControl 一致）：
+    /// 仅 LITA LA / LR 开放；开启前强制待机校验（萃取/手滑/过渡态拒绝开启）。
     func setHotWaterDispensing(_ on: Bool) async throws {
         guard capabilities.supportsHotWater else {
-            throw ModbusProtocolError.invalidArgument("当前机型不支持电控热水出水")
+            throw ModbusProtocolError.invalidArgument("当前机型不支持电控热水出水（仅 LITA LA / LR 配置热水阀）")
         }
-        if on { try ensureIdleForAction() }
-        if isMockMode { log("演示：电控热水 \(on ? "开启" : "关闭")"); return }
+        if on {
+            try ensureIdleForAction()
+            guard !isBrewingLikeState && !isFreeModeTransitioning else {
+                throw ModbusProtocolError.invalidArgument("萃取或手滑进行中，禁止开启热水出水")
+            }
+        }
+        if isMockMode {
+            hotWaterDispensing = on
+            log("演示：电控热水 \(on ? "开启" : "关闭")")
+            return
+        }
         try await writeSingle(WDG.hotWaterRegister, value: on ? 1 : 0)
+        hotWaterDispensing = on
         log("电控热水 \(on ? "开启" : "关闭")（1631）")
+    }
+
+    /// 启动任何萃取/手滑前的安全联动：若热水阀处于开启态，先串行关闭 1631 再允许开泵，绝不边出热水边萃取。
+    private func stopHotWaterBeforeExtraction() async {
+        guard hotWaterDispensing else { return }
+        do {
+            try await setHotWaterDispensing(false)
+            log("开泵前已自动关闭电控热水（1631）")
+        } catch {
+            log("开泵前关闭电控热水失败：\(error.localizedDescription)")
+        }
     }
 
     func setWaterSupplyMode(_ mode: String) async throws {
@@ -1465,6 +1493,7 @@ final class MachineManager: ObservableObject {
         guard timeS >= 1, timeS <= 60, pressureBar >= 0.5, pressureBar <= 12 else {
             throw ModbusProtocolError.invalidArgument("手动萃取需 1–60s、0.5–12 bar")
         }
+        await stopHotWaterBeforeExtraction()
         if isMockMode {
             try await ensureIdleForAction()
             var p = BrewProfile(name: "手动定压", brewTempC: config.brewTempTarget, finishKind: .volume,
@@ -1621,6 +1650,7 @@ final class MachineManager: ObservableObject {
         guard target >= 0 else { throw ModbusProtocolError.invalidArgument("自由曲线目标不能为负") }
         if mode == .pressure && target > 12 { throw ModbusProtocolError.invalidArgument("压力最大 12 bar") }
         if mode == .flow && target > 12 { throw ModbusProtocolError.invalidArgument("自由变流固件上限 12 ml/s") }
+        await stopHotWaterBeforeExtraction()
         freeSessionMode = mode
         activeHostProfile = nil
         flowEstimator.reset()
@@ -2941,6 +2971,7 @@ final class MachineManager: ObservableObject {
                 throw ModbusProtocolError.invalidArgument("「\(profile.name)」含液重跳段或纯液重分段，但各段压力/流量主控方向混排。请在曲线编辑器点「全流量主控」或「全压力主控」统一后再启动。")
             }
         }
+        await stopHotWaterBeforeExtraction()
         let plan = DualCurveRouter.plan(for: profile, supportsFlowControl: capabilities.supportsFlowControl, supportsLiveFreeSession: supportsLiveFreeSession)
         if case .hostLimited(let primary) = plan {
             let maxP = userMaxPressureProvider?() ?? 12.0

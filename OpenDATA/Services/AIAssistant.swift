@@ -111,7 +111,7 @@ Platform binding overrides (OpenDATA iOS for Wendougee DATA-S):
         if m == .dataS { return basePrompt }
         let capNote = app.machine.capabilities.supportsFlowControl
             ? "Supports BOTH pressure-priority and flow-priority stages (priority=\"pressure\" or \"flow\") and manual pressure/flow control. Uses Legacy curve format."
-            : "SINGLE-PUMP LITA: PRESSURE PRIORITY ONLY. When proposing curves with propose_custom_curve, every stage MUST have priority=\"pressure\" and flow=0 (pressure 0–10 bar); NEVER propose priority=\"flow\" stages because LITA BR will refuse flow-stage downloads. For pour-over suggest manual kettle guide mode, not machine flow SEQ."
+            : "SINGLE-PUMP LITA: PRESSURE PRIORITY ONLY. When proposing curves with propose_custom_curve, every stage MUST have priority=\"pressure\" and flow=0 (pressure 0–10 bar); NEVER propose priority=\"flow\" stages because single-pump \(m.displayName) will refuse flow-stage downloads. For pour-over suggest manual kettle guide mode, not machine flow SEQ."
         return basePrompt + "\nConnected machine override (authoritative): Currently connected to \(m.displayName) (Wendougee LITA). " + capNote + " Refer to the machine as \(m.displayName), not DATA-S."
     }
 }

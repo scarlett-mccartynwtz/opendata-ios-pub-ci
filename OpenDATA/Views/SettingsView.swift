@@ -3,7 +3,7 @@ import SwiftUI
 import OpenDATACore
 import UIKit
 
-/// 当前机型选择器选项：国内三款 DATA-S / LITA BA / LITA BR（若连接兼容的隐藏机型则临时包含当前值）
+/// 当前机型选择器选项：DATA-S、LITA BA / LA / BR / LR 全部开放（顺序对齐 GeeFlow）
 func machineModelPickerOptions(_ current: WendougeeMachineModel) -> [WendougeeMachineModel] {
     WendougeeMachineModel.userSelectable.contains(current) ? WendougeeMachineModel.userSelectable : WendougeeMachineModel.userSelectable + [current]
 }
@@ -25,6 +25,11 @@ struct SettingsView: View {
     @State private var aiConfiguredIDs: Set<String> = []
 
     private enum AIField: Hashable { case key, model, url }
+
+    private var capabilitySummaryText: String {
+        let base = machine.capabilities.supportsFlowControl ? "变压 + 变流" : "单泵 · 仅变压"
+        return machine.capabilities.supportsHotWater ? base + " · 带热水" : base
+    }
     @State private var mcpEnabled = UserDefaults.standard.bool(forKey: "mcpEnabled")
     @State private var scaleBridgeOn = false
     @State private var grinderBridgeOn = false
@@ -76,12 +81,27 @@ struct SettingsView: View {
                     HStack {
                         Text("当前机型能力").font(.subheadline)
                         Spacer()
-                        Text(machine.capabilities.supportsFlowControl ? "变压 + 变流" : "单泵 · 仅变压")
+                        Text(capabilitySummaryText)
                             .font(.caption).foregroundStyle(Theme.muted)
                     }
                     if machine.modelIsUncertain {
                         Text("广播名未明确区分 DATA / LITA，当前机型为推测值；若识别不对请手动选一次，会自动按机器 MAC/UUID 记忆。")
                             .font(.caption2).foregroundStyle(.orange)
+                    }
+                    if machine.capabilities.supportsHotWater {
+                        HStack {
+                            Text("电控热水出水（reg 1631）").font(.subheadline)
+                            Spacer()
+                            Button(machine.hotWaterDispensing ? "停止热水" : "开启热水") {
+                                model.runAsyncAction(machine.hotWaterDispensing ? "关闭热水" : "开启热水") {
+                                    try await machine.setHotWaterDispensing(!machine.hotWaterDispensing)
+                                }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(machine.hotWaterDispensing ? Theme.dangerRed : Theme.readyGreen)
+                        }
+                        Text("仅 LITA LA / LR 配置热水阀（0x065F）；萃取或手滑进行中禁止开启，开泵前会自动关闭热水。")
+                            .font(.caption2).foregroundStyle(Theme.muted)
                     }
                     Toggle("演示模式（模拟当前机型运行）", isOn: Binding(
                         get: { model.settings.isMockMode },
@@ -524,7 +544,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本").font(.subheadline)
                         Spacer()
-                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.10.18") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "57")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
+                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.10.19") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "58")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
                     }
                     Text("本 App 基于 OpenHOYI（GPL-2.0-only）的界面、图标、表盘、提示词与工具/权限架构移植并适配温豆季 DATA-S，非 OpenHOYI 或温豆季官方出品。协议实现参考公开开源社区资料，尚未经你的真机全面回归，请先使用演示模式和小粉量测试。")
                         .font(.caption2).foregroundStyle(Theme.muted)

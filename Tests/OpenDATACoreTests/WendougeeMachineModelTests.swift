@@ -2,10 +2,12 @@ import XCTest
 @testable import OpenDATACore
 
 final class WendougeeMachineModelTests: XCTestCase {
-    func testUserSelectableOnlyRealRetailModels() {
-        XCTAssertEqual(WendougeeMachineModel.userSelectable, [.dataS, .litaBA, .litaBR])
-        XCTAssertFalse(WendougeeMachineModel.userSelectable.contains(.litaLA))
-        XCTAssertFalse(WendougeeMachineModel.userSelectable.contains(.litaLR))
+    func testUserSelectableIncludesAllFiveModels() {
+        XCTAssertEqual(WendougeeMachineModel.userSelectable, [.dataS, .litaBA, .litaLA, .litaBR, .litaLR])
+        XCTAssertTrue(WendougeeMachineModel.userSelectable.contains(.litaLA))
+        XCTAssertTrue(WendougeeMachineModel.userSelectable.contains(.litaLR))
+        XCTAssertEqual(WendougeeMachineModel.litaLA.pickerLabel, "LITA LA（双泵·带热水）")
+        XCTAssertEqual(WendougeeMachineModel.litaLR.pickerLabel, "LITA LR（单泵·带热水）")
     }
 
     func testExplicitNameInferenceAndAmbiguousWDG() {
