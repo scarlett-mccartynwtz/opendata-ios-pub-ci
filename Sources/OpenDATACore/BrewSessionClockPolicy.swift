@@ -9,6 +9,13 @@ import Foundation
 /// - 连续非萃取超过宽限拍数（默认 25 拍 × 0.2s = 5s）才归档结束 tracker 会话；显式开新杯通过 `forceFreshStart` 立即另起新会话。
 public enum BrewSessionClockPolicy {
     public static let nonBrewGraceTicks: Int = 25
+    /// 非过渡态持续非萃取达到该拍数（8 拍 × 0.2s = 1.6s）后再次进入萃取，判定为停泵后重新按机身键开新杯。
+    /// 切变压/变流过渡期由 isTransitioning 兜底不拆杯；Modbus 单拍/数拍状态位抖动不足 8 拍不误拆。
+    public static let restartSplitNonBrewTicks: Int = 8
+
+    public static func shouldSplitForNonBrewGap(nonBrewTicks: Int, isTransitioning: Bool) -> Bool {
+        !isTransitioning && nonBrewTicks >= restartSplitNonBrewTicks
+    }
 
     public static func shouldStartNewSession(inBrewMode: Bool,
                                              trackerActive: Bool,
