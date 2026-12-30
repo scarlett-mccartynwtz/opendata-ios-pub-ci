@@ -295,7 +295,7 @@ struct ExtractionRunningView: View {
                         width: Double(geo.size.width),
                         height: Double(geo.size.height),
                         horizontalRegular: hSizeClass == .regular,
-                        rightSafeInset: Double(geo.safeAreaInsets.right)
+                        rightSafeInset: Double(geo.safeAreaInsets.trailing)
                     ) {
                     case .compactPhoneLandscape:
                         compactLandscapeBench
@@ -321,7 +321,7 @@ struct ExtractionRunningView: View {
                 .background(Theme.studioPage(scheme))
                 .overlay(alignment: .topLeading) {
                     if ProcessInfo.processInfo.arguments.contains("-DuoSizeProbe") {
-                        Text(String(format: "Bench %.0fx%.0f rS=%.0f", geo.size.width, geo.size.height, geo.safeAreaInsets.right))
+                        Text(String(format: "Bench %.0fx%.0f rS=%.0f", geo.size.width, geo.size.height, geo.safeAreaInsets.trailing))
                             .font(.system(size: 11, weight: .bold).monospacedDigit())
                             .foregroundColor(Color.yellow)
                             .padding(.horizontal, 6).padding(.vertical, 3)

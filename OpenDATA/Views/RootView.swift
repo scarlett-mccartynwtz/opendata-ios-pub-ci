@@ -138,7 +138,7 @@ struct RootView: View {
         .overlay(alignment: .topLeading) {
             GeometryReader { probe in
                 if ProcessInfo.processInfo.arguments.contains("-DuoSizeProbe") {
-                    Text(String(format: "Root %.0fx%.0f rS=%.0f", probe.size.width, probe.size.height, probe.safeAreaInsets.right))
+                    Text(String(format: "Root %.0fx%.0f rS=%.0f", probe.size.width, probe.size.height, probe.safeAreaInsets.trailing))
                         .font(.system(size: 10, weight: .bold).monospacedDigit())
                         .foregroundColor(Color.yellow)
                         .padding(.horizontal, 5).padding(.vertical, 2)

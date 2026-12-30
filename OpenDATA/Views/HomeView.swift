@@ -81,7 +81,7 @@ struct HomeView: View {
                     let vBot: CGFloat = isWideLand ? 24 : (isLand ? 8 : 16)
                     let sidePad: CGFloat = isLand ? (isWideLand ? 28 : 12) : 22
                     ScrollView {
-                        contentBody(size: geo.size, rightSafeInset: geo.safeAreaInsets.right)
+                        contentBody(size: geo.size, rightSafeInset: geo.safeAreaInsets.trailing)
                             .frame(minHeight: max(0, geo.size.height - vTop - vBot), alignment: isWideLand ? .center : .top)
                             .padding(EdgeInsets(top: vTop, leading: sidePad, bottom: vBot, trailing: sidePad))
                     }
