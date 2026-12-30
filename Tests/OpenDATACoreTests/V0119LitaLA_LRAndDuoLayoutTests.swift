@@ -119,9 +119,19 @@ final class V0119LitaLA_LRAndDuoLayoutTests: XCTestCase {
         XCTAssertFalse(StudioAdaptiveLayoutPolicy.homePortraitCompact(width: 375, height: 527, rightSafeInset: 0))
         XCTAssertFalse(StudioAdaptiveLayoutPolicy.homePortraitCompact(width: 440, height: 600, rightSafeInset: 0))
         XCTAssertFalse(StudioAdaptiveLayoutPolicy.homePortraitCompact(width: 370, height: 780, rightSafeInset: 94), "偏高窗口不命中")
-        // Duo 外屏横屏走左 rail 后约 478×430 命中紧凑横屏；常规大屏手机横屏（宽 ≥660）不命中
-        XCTAssertTrue(StudioAdaptiveLayoutPolicy.homeCompactLandscapeSideBySide(width: 478, height: 430))
+        // Duo 外屏横屏走左 rail 后实测 HomeView 可用框约 486×376 命中紧凑横屏；普通手机横屏（SE 559 / mini 584 / 大屏 ≥616）不命中
+        XCTAssertTrue(StudioAdaptiveLayoutPolicy.homeCompactLandscapeSideBySide(width: 486, height: 376))
+        XCTAssertFalse(StudioAdaptiveLayoutPolicy.homeCompactLandscapeSideBySide(width: 559, height: 340))
+        XCTAssertFalse(StudioAdaptiveLayoutPolicy.homeCompactLandscapeSideBySide(width: 584, height: 340))
         XCTAssertFalse(StudioAdaptiveLayoutPolicy.homeCompactLandscapeSideBySide(width: 692, height: 390))
-        XCTAssertFalse(StudioAdaptiveLayoutPolicy.homeCompactLandscapeSideBySide(width: 700, height: 560))
+        // Duo 内屏横屏过渡框实测 HomeView 可用框约 699×570 命中紧凑横屏，避免非紧凑 roomy 分支右侧溢出；普通 iPad 横屏不命中
+        XCTAssertTrue(StudioAdaptiveLayoutPolicy.homeCompactLandscapeSideBySide(width: 699, height: 570))
+        XCTAssertFalse(StudioAdaptiveLayoutPolicy.homeCompactLandscapeSideBySide(width: 1026, height: 680))
+        // 首页朝向分流：内屏竖屏近方形可用框 669×655 走竖屏骨架；内屏横屏 699×570 走横屏骨架；普通手机/iPad 不变
+        XCTAssertTrue(StudioAdaptiveLayoutPolicy.homePreferPortraitLayout(width: 669, height: 655))
+        XCTAssertFalse(StudioAdaptiveLayoutPolicy.homePreferPortraitLayout(width: 699, height: 570))
+        XCTAssertTrue(StudioAdaptiveLayoutPolicy.homePreferPortraitLayout(width: 390, height: 700))
+        XCTAssertTrue(StudioAdaptiveLayoutPolicy.homePreferPortraitLayout(width: 744, height: 1100))
+        XCTAssertFalse(StudioAdaptiveLayoutPolicy.homePreferPortraitLayout(width: 1026, height: 680))
     }
 }

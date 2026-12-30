@@ -319,16 +319,6 @@ struct ExtractionRunningView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .background(Theme.studioPage(scheme))
-                .overlay(alignment: .topLeading) {
-                    if ProcessInfo.processInfo.arguments.contains("-DuoSizeProbe") {
-                        Text(String(format: "Bench %.0fx%.0f rS=%.0f", geo.size.width, geo.size.height, geo.safeAreaInsets.trailing))
-                            .font(.system(size: 11, weight: .bold).monospacedDigit())
-                            .foregroundColor(Color.yellow)
-                            .padding(.horizontal, 6).padding(.vertical, 3)
-                            .background(Color.black.opacity(0.85))
-                            .padding(.leading, 2).padding(.top, 42)
-                    }
-                }
             }
         }
         .background(Theme.studioPage(scheme).ignoresSafeArea())

@@ -135,18 +135,6 @@ struct RootView: View {
             }
         }
         .background(Theme.shellBg(scheme))
-        .overlay(alignment: .topLeading) {
-            GeometryReader { probe in
-                if ProcessInfo.processInfo.arguments.contains("-DuoSizeProbe") {
-                    Text(String(format: "Root %.0fx%.0f rS=%.0f", probe.size.width, probe.size.height, probe.safeAreaInsets.trailing))
-                        .font(.system(size: 10, weight: .bold).monospacedDigit())
-                        .foregroundColor(Color.yellow)
-                        .padding(.horizontal, 5).padding(.vertical, 2)
-                        .background(Color.black.opacity(0.85))
-                        .padding(.leading, 4).padding(.top, 4)
-                }
-            }
-        }
         .overlay(alignment: .top) {
             VStack(spacing: 8) {
                 crossPageActivityPills

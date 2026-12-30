@@ -148,7 +148,7 @@ struct HomeView: View {
                     .padding(.bottom, 6)
             }
 
-            if size.width > size.height {
+            if !StudioAdaptiveLayoutPolicy.homePreferPortraitLayout(width: Double(size.width), height: Double(size.height)) {
                 landscapeBody(size: size)
             } else {
                 portraitBody(size: size, rightSafeInset: rightSafeInset)

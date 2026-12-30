@@ -63,10 +63,22 @@ public enum StudioAdaptiveLayoutPolicy {
         return w >= 450 && w <= h && h <= 660
     }
 
-    /// Duo 外屏横屏（走紧凑左 rail 后宽约 470~495、高约 410~450）：使用「紧凑横幅 Hero + 双锅炉并排 + 模式/热水底栏 + 预设」一屏布局。
-    /// 普通 iPhone 横屏可用宽 ≥660 不命中此窗口，保持原版横屏布局。
+    /// 首页是否走竖屏骨架：标准 w<=h 走竖屏；Duo 内屏竖屏扣除顶/底 chrome 后可用框约为 669×655（宽略大于高），
+    /// 若按 w>h 误判为宽横屏会推入「左大 Hero + 右大锅炉」溢出右侧，故对 560..<730 宽的近方形框强制走竖屏骨架。
+    /// 普通 iPhone 宽 ≤440、普通 iPad 竖屏宽 ≥744 均不在 560..<730 区间，100% 不受影响。
+    public static func homePreferPortraitLayout(width w: Double, height h: Double) -> Bool {
+        if w <= h { return true }
+        return w >= 560.0 && w < 680.0 && h >= 600.0
+    }
+
+    /// 紧凑横幅 Hero + 双紧凑锅炉并排 + 模式底栏 + 紧凑预设条的专属窗口：
+    /// ① Duo 外屏横屏（实测 HomeView 可用宽约 486、高约 376）：440..<520 且 h<=520（普通手机横屏 HomeView 宽 SE 559 / mini 584 / 大屏 ≥616 均不命中）；
+    /// ② Duo 内屏横屏过渡框（实测 HomeView 可用宽约 699、高约 570）：w ∈ [600,860) 且 h ∈ (520,700]（普通手机横屏 h≤400 不满足，普通 iPad 横屏 w≥960 不满足）。
     public static func homeCompactLandscapeSideBySide(width w: Double, height h: Double) -> Bool {
-        w > h && h <= 520 && w >= 430 && w < 560
+        guard w > h else { return false }
+        if w >= 440.0 && w < 520.0 && h <= 520.0 { return true }
+        if w >= 600.0 && w < 860.0 && h > 520.0 && h <= 700.0 { return true }
+        return false
     }
 
     /// 首页紧凑 Hero 在窄列时的推荐宽度
