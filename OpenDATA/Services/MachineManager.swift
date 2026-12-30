@@ -70,8 +70,10 @@ final class MachineManager: ObservableObject {
     private var restoringLITAReg15: Bool = false
     /// LITA 液重曲线 1411 保险丝参数：是否已有新鲜电子秤（App 可按秤停）与实际粉量（AppModel 注入）
     var litaScaleFreshProvider: (() -> Bool)? = nil
-    /// App 提供的当前定重提前补偿克数（流速前馈+手动微调），供托管曲线 StageWeightStepper 使用。
+    /// 定重提前补偿克数（流速轻量前馈+手动微调），仅用于托管曲线 StageWeightStepper。
     var weightLeadAdvanceProvider: (() -> Double)? = nil
+    /// 与工作台屏幕完全同源的本杯净液重（秤重 - 开泵前去皮零点），避免开泵确认后晚采零点吃掉前 ~3g 出液。
+    var brewNetWeightProvider: (() -> (hasFresh: Bool, netWeightG: Double))? = nil
     var litaDoseGProvider: (() -> Double)? = nil
     /// 最近一次 LITA 状态线圈原始字节（用于启动失败诊断回传）。
     private(set) var lastLITACoilDebug: String = "A:-- B:--"
@@ -2926,23 +2928,8 @@ final class MachineManager: ObservableObject {
         if !isMockMode, !config.brewBoilerEnabled {
             throw ModbusProtocolError.deviceNotReady("冲泡锅炉未开启，已阻止开泵冷萃；请先开启冲泡锅炉并等待水温达标")
         }
-        if usesLITAStageProtocol, profile.requiresStageWeightStepper, !profile.usesRecordingCurve, profile.isPourOverSeq != true {
-            guard Set(profile.stages.map { $0.priority }).count == 1, let primary = profile.stages.first?.priority else {
-                throw ModbusProtocolError.invalidArgument("「\(profile.name)」含分段液重跳段目标，但各段压力/流量主控方向不一致。请在曲线编辑器统一为「全压力主控」或「全流量主控」后再启动。")
-            }
-            if primary == .flow && !capabilities.supportsFlowControl {
-                throw ModbusProtocolError.invalidArgument("「\(machineModel.displayName)」为单泵机型，不支持流量主控分段液重托管，请改用全压力主控。")
-            }
-            guard (scaleSnapshotProvider?().hasFresh ?? false) || isMockMode else {
-                throw ModbusProtocolError.deviceNotReady("「\(profile.name)」设置了按液重换段/纯液重目标，必须先连接电子秤并确认秤读数正常才能启动（绝不按秒数盲跑冒充液重跳段）。")
-            }
-            log("LITA 曲线含分段液重目标：走 157 自由会话 App 液重托管（StageWeightStepper 按秤净增液重推进，配定重提前补偿）")
-            let maxP = userMaxPressureProvider?() ?? 12.0
-            try await startHostedCurveBrew(profile: profile, primaryMode: primary, userMaxPressureBar: maxP)
-            return
-        }
         if usesLITAStageProtocol, profile.stages.contains(where: { $0.duration <= 0 }) {
-            throw ModbusProtocolError.deviceNotReady("「\(profile.name)」含「时间上限设为 0（纯液重模式）」的分段：LITA 原生段表只支持按秒推进。请把各段时长改为大于 0 秒，或确保已连接电子秤让 App 托管按液重执行。")
+            throw ModbusProtocolError.deviceNotReady("「\(profile.name)」含「时间上限设为 0（纯液重模式）」的分段：LITA 机身段表只支持按秒推进，不支持纯液重无限时跳段。请把各段时长改为大于 0 秒（本段液重会由整杯液重停机保护）或连接 DATA-S 运行。")
         }
         if profile.requiresStageWeightStepper && !usesLITAStageProtocol {
             let hasPureWeightStage = profile.stages.contains { $0.duration <= 0 }
@@ -2969,7 +2956,12 @@ final class MachineManager: ObservableObject {
         }
         var brewProfile = profile
         if usesLITAStageProtocol {
-            // 含本段液重目标的分段已在函数开头转入 App 液重托管；走到这里的原生 150 段表均无段液重跳段需求。
+            // LITA Legacy 段表按固定秒数推进：本段液重目标(duration>0)自动降级为按原段时长计时执行，不再整曲线拒绝启动；整杯终点保护保持不变
+            if brewProfile.stages.contains(where: { ($0.stageWeightG ?? 0) > 0 }) {
+                for i in brewProfile.stages.indices { brewProfile.stages[i].stageWeightG = nil }
+                onNoticeMessage?("LITA 不支持本段液重提前跳段，已按各段设定秒数计时运行（整杯终点保护不变）")
+                log("LITA 曲线含本段液重目标：已兼容降级为按原段时长计时执行（清空 stageWeightG 跳段值，保留整杯 finishKind/finishValue）")
+            }
             if brewProfile.finishKind == .weight {
                 let scaleFresh = litaScaleFreshProvider?() ?? false
                 let dose = litaDoseGProvider?() ?? 20.0
@@ -3371,8 +3363,7 @@ final class MachineManager: ObservableObject {
     // MARK: 托管曲线启动与执行循环
 
     private func startHostedCurveBrew(profile: BrewProfile, primaryMode: StagePriority, userMaxPressureBar: Double) async throws {
-        let isLITAWeightHost = usesLITAStageProtocol && profile.requiresStageWeightStepper && !profile.usesRecordingCurve
-        guard supportsLiveFreeSession || isLITAWeightHost else {
+        guard supportsLiveFreeSession else {
             throw ModbusProtocolError.deviceNotReady(LITAControlPolicy.freehandUnsupportedMessage)
         }
         if let blocker = capabilities.profileBlocker(profile) {
@@ -3400,14 +3391,14 @@ final class MachineManager: ObservableObject {
 
         // 仅以 0 初始目标进入一次机身自由模式（1459 整杯锁定），之后由 App 按曲线时间轴连续下发目标
         let startGen = stopGeneration
+        // 在开泵脉冲发出前锁定曲线计时零点；液重零点用 brewNetWeightProvider（开泵前去皮基准），不再等确认后晚采
+        let brewClockStart = Date()
         try await startFreeVariable(mode: primaryMode, target: 0.0, expectedStopGen: startGen)
 
-        var confirmed = isMockMode || runStatus == .freeVariable || (isLITAWeightHost && litaFreeSessionLive)
-        if !isLITAWeightHost {
-            for i in 0..<8 where !confirmed {
-                if i > 0 { try? await Task.sleep(nanoseconds: 150_000_000) }
-                confirmed = ((try? await refreshStatusNow()) ?? .idle) == .freeVariable
-            }
+        var confirmed = isMockMode || runStatus == .freeVariable
+        for i in 0..<8 where !confirmed {
+            if i > 0 { try? await Task.sleep(nanoseconds: 150_000_000) }
+            confirmed = ((try? await refreshStatusNow()) ?? .idle) == .freeVariable
         }
         guard confirmed else {
             await stopBrewingWithEscalation()
@@ -3453,7 +3444,7 @@ final class MachineManager: ObservableObject {
             guard let self else { return }
             await self.runHostedCurveLoop(profile: profile, primaryMode: primaryMode,
                                           userMaxPressureBar: userMaxPressureBar,
-                                          generation: gen, startedAt: now)
+                                          generation: gen, startedAt: brewClockStart)
         }
     }
 
@@ -3522,19 +3513,7 @@ final class MachineManager: ObservableObject {
             }
 
             // 2. 机身被实体键手动停止 / 自动退回待机：识别为自然结束，不盲目补发运行脉冲
-            if usesLITAStageProtocol {
-                // LITA 157 液重托管：运行线圈位可能报 profile/manual 或稀疏 idle，只要 litaFreeSessionLive 仍在就不误退；
-                // 一旦机身自停或看门狗确认清除 litaFreeSessionLive 且 t>4s，走自然收尾停泵（idle 无泵活时零脉冲）。
-                if runStatus == .cleaning && t > 2.0 {
-                    hostCurveGeneration &+= 1
-                    clearIfOwner()
-                    return
-                }
-                if !litaFreeSessionLive && !isFreeModeTransitioning && t > 4.0 && activeStopTask == nil {
-                    await finishNaturally("LITA 自由会话已结束（机身自停或会话标记清除），液重托管收尾")
-                    return
-                }
-            } else if !isFreeModeTransitioning && activeStopTask == nil && t > (profile.hasStageWeightLimits ? 1.5 : 3.0) {
+            if !isFreeModeTransitioning && activeStopTask == nil && t > (profile.hasStageWeightLimits ? 1.5 : 3.0) {
                 if runStatus == .idle {
                     hostCurveGeneration &+= 1
                     clearIfOwner()
@@ -3557,22 +3536,26 @@ final class MachineManager: ObservableObject {
 
             // 4. 全局结束目标与阶段推进（有阶段液重目标时由 StageWeightStepper 统一处理「时间/本段秤液重先到先跳 + 末段停机」）
             let sSnap = scaleSnapshotProvider?() ?? (hasFresh: isMockMode || connectedScaleName != nil, weightG: telemetry.weight1415G)
-            let netWeight = sSnap.hasFresh ? max(0, sSnap.weightG - baselineScaleW) : 0.0
+            let brewNet = brewNetWeightProvider?()
+            let netWeight = brewNet?.netWeightG ?? (sSnap.hasFresh ? max(0, sSnap.weightG - baselineScaleW) : 0.0)
+            let scaleFreshNow = brewNet?.hasFresh ?? sSnap.hasFresh
             let desired: Double
             let lim: Double
             let isSoakNow: Bool
             let stageIdxOut: Int
             var stepNote: String? = nil
+            var stageAdvancedNow = false
 
             if weightStepper != nil {
                 let dt = min(0.4, max(0.02, now.timeIntervalSince(lastStepTickAt)))
                 lastStepTickAt = now
                 var ws = weightStepper!
                 let leadG = weightLeadAdvanceProvider?() ?? 0.0
-                let d = ws.step(dt: dt, netWeightG: netWeight, scaleFresh: sSnap.hasFresh, netPumpedMl: netPumped,
+                let d = ws.step(dt: dt, netWeightG: netWeight, scaleFresh: scaleFreshNow, netPumpedMl: netPumped,
                                 finishKind: profile.finishKind, finishValue: profile.finishValue, preDripG: preDrip, wallElapsedS: t,
                                 weightAdvanceG: leadG)
                 weightStepper = ws
+                stageAdvancedNow = d.advancedThisTick
                 if d.shouldStopBrew {
                     await finishNaturally(d.finishReason)
                     return
@@ -3637,9 +3620,8 @@ final class MachineManager: ObservableObject {
             // 6. 写目标：变化才写，最小写间隔 100ms（GeeFlow DATA-S 实测下限），心跳 0.8s 一次
             let vals = FreehandLiveLogic.registerValues(mode: primaryMode, target: cmd)
             let elapsedSinceWrite = now.timeIntervalSince(lastWriteAt)
-            let minWriteInterval: TimeInterval = usesLITAStageProtocol ? 0.14 : 0.1
-            let heartbeatInterval: TimeInterval = usesLITAStageProtocol ? 1.0 : 0.8
-            if elapsedSinceWrite >= minWriteInterval, (vals != lastSentVals || elapsedSinceWrite >= heartbeatInterval) {
+            // 液重到点跳段当拍立即下发新目标（不等 0.1s 节流），消除换段响应延迟
+            if stageAdvancedNow || (elapsedSinceWrite >= 0.1 && (vals != lastSentVals || elapsedSinceWrite >= 0.8)) {
                 lastWriteAt = Date()
                 do {
                     _ = try await writeBoundedFreeTarget(mode: primaryMode, target: cmd, label: "托管曲线目标")

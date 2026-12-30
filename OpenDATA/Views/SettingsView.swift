@@ -117,7 +117,7 @@ struct SettingsView: View {
                             .foregroundStyle(Theme.muted)
                     }
                     Slider(value: $model.settings.weightAdvanceG, in: -5...10, step: 0.5)
-                    Text("自动补偿按当前出液流速提前约 0.8 秒水量触发换段/停泵，抵消下发链路与泵惯性延迟（3g/s 时自动提前约 2.4g）。若 28g 目标仍停在 31g，把上方额外提前量调到 +0.5~+3g；若停得偏早可调负数。换段、手滑到重自停与整杯定重均生效。")
+                    Text("分段液重换段已与屏幕实时净重对齐（根除开泵确认期约 3g 的零点漏计）。自动前馈仅补极短压力响应延迟（3g/s 时约提前 0.6g）；若仍有细小偏差，用上方额外提前量微调（正数更提前、负数延后），也可关掉自动前馈只用手动值。换段、手滑到重自停与整杯定重均生效。")
                         .font(.caption2).foregroundStyle(Theme.muted)
                     Toggle("萃取与手滑时屏幕常亮", isOn: $model.settings.keepScreenOnDuringBrew)
                     if !machine.machineModel.isLita {
@@ -524,7 +524,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本").font(.subheadline)
                         Spacer()
-                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.10.17") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "56")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
+                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.10.18") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "57")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
                     }
                     Text("本 App 基于 OpenHOYI（GPL-2.0-only）的界面、图标、表盘、提示词与工具/权限架构移植并适配温豆季 DATA-S，非 OpenHOYI 或温豆季官方出品。协议实现参考公开开源社区资料，尚未经你的真机全面回归，请先使用演示模式和小粉量测试。")
                         .font(.caption2).foregroundStyle(Theme.muted)

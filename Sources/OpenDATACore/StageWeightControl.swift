@@ -482,15 +482,15 @@ public extension BrewProfile {
 // MARK: - 定重提前补偿（前馈流速延迟预估 + 手动微调，纯逻辑可单测）
 
 public enum WeightTargetLead {
-    /// 根据当前出液流速估算停泵链路+泵惯性期间还会流出多少克（默认 0.8s 补偿时间窗，流速夹在 0.5...6.0 g/s）。
-    public static func autoLeadG(flowGPerS: Double, baseLeadSeconds: Double = 0.8) -> Double {
+    /// 动态前馈补偿（仅抵消下发与压力响应的极短延迟；零点偏差已通过开泵前去皮基准根除，故默认窗口温和 0.2s）。
+    public static func autoLeadG(flowGPerS: Double, baseLeadSeconds: Double = 0.2) -> Double {
         let f = flowGPerS.isFinite ? min(6.0, max(0.5, flowGPerS)) : 2.0
         let raw = f * max(0.0, baseLeadSeconds)
-        return min(5.0, max(0.4, raw))
+        return min(2.5, max(0.2, raw))
     }
 
-    /// 总提前克数 = 自动流速前馈（开关可控）+ 手动额外提前量（正数更提前、负数延后，夹紧 -5...+10g）。
-    public static func effectiveAdvanceG(flowGPerS: Double, autoEnabled: Bool, manualExtraG: Double, baseLeadSeconds: Double = 0.8) -> Double {
+    /// 总提前克数 = 自动动态前馈（开关可控）+ 手动额外提前量（正数更提前、负数延后，夹紧 -5...+10g）。
+    public static func effectiveAdvanceG(flowGPerS: Double, autoEnabled: Bool, manualExtraG: Double, baseLeadSeconds: Double = 0.2) -> Double {
         let auto = autoEnabled ? autoLeadG(flowGPerS: flowGPerS, baseLeadSeconds: baseLeadSeconds) : 0.0
         let manual = manualExtraG.isFinite ? min(10.0, max(-5.0, manualExtraG)) : 0.0
         return auto + manual

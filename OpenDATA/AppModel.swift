@@ -212,6 +212,11 @@ final class AppModel: ObservableObject {
         machine.weightLeadAdvanceProvider = { [weak self] in
             self?.effectiveWeightLeadG() ?? 0.0
         }
+        machine.brewNetWeightProvider = { [weak self] in
+            guard let self else { return (false, 0.0) }
+            let w = self.currentBrewDisplayWeight()
+            return (w.hasFresh, w.weight)
+        }
         machine.litaDoseGProvider = { [weak self] in
             guard let self else { return 20.0 }
             let d = self.preparedBean != nil ? self.settings.preparedDoseG : self.settings.beanInput.doseG
