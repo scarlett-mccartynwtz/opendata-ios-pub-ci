@@ -39,7 +39,7 @@ final class V0121LITA13MiniFixTests: XCTestCase {
             stages: [
                 BrewStage(label: "预浸", duration: 6, priority: .pressure, pressure: 3.0, flow: 0, waitAfter: 6),
                 BrewStage(label: "萃取", duration: 24, priority: .pressure, pressure: 8.8, flow: 0, waitAfter: 0),
-                BrewStage(label: "降压", duration: 12.4, priority: .pressure, pressure: 6.2, flow: 0, waitAfter: 0)
+                BrewStage(label: "降压", duration: 12, priority: .pressure, pressure: 6.2, flow: 0, waitAfter: 0)
             ]
         )
         let plan = try ProfileCompiler.buildPlan(
