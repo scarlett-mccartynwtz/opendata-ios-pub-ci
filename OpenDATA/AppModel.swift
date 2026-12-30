@@ -231,6 +231,9 @@ final class AppModel: ObservableObject {
         machine.onDualLimitSafetyStop = { [weak self] reason in
             self?.requestSafetyAutoStop(reason: reason)
         }
+        machine.onStopFailureNotice = { [weak self] msg in
+            self?.notifyStopFailure(msg)
+        }
         machine.onNoticeMessage = { [weak self] msg in
             self?.showToast(msg)
         }
@@ -1139,7 +1142,10 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             var stopped = false
             var lastErr = ""
-            for attempt in 0..<3 {
+            // LITA 的 stopBrewing 内部已包含落地观察与最多 2 次受控脉冲；外层绝不再做 3 次循环重发（旧循环会以 1.2s 间隔反复 toggle 把刚停的泵重开）。
+            let isLitaReal = self.machine.machineModel.isLita && !self.machine.isMockMode
+            let maxAttempts = isLitaReal ? 1 : 3
+            for attempt in 0..<maxAttempts {
                 do {
                     try await self.machine.stopBrewing()
                     stopped = true
@@ -1147,16 +1153,18 @@ final class AppModel: ObservableObject {
                 } catch {
                     lastErr = error.localizedDescription
                     AudioServicesPlaySystemSound(1005)
-                    self.showToast("自动停泵指令未确认（第 \(attempt + 1) 次），正在重试！请准备按机身停止键！")
-                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    if !isLitaReal {
+                        self.showToast("自动停泵指令未确认（第 \(attempt + 1) 次），正在重试！请准备按机身停止键！")
+                        try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    }
                 }
             }
             if stopped {
                 self.machine.log("安全自动停泵已确认：\(reason)")
             } else {
                 AudioServicesPlaySystemSound(1005)
-                self.showToast("自动停泵连续 3 次未确认：\(lastErr)。请立即按咖啡机机身停止键！")
-                self.machine.log("自动停泵连续 3 次失败：\(reason) · \(lastErr)")
+                self.showToast(isLitaReal ? "停泵指令未确认（\(lastErr)），请立即按咖啡机机身停止键！" : "自动停泵连续 3 次未确认：\(lastErr)。请立即按咖啡机机身停止键！")
+                self.machine.log("自动停泵未确认：\(reason) · \(lastErr)")
             }
             self.trackerStopInFlight = false
         }

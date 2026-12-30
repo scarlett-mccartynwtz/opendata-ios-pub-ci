@@ -27,6 +27,12 @@ public enum LITAControlPolicy {
     public static let litaRetryPulseHoldMs = 15
     /// LITA 第三次兜底（仅在前两次均严格核实机身仍完全待机后）：ON 回执后保持 30ms（空中高电平约 60–80ms，绝不跨入 100ms+ 长按点动区）。
     public static let litaThirdPulseHoldMs = 30
+    // 停止专用参数（对齐 EE SafetyPolicy 实测：停泵后 0.5s 内钟冻、1.4s 内状态清零，1.5s 内禁止再按 toggle 防重开泵）
+    public static let litaStopFirstHoldMs = 30
+    public static let litaStopRetryHoldMs = 45
+    public static let litaStopLandingMs: UInt64 = 1_250_000_000
+    public static let litaStopMinPulseGapMs: Double = 1.5
+    public static let litaStopObsIntervalNs: UInt64 = 360_000_000
     /// LITA 自由模式启动宽限（秒）：握手确认期间即允许写入实时目标 1419（参考 exact-extract SafetyPolicy.freeRunStartGrace）。
     public static let litaFreeStartGraceSeconds: Double = 4.0
     /// 手动定压机内泵水量（1411 mL）保险丝区间：机身 mL 只作硬件超时兜底，App 按秒停泵为主。
@@ -424,6 +430,29 @@ public enum LITAStopSelector {
             return WDG.coilFreeVarToggle
         }
         return WDG.coilProfileToggle
+    }
+
+    /// 首发停止线圈裁决（EE runningActionCoils 原则：只有按当前正在跑的运行对应的线圈才是停止）：
+    /// - 状态为 .freeVariable 或本 App 自由会话标记 freeLive 仍活：一律 157（自由会话绝不能用 150 停）。
+    /// - 实时直读自由运行线圈 193 为亮且非本 App 活跃 150 曲线会话：157。
+    /// - 上次泵通道为 157 且 193 未明确熄灭：157（自由模式状态位稀疏常报 .profile 或漏读 193，保守按 157 停）。
+    /// - 其余（明确 150 曲线会话 / 手动定压 150 曲线）：150。
+    public static func resolveInitialStopCoil(status: MachineRunStatus, lastChannel: Int, freeLive: Bool, freeRunCoilOn: Bool?) -> Int {
+        if status == .freeVariable { return WDG.coilFreeVarToggle }
+        if freeLive { return WDG.coilFreeVarToggle }
+        if freeRunCoilOn == true && !(status == .profile && lastChannel == WDG.coilProfileToggle) {
+            return WDG.coilFreeVarToggle
+        }
+        if lastChannel == WDG.coilFreeVarToggle && freeRunCoilOn != false {
+            return WDG.coilFreeVarToggle
+        }
+        return WDG.coilProfileToggle
+    }
+
+    /// 补停前复查通道：若复查发现 193 仍亮或自由会话标记仍活，说明首发 150 没停到自由泵，补停改走 157；否则严格同通道补停。
+    public static func resolveRetryStopCoil(firstCoil: Int, freeRunCoilOn: Bool?, freeLive: Bool) -> Int {
+        if freeRunCoilOn == true || freeLive { return WDG.coilFreeVarToggle }
+        return firstCoil == WDG.coilFreeVarToggle ? WDG.coilFreeVarToggle : WDG.coilProfileToggle
     }
 
     /// 补发停止线圈：坚持同通道补停，绝不跨通道乱补——

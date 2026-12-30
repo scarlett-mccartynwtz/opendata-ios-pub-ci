@@ -1763,6 +1763,9 @@ struct ExtractionRunningView: View {
             if machine.isFreeModeTransitioning || fhActionBusy { return "切换模式中…" }
             if isHandActive { return "手滑中 · \(mode == .pressure ? "压力" : "流量")优先\(machine.freeLimitEnabled ? "·限幅开" : "")" }
             if isCurveRunning { return "曲线自动中 · 滑动松手接管" }
+            if let info = fhInfoText, info.contains("切换未完成"), machine.runStatus != .freeVariable, !machine.litaFreeSessionLive {
+                return "切换未完成 · 可重推手滑或切维度"
+            }
             return "自由手滑 · 从 0 推滑即线性调压"
         }()
 
@@ -2195,7 +2198,7 @@ struct ExtractionRunningView: View {
                 pendingSwitchTargetMode = nil
                 pendingSwitchTarget = 0
                 // 若切换未完成且机器确实已停在待机，再释放会话锁（用户正常点击切换路径绝不到此分支）
-                if machine.runStatus != .freeVariable && !machine.isFreeModeTransitioning && !userStopRequested {
+                if machine.runStatus != .freeVariable && !machine.litaFreeSessionLive && !machine.isFreeModeTransitioning && !userStopRequested {
                     freeSessionLocked = false
                 }
                 clearFailedStartSessionFlagsIfIdle()

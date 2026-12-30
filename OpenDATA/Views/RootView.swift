@@ -390,11 +390,18 @@ struct RootView: View {
     /// 顶部卡片「休眠 / 唤醒」：LITA 不写 DATA-S 的 reg6/7（fw22419 会静默丢弃 FC06 导致超时），改弹友好指引。
     private func tapBoilerPowerButton(brewOn: Bool) {
         if machine.machineModel.isLita && !machine.isMockMode {
-            model.showToast("LITA 锅炉随主机电源在机身面板休眠/唤醒；App 可直接调水温或开始萃取")
+            model.showToast("LITA 锅炉休眠/唤醒请在机身触控面板操作（本 App 顶栏可直接断开蓝牙连接）")
             return
         }
         model.runAsyncAction("切换锅炉加热") {
             try await machine.setBoiler(brewEnabled: !brewOn, steamEnabled: brewOn ? false : nil)
+        }
+    }
+
+    private func tapDisconnectMachine() {
+        Task { @MainActor in
+            await machine.disconnectGracefullyForUser()
+            model.showToast("已断开咖啡机蓝牙，通道已释放，可打开官方 App 连接")
         }
     }
 
@@ -536,6 +543,34 @@ struct RootView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                 Button {
+                    let wasConn = machine.isConnected
+                    showQuickDeviceSheet = false
+                    if wasConn {
+                        tapDisconnectMachine()
+                    } else {
+                        showMachineConnect = true
+                    }
+                } label: {
+                    Label(machine.isConnected ? "断开咖啡机连接（释放给官方 App）" : "连接咖啡机",
+                          systemImage: machine.isConnected ? "xmark.circle" : "link")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(machine.isConnected ? Color.red : Theme.studioInk(scheme))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 42)
+                        .background(Theme.actionIdleBg(scheme))
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Text(machine.machineModel.isLita
+                     ? "LITA 蓝牙为单主机通道：本 App 连接期间官方 App 无法同时连接。点「断开咖啡机连接」立即释放通道，手动断开后本 App 不会自动重连抢回；LITA 锅炉休眠/唤醒请在机身触控面板操作（DATA-S 机型保留 App 内休眠开关）。"
+                     : "若需切换去官方 App 连接，请先点上方「断开咖啡机连接」释放蓝牙通道，手动断开后不会自动重连。")
+                    .font(.caption)
+                    .foregroundColor(Theme.studioMuted(scheme))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button {
                     showQuickDeviceSheet = false
                     destination = .settings
                 } label: {
@@ -608,13 +643,18 @@ struct RootView: View {
     private func railMachineCard(compact: Bool = false) -> some View {
         let brewOn = machine.config.brewBoilerEnabled
         let dotColor: Color = machine.isConnected && machine.isReady ? Theme.readyGreen : (machine.isConnected ? Color.orange : Theme.studioMuted(scheme))
-        let statusText: String = !machine.isConnected ? "未连接" : (machine.isReady ? (brewOn ? "待机加热" : "已休眠") : "连接中")
-        let btnTitle: String = machine.isConnected ? (brewOn ? "休眠" : "唤醒") : "连接"
+        let litaPanelOnly = machine.machineModel.isLita && !machine.isMockMode
+        let statusText: String = !machine.isConnected ? "未连接" : (machine.isReady ? (litaPanelOnly ? "已连接" : (brewOn ? "待机加热" : "已休眠")) : "连接中")
+        let btnTitle: String = machine.isConnected ? (litaPanelOnly ? "断开" : (brewOn ? "休眠" : "唤醒")) : "连接"
         return railDeviceCard(title: "咖啡机", dotColor: dotColor, status: statusText, buttonTitle: btnTitle, compact: compact, onTapTitle: {
-            destination = .settings
+            showQuickDeviceSheet = true
         }, onAction: {
             if machine.isConnected {
-                tapBoilerPowerButton(brewOn: brewOn)
+                if litaPanelOnly {
+                    tapDisconnectMachine()
+                } else {
+                    tapBoilerPowerButton(brewOn: brewOn)
+                }
             } else {
                 showMachineConnect = true
             }
@@ -703,7 +743,7 @@ struct RootView: View {
         return HStack(spacing: 8) {
             // Coffee group
             HStack(spacing: 6) {
-                Button { destination = .settings } label: {
+                Button { showQuickDeviceSheet = true } label: {
                     VStack(spacing: 1) {
                         Text("咖啡机")
                             .font(.system(size: 14, weight: .medium))
@@ -722,8 +762,14 @@ struct RootView: View {
                 .buttonStyle(.plain)
 
                 if machine.isConnected {
-                    shellActionButton(title: brewOn ? "休眠" : "唤醒", icon: brewOn ? "moon" : "spark") {
-                        tapBoilerPowerButton(brewOn: brewOn)
+                    if machine.machineModel.isLita && !machine.isMockMode {
+                        shellActionButton(title: "断开", icon: "disconnect") {
+                            tapDisconnectMachine()
+                        }
+                    } else {
+                        shellActionButton(title: brewOn ? "休眠" : "唤醒", icon: brewOn ? "moon" : "spark") {
+                            tapBoilerPowerButton(brewOn: brewOn)
+                        }
                     }
                 } else {
                     shellActionButton(title: machine.isMockMode ? "连接中" : "连接", icon: "retry") {
