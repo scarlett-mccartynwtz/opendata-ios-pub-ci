@@ -407,7 +407,7 @@ struct ExtractionRunningView: View {
             )
         }
         .sheet(isPresented: $showSeriesSheet) {
-            CurveSeriesToggleSheet(visibleSet: Binding(get: { visibleSet }, set: { setVisibleSet($0) }), focusMetric: $focusMetric, samples: samples, profile: profile)
+            CurveSeriesToggleSheet(visibleSet: Binding(get: { visibleSet }, set: { setVisibleSet($0) }), focusMetric: $focusMetric, samples: samples, profile: profile, flowUnitLabel: model.isCurrentFlowScaleMeasured() ? "g/s" : "mL/s")
         }
         .sheet(isPresented: $showDoseSheet) {
             DoseTuneSheet(baseProfile: profile, overrideProfile: $overrideProfile)
@@ -2357,6 +2357,7 @@ struct CurveSeriesToggleSheet: View {
     @Binding var focusMetric: CurveMetric
     var samples: [BrewSample]
     var profile: BrewProfile
+    var flowUnitLabel: String = "mL/s"
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
 
@@ -2369,7 +2370,7 @@ struct CurveSeriesToggleSheet: View {
                             Circle().fill(m.color(scheme)).frame(width: 11, height: 11)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(m.title).font(.subheadline.weight(.medium)).foregroundColor(Theme.studioInk(scheme))
-                                Text("单位 \(m == .flow ? (model.isCurrentFlowScaleMeasured() ? "g/s" : "mL/s") : m.unit)" + (focusMetric == m ? " · 当前左轴" : ""))
+                                Text("单位 " + (m == .flow ? flowUnitLabel : m.unit) + (focusMetric == m ? " · 当前左轴" : ""))
                                     .font(.caption2).foregroundColor(Theme.studioMuted(scheme))
                             }
                             Spacer()

@@ -284,7 +284,7 @@ struct AppSettings: Codable {
         case isMockMode, autoReconnect, lastPeripheralID, weightSource, profileFormatOverride
         case accentName, appearanceMode, deepseekBaseURL, deepseekModel, aiProviderID, aiEndpoints, autoReviewAfterShot
         case mcpPort, strictReadback, maxAutoPressure, brewTempTolerance, preDripCompensation
-        case volumeCeilingMl, defaultAutonomyRaw, beanInput, favorites
+        case volumeCeilingMl, defaultAutonomyRaw, beanInput, favorites, autoWeightLeadEnabled, weightAdvanceG
         case autoFlushEnabled, autoFlushDelayS, keepScreenOnDuringBrew
         case showBeansInNav, showScaleInNav, showGrinderInNav, presetSlots, recentProfileIDs, preparedDoseG, activeBeanIDString
         case mcpAllowPropose, mcpAllowWriteCurves, mcpAllowWriteBeans, mcpAllowWriteNotes, mcpAllowDisconnect

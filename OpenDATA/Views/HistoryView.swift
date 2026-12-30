@@ -149,7 +149,7 @@ struct ShotDetailView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(s.profileName).font(.title2.bold())
                             Text(s.startedAt.formatted(date: .long, time: .standard)).font(.caption).foregroundStyle(Theme.adaptiveMuted)
-                            if let meta = beanMetaLine { Text(meta).font(.caption).foregroundStyle(Theme.adaptiveMuted) }
+                            if let meta = beanMetaLine(s) { Text(meta).font(.caption).foregroundStyle(Theme.adaptiveMuted) }
                             HStack(spacing: 10) {
                                 statBox(s.yieldIsPumpedEstimate == true ? "泵水估算" : "液重",
                                         s.yieldIsPumpedEstimate == true ? String(format: "%.0fmL", s.measuredYieldG) : String(format: "%.1fg", s.measuredYieldG))
@@ -294,7 +294,7 @@ struct ShotDetailView: View {
         return s.profileSnapshot
     }
 
-    private var beanMetaLine: String? {
+    private func beanMetaLine(_ s: ShotRecord) -> String? {
         var parts: [String] = []
         let b = s.beanName.trimmingCharacters(in: .whitespaces)
         if !b.isEmpty && b != "当前咖啡豆" && b != "未指定豆" { parts.append("豆子：\(b)") }

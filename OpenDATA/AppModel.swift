@@ -1063,7 +1063,7 @@ final class AppModel: ObservableObject {
         let duration = (elapsed * 10).rounded() / 10
         // 过滤极短碎片与空跑假启动（泵从未出水且未出压），不进历史库
         if duration < 3.0 || (trackerPeakP < 0.5 && trackerMaxNetPumpedMl < 5.0 && trackerMaxScaleWeightG < 3.0) {
-            log("跳过未出水/极短空跑历史归档（时长 \(String(format: "%.1f", duration))s，峰值 \(String(format: "%.1f", trackerPeakP))bar）")
+            machine.log("跳过未出水/极短空跑历史归档（时长 \(String(format: "%.1f", duration))s，峰值 \(String(format: "%.1f", trackerPeakP))bar）")
             trackerSamples.removeAll()
             return
         }
