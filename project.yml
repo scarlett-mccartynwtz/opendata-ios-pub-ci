@@ -35,6 +35,18 @@ targets:
     dependencies:
       - package: OpenDATACore
         product: OpenDATACore
+  OpenDATAUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Tests/OpenDATAUITests
+    dependencies:
+      - target: OpenDATA
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: io.opendata.mobile.uitests
 schemes:
   OpenDATA:
     build:
@@ -42,5 +54,10 @@ schemes:
         OpenDATA: all
     run:
       config: Debug
+    test:
+      config: Debug
+      targets:
+        - name: OpenDATAUITests
+          parallelizable: false
     archive:
       config: Release
