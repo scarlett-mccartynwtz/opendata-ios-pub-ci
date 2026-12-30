@@ -407,7 +407,7 @@ struct RootView: View {
 
     private var compactSummaryCard: some View {
         let brewOn = machine.config.brewBoilerEnabled
-        let mStatus: String = !machine.isConnected ? "未连接" : (machine.isReady ? (brewOn ? "待机" : "已休眠") : "连接中")
+        let mStatus: String = !machine.isConnected ? "未连接" : (machine.isReady ? ((machine.machineModel.isLita && !machine.isMockMode) ? "已连接" : (brewOn ? "待机" : "已休眠")) : "连接中")
         let scaleBridgeOn = (machine.integrationFlags & 0x04) != 0
         let scaleOn = scale.isConnected || scaleBridgeOn || scale.isDemoScale
         let sStatus: String = {
@@ -734,7 +734,7 @@ struct RootView: View {
     private var shellStatusBar: some View {
         let brewOn = machine.config.brewBoilerEnabled
         let machineDotColor: Color = machine.isConnected && machine.isReady ? Theme.readyGreen : (machine.isConnected ? Color.orange : Theme.studioMuted(scheme))
-        let machineStatus: String = !machine.isConnected ? "未连接" : (machine.isReady ? (brewOn ? "待机" : "已休眠") : "连接中")
+        let machineStatus: String = !machine.isConnected ? "未连接" : (machine.isReady ? ((machine.machineModel.isLita && !machine.isMockMode) ? "已连接" : (brewOn ? "待机" : "已休眠")) : "连接中")
 
         let scaleBridgeOn = (machine.integrationFlags & 0x04) != 0
         let scaleOn = scale.isConnected || scaleBridgeOn || scale.isDemoScale

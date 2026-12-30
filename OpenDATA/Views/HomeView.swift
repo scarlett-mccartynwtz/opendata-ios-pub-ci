@@ -15,6 +15,10 @@ struct HomeView: View {
     @State private var slotManageTarget: Int? = nil
     @State private var freeVarMode: StagePriority = .pressure
     @AppStorage("opendata.home.viewMode") private var homeViewMode = "machine"
+    @State private var brewPendingTarget: Int? = nil
+    @State private var brewStepRunning: Bool = false
+    @State private var steamPendingTarget: Int? = nil
+    @State private var steamStepRunning: Bool = false
 
     private var hasMachine: Bool { machine.isConnected || machine.isMockMode }
 
@@ -466,11 +470,53 @@ struct HomeView: View {
         .accessibilityHint(unsupported ? "单泵机型仅支持变压" : "")
     }
 
+    // 连续快点 ＋/－ 目标累加 + 乐观即时显示 + 串行下发：避免 runAsyncAction 的 isActionBusy 丢弃连点，
+    // 也不会用尚未回读的旧 config 反复算出同一个目标温度。
+    private func stepBrewTemp(delta: Int) {
+        let base = brewPendingTarget ?? machine.config.brewTempTarget
+        brewPendingTarget = min(max(base + delta, 85), 100)
+        guard !brewStepRunning else { return }
+        brewStepRunning = true
+        Task { @MainActor in
+            defer { brewStepRunning = false }
+            while let next = brewPendingTarget {
+                brewPendingTarget = nil
+                do {
+                    try await machine.setBrewTemperature(next)
+                } catch {
+                    brewPendingTarget = nil
+                    model.showToast("设定冲泡温度失败：\(error.localizedDescription)")
+                    break
+                }
+            }
+        }
+    }
+
+    private func stepSteamTemp(delta: Int) {
+        let base = steamPendingTarget ?? machine.config.steamTempTarget
+        steamPendingTarget = min(max(base + delta, 105), 140)
+        guard !steamStepRunning else { return }
+        steamStepRunning = true
+        Task { @MainActor in
+            defer { steamStepRunning = false }
+            while let next = steamPendingTarget {
+                steamPendingTarget = nil
+                do {
+                    try await machine.setSteamTemperature(next)
+                } catch {
+                    steamPendingTarget = nil
+                    model.showToast("设定蒸汽温度失败：\(error.localizedDescription)")
+                    break
+                }
+            }
+        }
+    }
+
     private func brewBoilerPanel(compact: Bool = false, regular: Bool = false) -> some View {
         StudioBoilerPanel(
             heading: "冲泡锅炉",
             tempC: hasMachine ? machine.telemetry.brewTempC : nil,
-            targetC: machine.config.brewTempTarget,
+            targetC: brewPendingTarget ?? machine.config.brewTempTarget,
             pressureBar: hasMachine ? machine.telemetry.pressureBar : nil,
             boilerOn: machine.machineModel.isLita ? true : machine.config.brewBoilerEnabled,
             enabled: hasMachine,
@@ -481,10 +527,7 @@ struct HomeView: View {
                 }
                 model.runAsyncAction("冲泡锅炉开关") { try await machine.setBoiler(brewEnabled: on) }
             },
-            onStep: { delta in
-                let next = min(max(machine.config.brewTempTarget + delta, 85), 100)
-                model.runAsyncAction("设定冲泡温度") { try await machine.setBrewTemperature(next) }
-            },
+            onStep: { delta in stepBrewTemp(delta: delta) },
             compact: compact,
             regular: regular
         )
@@ -494,7 +537,7 @@ struct HomeView: View {
         StudioBoilerPanel(
             heading: "蒸汽锅炉",
             tempC: hasMachine ? machine.telemetry.steamTempC : nil,
-            targetC: machine.config.steamTempTarget,
+            targetC: steamPendingTarget ?? machine.config.steamTempTarget,
             pressureBar: nil,
             boilerOn: machine.machineModel.isLita ? true : machine.config.steamBoilerEnabled,
             enabled: hasMachine,
@@ -505,10 +548,7 @@ struct HomeView: View {
                 }
                 model.runAsyncAction("蒸汽锅炉开关") { try await machine.setBoiler(steamEnabled: on) }
             },
-            onStep: { delta in
-                let next = min(max(machine.config.steamTempTarget + delta, 105), 135)
-                model.runAsyncAction("设定蒸汽温度") { try await machine.setSteamTemperature(next) }
-            },
+            onStep: { delta in stepSteamTemp(delta: delta) },
             compact: compact,
             regular: regular
         )

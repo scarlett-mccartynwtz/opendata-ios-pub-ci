@@ -869,7 +869,8 @@ final class AppModel: ObservableObject {
         let mStatus = machine.runStatus
         let inBrewMode = (mStatus == .profile || mStatus == .manual || mStatus == .freeVariable || machine.isFreeModeTransitioning || machine.litaFreeSessionLive)
         // 机身仍在连续运行时切手滑/接管不强制拆杯（避免一条完整萃取被拆成 2s 碎片 + 44s 手滑两条记录）；停机回 idle 后再启动才拆新杯
-        let allowForcedSplit = trackerForceFreshStart && (trackerNonBrewTicks > 0 || machine.runStatus == .idle || machine.runStatus == .unknown)
+        let allowForcedSplit = (trackerForceFreshStart && (trackerNonBrewTicks > 0 || machine.runStatus == .idle || machine.runStatus == .unknown)) ||
+            BrewSessionClockPolicy.shouldSplitForNonBrewGap(nonBrewTicks: trackerNonBrewTicks, isTransitioning: machine.isFreeModeTransitioning)
         let enteringNewBrewSession = BrewSessionClockPolicy.shouldStartNewSession(
             inBrewMode: inBrewMode, trackerActive: trackerActive, forceFreshStart: allowForcedSplit)
 

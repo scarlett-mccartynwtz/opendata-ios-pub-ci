@@ -2191,9 +2191,15 @@ struct ExtractionRunningView: View {
         fhSwitchMode = newMode
         pendingSwitchTargetMode = newMode
         // 平滑衔接当前工况：切向某维度时优先以当前实测值为起步目标，避免沿用陈旧预设值导致水压/流速猛冲或憋停
-        let target: Double = newMode == .pressure
-            ? FreehandLiveLogic.clampTarget(mode: .pressure, value: machine.telemetry.pressureBar > 0.6 ? machine.telemetry.pressureBar : (machine.freeTargetPressure > 0 ? machine.freeTargetPressure : 6.0), maxPressureBar: model.settings.maxAutoPressure)
-            : FreehandLiveLogic.clampTarget(mode: .flow, value: machine.telemetry.flowMlS > 0.3 ? machine.telemetry.flowMlS : (machine.freeTargetFlow > 0 ? machine.freeTargetFlow : 3.5))
+        // 切维度起步目标取当前实测基准：压力取当前压力 bar，流量优先取统一秤参考流速、无秤回退 1411 斜率估算泵流量 estimatedFlowMlS。
+        // 不用 1422（telemetry.flowMlS 存在 0.97–2.09x 漂移），也不硬编码回跳 6.0 bar / 3.5 ml/s；手指按住滑轨时直接沿用 fhDragValue。
+        let refVal: Double
+        if newMode == .pressure {
+            refVal = machine.telemetry.pressureBar > 0.2 ? machine.telemetry.pressureBar : 0.0
+        } else {
+            refVal = model.isCurrentFlowScaleMeasured() ? model.currentDisplayFlowMlS() : (machine.estimatedFlowMlS > 0.05 ? machine.estimatedFlowMlS : 0.0)
+        }
+        let target: Double = FreehandLiveLogic.clampTarget(mode: newMode, value: fhDragValue ?? refVal, maxPressureBar: model.settings.maxAutoPressure)
         pendingSwitchTarget = target
         Task { @MainActor in
             defer {
@@ -3097,7 +3103,7 @@ struct ManualControlSheet: View {
                         model.showToast("\(machine.machineModel.displayName) 为单泵机型，仅支持变压")
                         return
                     }
-                    freeTarget = machine.isFreeSessionInteractive ? (m == .pressure ? machine.freeTargetPressure : machine.freeTargetFlow) : 0.0
+                    freeTarget = machine.isFreeSessionInteractive ? (m == .pressure ? max(0.0, machine.telemetry.pressureBar) : max(0.0, model.currentDisplayFlowMlS())) : 0.0
                     guard machine.isFreeSessionInteractive else { return }
                     let blocker = FreehandLiveLogic.switchBlockerReason(
                         isConnected: machine.isConnected || machine.isMockMode, isMockMode: machine.isMockMode,
