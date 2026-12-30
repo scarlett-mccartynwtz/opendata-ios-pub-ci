@@ -243,7 +243,7 @@ jobs:
           capture_four "homebench"
 
           ls -la build/duo-shots >> "$LOG" 2>&1 || true
-          # 轮 4：外屏竖屏右侧液态玻璃导航专项验证 + 模拟点击右侧「设置」项测试命中
+          # 轮 4：外屏竖屏右侧液态玻璃导航真实触控命中测试（使用 idb ui tap 注入真实触摸，simctl 不支持 tap）
           xcrun simctl terminate "$UDID" io.opendata.mobile >> "$LOG" 2>&1 || true
           "$HINGE_BIN" close --wait >> "$LOG" 2>&1 || true
           "$HINGE_BIN" orient portrait >> "$LOG" 2>&1 || true
@@ -251,18 +251,29 @@ jobs:
           sleep 5
           shoot_pose "sidenav_cover_home"
 
-          xcrun simctl io --help >> "$LOG" 2>&1 || true
-          # 右侧导航胶囊 x 中心约 424pt；7 项时第 7 项「设置」中心 y 约 579pt
-          xcrun simctl io "$UDID" tap 424 579 >> "$LOG" 2>&1 || true
-          sleep 2
-          shoot_pose "sidenav_tap_points_settings"
-          # 若 tap 使用物理像素坐标（scale 3x），再测一组像素坐标
-          xcrun simctl terminate "$UDID" io.opendata.mobile >> "$LOG" 2>&1 || true
-          xcrun simctl launch "$UDID" io.opendata.mobile -DuoDemo >> "$LOG" 2>&1 || true
-          sleep 4
-          xcrun simctl io "$UDID" tap 1272 1737 >> "$LOG" 2>&1 || true
-          sleep 2
-          shoot_pose "sidenav_tap_pixels_settings"
+          (
+            set +e
+            mkdir -p "$PWD/build/idb/libexec" "$PWD/build/idb/bin"
+            curl -sSL --max-time 120 -o "$PWD/build/idb/companion.tar.gz" "https://github.com/meta/idb/releases/download/v1.8.0/idb-companion.macos-arm64.tar.gz"
+            tar -xzf "$PWD/build/idb/companion.tar.gz" -C "$PWD/build/idb/libexec"
+            ln -sf "$PWD/build/idb/libexec/idb_companion" "$PWD/build/idb/bin/idb_companion"
+            curl -sSL --max-time 60 -o "$PWD/build/idb/fb_idb.whl" "https://github.com/meta/idb/releases/download/v1.8.0/fb_idb-1.8.0-py3-none-any.whl"
+            python3 -m venv "$PWD/build/idb/venv"
+            "$PWD/build/idb/venv/bin/pip" install --disable-pip-version-check -q "$PWD/build/idb/fb_idb.whl"
+            export PATH="$PWD/build/idb/bin:$PATH"
+            IDB="$PWD/build/idb/venv/bin/idb"
+            "$IDB" --version >> "$LOG" 2>&1 || true
+
+            echo "=== idb tap 1: Curves (424, 329 points) ===" >> "$LOG"
+            "$IDB" ui tap --udid "$UDID" 424 329 >> "$LOG" 2>&1 || echo "idb tap 1 failed" >> "$LOG"
+            sleep 3
+            xcrun simctl io "$UDID" screenshot --display=LCD "build/duo-shots/sidenav_tap_curves.png" >> "$LOG" 2>&1 || true
+
+            echo "=== idb tap 2: Settings (424, 579 points) ===" >> "$LOG"
+            "$IDB" ui tap --udid "$UDID" 424 579 >> "$LOG" 2>&1 || echo "idb tap 2 failed" >> "$LOG"
+            sleep 3
+            xcrun simctl io "$UDID" screenshot --display=LCD "build/duo-shots/sidenav_tap_settings.png" >> "$LOG" 2>&1 || true
+          ) || true
 
           echo "=== capture done ===" >> "$LOG"
           exit 0
