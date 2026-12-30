@@ -1,0 +1,63 @@
+workflows:
+  ios-unsigned-ipa:
+    name: OpenDATA iOS unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    scripts:
+      - name: Check toolchain and xcodegen
+        script: |
+          set -euo pipefail
+          mkdir -p ci-logs
+          ls -d /Applications/Xcode*.app || true
+          xcodebuild -version 2>&1 | tee ci-logs/00-toolchain.log
+          swift --version 2>&1 | tee -a ci-logs/00-toolchain.log
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen 2>&1 | tee ci-logs/00-brew-xcodegen.log
+          fi
+          xcodegen --version 2>&1 | tee -a ci-logs/00-toolchain.log
+      - name: Run Core unit tests
+        script: |
+          set -euo pipefail
+          mkdir -p ci-logs
+          swift test --parallel 2>&1 | tee ci-logs/01-swift-test.log
+      - name: Generate Xcode project
+        script: |
+          set -euo pipefail
+          mkdir -p ci-logs
+          xcodegen generate 2>&1 | tee ci-logs/02-xcodegen.log
+          xcodebuild -list -project OpenDATA.xcodeproj 2>&1 | tee -a ci-logs/02-xcodegen.log
+      - name: Build unsigned Release app
+        script: |
+          set -euo pipefail
+          mkdir -p ci-logs
+          xcodebuild \
+            -project OpenDATA.xcodeproj \
+            -scheme OpenDATA \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath build/DerivedData \
+            clean build 2>&1 | tee ci-logs/03-xcodebuild.log
+      - name: Package unsigned IPA
+        script: |
+          set -euo pipefail
+          APP="build/DerivedData/Build/Products/Release-iphoneos/OpenDATA.app"
+          test -f "$APP/OpenDATA"
+          file "$APP/OpenDATA"
+          rm -rf build/Payload
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          (cd build && /usr/bin/zip -qry ../OpenDATA-unsigned.ipa Payload)
+          shasum -a 256 OpenDATA-unsigned.ipa > OpenDATA-SHA256.txt
+          ls -lh OpenDATA-unsigned.ipa
+          cat OpenDATA-SHA256.txt
+    artifacts:
+      - OpenDATA-unsigned.ipa
+      - OpenDATA-SHA256.txt
+      - ci-logs/*.log
