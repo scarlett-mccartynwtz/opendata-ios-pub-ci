@@ -255,7 +255,8 @@ jobs:
               -scheme OpenDATA \
               -destination "id=$UDID" \
               -only-testing:OpenDATAUITests/DuoSideNavTapTests \
-              -timeout 90 \
+              -test-timeouts-enabled YES \
+              -maximum-test-execution-time-allowance 90 \
               -derivedDataPath build/DuoSimDD \
               CODE_SIGNING_ALLOWED=NO \
               CODE_SIGNING_REQUIRED=NO \
