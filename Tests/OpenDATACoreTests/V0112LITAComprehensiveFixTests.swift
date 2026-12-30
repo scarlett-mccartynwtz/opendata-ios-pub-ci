@@ -12,9 +12,9 @@ final class V0112LITAComprehensiveFixTests: XCTestCase {
     }
 
     func testPulseHoldUsesOfficialWindowAndDataSUntouched() {
-        XCTAssertEqual(LITAControlPolicy.litaFirstPulseHoldMs, 50)
-        XCTAssertEqual(LITAControlPolicy.litaRetryPulseHoldMs, 85)
-        XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: nil), 50)
+        XCTAssertEqual(LITAControlPolicy.litaFirstPulseHoldMs, 0)
+        XCTAssertEqual(LITAControlPolicy.litaRetryPulseHoldMs, 15)
+        XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: nil), 0)
         XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: 45), 45)
         XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: true, overrideMs: 1000), 130)
         // DATA-S 硬边界：任何覆盖值都固定 100ms

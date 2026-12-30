@@ -487,6 +487,7 @@ struct ExtractionRunningView: View {
         let info = activeStageInfo(elapsed: curElapsed)
         let shownElapsed: Int? = (isLiveRunning || finished || !samples.isEmpty) ? Int(max(0, curElapsed)) : nil
         let tempText = hasMachine ? String(format: "%.1f", machine.telemetry.brewTempC) : "--"
+        let failedNoBrew = startAbortedNoBrew || (!isLiveRunning && !hasPhysicalBrewEvidence && (startError != nil || finished || userStopRequested))
         return StudioLiveTelemetryPanel(
             elapsedSeconds: shownElapsed,
             pressureBar: machine.telemetry.pressureBar,
@@ -494,7 +495,7 @@ struct ExtractionRunningView: View {
             temperatureText: tempText,
             stageCount: max(1, chartDisplayProfile.stages.count),
             activeStageIndex: info.index,
-            stagePhase: startAbortedNoBrew ? .failed : ((finished || userStopRequested) ? .completed : (isLiveRunning ? .running : .idle)),
+            stagePhase: failedNoBrew ? .failed : ((finished || userStopRequested) ? .completed : (isLiveRunning ? .running : .idle)),
             stageProgress: info.progress
         )
     }
@@ -2432,6 +2433,14 @@ struct ExtractionRunningView: View {
         startedAt = Date()
     }
 
+    /// 本次会话是否有真实物理出水/建压证据（峰值压力 ≥0.5bar 或泵水量增量 ≥3mL 或秤重增量 ≥3g），用于拦截 0 出水假完成。
+    private var hasPhysicalBrewEvidence: Bool {
+        let peakP = samples.map { $0.pressure }.max() ?? 0
+        let dVol = (samples.last?.volume ?? 0) - (samples.first?.volume ?? 0)
+        let dWeight = (samples.last?.weight ?? 0) - (samples.first?.weight ?? 0)
+        return peakP >= 0.5 || dVol >= 3.0 || dWeight >= 3.0
+    }
+
     private func stopBrewNow() {
         guard !stopping else { return }
         startBrewTask?.cancel()
@@ -2457,6 +2466,13 @@ struct ExtractionRunningView: View {
                 sawRunning = false
                 launchedAt = nil
                 lastFinishedDuration = max(dur, samples.last?.time ?? 0)
+                if !hasPhysicalBrewEvidence {
+                    // 全程未建压未出水（如未确认启动/空跑）：即便手动点停止也标「启动未出水」，绝不显示「已完成 n/n 段」
+                    startAbortedNoBrew = true
+                    finished = false
+                    userStopRequested = false
+                    return
+                }
                 finished = true
                 let anchorDate = model.liveTrackerStartDate ?? startedAt
                 let s = completedShot ?? model.shots.first(where: { $0.endedAt.timeIntervalSince(anchorDate) >= -1 })
@@ -2538,6 +2554,7 @@ struct ExtractionRunningView: View {
                 isStarting = false
                 startStageText = ""
                 clearFailedStartSessionFlagsIfIdle()
+                startAbortedNoBrew = true
                 startError = "启动未完成：\(error.localizedDescription)。曲线未确认回执时机器不会自动开泵；若机器已出水请立即点「立即停止」。"
             }
         }

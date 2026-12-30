@@ -311,11 +311,7 @@ struct RootView: View {
                         let isActive = activeDest == item
                         let tint = isActive ? Theme.studioOnPrimary(scheme) : Theme.studioMuted(scheme)
                         Button {
-                            if model.isExtractionVisible {
-                                model.showToast("萃取进行中，暂不可切换页面")
-                                return
-                            }
-                            destination = item
+                            tapDestination(item)
                         } label: {
                             Group {
                                 if compact {
@@ -374,6 +370,31 @@ struct RootView: View {
         .background(Theme.shellBg(scheme))
         .overlay(alignment: .trailing) {
             Rectangle().fill(Theme.studioBorder(scheme)).frame(width: 1)
+        }
+    }
+
+    /// 底部 / 侧边导航点击：仅机身真实运行中才拦截切页；待机或启动失败已复位时允许退出工作台并切换页面。
+    private func tapDestination(_ item: OHDest) {
+        if model.isExtractionVisible {
+            let bodyRunning = BrewSessionSyncPolicy.isBodyRunning(runStatus: machine.runStatus, isHostCurveActive: machine.isHostCurveActive)
+                || machine.litaFreeSessionLive || machine.isBrewingLikeState
+            if bodyRunning {
+                model.showToast("萃取进行中，暂不可切换页面")
+                return
+            }
+            model.isExtractionVisible = false
+        }
+        destination = item
+    }
+
+    /// 顶部卡片「休眠 / 唤醒」：LITA 不写 DATA-S 的 reg6/7（fw22419 会静默丢弃 FC06 导致超时），改弹友好指引。
+    private func tapBoilerPowerButton(brewOn: Bool) {
+        if machine.machineModel.isLita && !machine.isMockMode {
+            model.showToast("LITA 锅炉随主机电源在机身面板休眠/唤醒；App 可直接调水温或开始萃取")
+            return
+        }
+        model.runAsyncAction("切换锅炉加热") {
+            try await machine.setBoiler(brewEnabled: !brewOn, steamEnabled: brewOn ? false : nil)
         }
     }
 
@@ -593,9 +614,7 @@ struct RootView: View {
             destination = .settings
         }, onAction: {
             if machine.isConnected {
-                model.runAsyncAction("切换锅炉加热") {
-                    try await machine.setBoiler(brewEnabled: !brewOn, steamEnabled: brewOn ? false : nil)
-                }
+                tapBoilerPowerButton(brewOn: brewOn)
             } else {
                 showMachineConnect = true
             }
@@ -704,9 +723,7 @@ struct RootView: View {
 
                 if machine.isConnected {
                     shellActionButton(title: brewOn ? "休眠" : "唤醒", icon: brewOn ? "moon" : "spark") {
-                        model.runAsyncAction("切换锅炉加热") {
-                            try await machine.setBoiler(brewEnabled: !brewOn, steamEnabled: brewOn ? false : nil)
-                        }
+                        tapBoilerPowerButton(brewOn: brewOn)
                     }
                 } else {
                     shellActionButton(title: machine.isMockMode ? "连接中" : "连接", icon: "retry") {
@@ -787,11 +804,7 @@ struct RootView: View {
                 let activeDest: OHDest = model.isExtractionVisible ? .home : destination
                 let isActive = activeDest == item
                 Button {
-                    if model.isExtractionVisible {
-                        model.showToast("萃取进行中，暂不可切换页面")
-                        return
-                    }
-                    destination = item
+                    tapDestination(item)
                 } label: {
                     sideNavItemLabel(item: item, isActive: isActive, itemWidth: itemWidth, itemHeight: itemHeight)
                 }
@@ -869,11 +882,7 @@ struct RootView: View {
                         let isActive = activeDest == item
                         let tint = isActive ? Theme.studioOnPrimary(scheme) : Theme.studioInk(scheme)
                         Button {
-                            if model.isExtractionVisible {
-                                model.showToast("萃取进行中，暂不可切换页面")
-                                return
-                            }
-                            destination = item
+                            tapDestination(item)
                         } label: {
                             liquidGlassBottomItemLabel(item: item, isActive: isActive, tint: tint)
                         }
@@ -924,11 +933,7 @@ struct RootView: View {
                 let isActive = activeDest == item
                 let tint = isActive ? Theme.studioOnPrimary(scheme) : Theme.studioMuted(scheme)
                 Button {
-                    if model.isExtractionVisible {
-                        model.showToast("萃取进行中，暂不可切换页面")
-                        return
-                    }
-                    destination = item
+                    tapDestination(item)
                 } label: {
                     VStack(spacing: 2) {
                         StudioNavIcon(dest: item, color: tint).frame(width: 20, height: 20)

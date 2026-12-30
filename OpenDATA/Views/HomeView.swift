@@ -472,9 +472,13 @@ struct HomeView: View {
             tempC: hasMachine ? machine.telemetry.brewTempC : nil,
             targetC: machine.config.brewTempTarget,
             pressureBar: hasMachine ? machine.telemetry.pressureBar : nil,
-            boilerOn: machine.config.brewBoilerEnabled,
+            boilerOn: machine.machineModel.isLita ? true : machine.config.brewBoilerEnabled,
             enabled: hasMachine,
             onToggle: { on in
+                if machine.machineModel.isLita && !machine.isMockMode {
+                    model.showToast("LITA 冲泡锅炉由机身面板电源管理，App 内请直接用 ＋/－ 调设定水温")
+                    return
+                }
                 model.runAsyncAction("冲泡锅炉开关") { try await machine.setBoiler(brewEnabled: on) }
             },
             onStep: { delta in
@@ -492,9 +496,13 @@ struct HomeView: View {
             tempC: hasMachine ? machine.telemetry.steamTempC : nil,
             targetC: machine.config.steamTempTarget,
             pressureBar: nil,
-            boilerOn: machine.config.steamBoilerEnabled,
+            boilerOn: machine.machineModel.isLita ? true : machine.config.steamBoilerEnabled,
             enabled: hasMachine,
             onToggle: { on in
+                if machine.machineModel.isLita && !machine.isMockMode {
+                    model.showToast("LITA 蒸汽锅炉由机身面板电源管理，App 内请直接用 ＋/－ 调设定水温")
+                    return
+                }
                 model.runAsyncAction("蒸汽锅炉开关") { try await machine.setBoiler(steamEnabled: on) }
             },
             onStep: { delta in

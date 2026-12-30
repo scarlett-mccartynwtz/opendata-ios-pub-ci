@@ -18,13 +18,15 @@ public enum LITAControlPolicy {
 
     /// DATA-S 原有点动脉冲保持时长（毫秒）：严格保持 100ms 不变。
     public static let dataCoilHoldMs = 100
-    /// LITA 首次尝试「收到 FC05 ON 回执后」的额外保持毫秒数（脉冲总时长由机身 echo 往返 + 本值共同构成，绝非不等回执盲定时）。
-    /// 0ms 即 exact-extract pressCoil 与 v0.10.6 在用户 LITA 真机跑通 21s 手滑的机制：ON 等机身 Modbus 回执 → 立即发 OFF 再等回执，空中间隔约 30–55ms（正落官方 43–54ms 窗口）。
-    public static let litaFirstPulseHoldMs = 50
-    /// LITA 受控二次尝试：ON 收到 FC05 回执后再保持 35ms（空中总窗口约 65–85ms，覆盖需稍长去抖的固件）。
-    public static let litaRetryPulseHoldMs = 85
-    /// LITA 第三次兜底（仅在前两次均严格核实机身仍完全待机时才执行）：ON 回执后保持 70ms（空中总窗口约 100–115ms，对齐 LitaLite send_profile.py 与 GeeFlow 100ms / 官方实测 115ms 上限侧）。
-    public static let litaThirdPulseHoldMs = 115
+    /// LITA 首次尝试「收到 FC05 ON 回执后」的额外保持毫秒数：0ms = exact-extract pressCoil / v0.10.6 真机验证机制。
+    /// ON 等机身 FC05 echo → 立即发 OFF 再等 echo，STM32 端空中高电平约 30–55ms（正落官方 HCI 抓包 43–54ms 短按窗口）。
+    /// 真机教训（13 mini / fw22419）：ON echo 后额外 sleep 50/85/115ms 叠加 BLE 往返，会把高电平拉到 80–175ms 的长按/点动区间，
+    /// 导致机身一按泵微动、OFF 一到立刻停泵（1405 只走 0.2s 冻结、1465=0、压峰 0、线圈全灭）。
+    public static let litaFirstPulseHoldMs = 0
+    /// LITA 受控二次尝试（仅在首轮严格确认机身仍完全待机后）：ON 回执后再保持 15ms（空中高电平约 45–65ms，仍在短按窗内）。
+    public static let litaRetryPulseHoldMs = 15
+    /// LITA 第三次兜底（仅在前两次均严格核实机身仍完全待机后）：ON 回执后保持 30ms（空中高电平约 60–80ms，绝不跨入 100ms+ 长按点动区）。
+    public static let litaThirdPulseHoldMs = 30
     /// LITA 自由模式启动宽限（秒）：握手确认期间即允许写入实时目标 1419（参考 exact-extract SafetyPolicy.freeRunStartGrace）。
     public static let litaFreeStartGraceSeconds: Double = 4.0
     /// 手动定压机内泵水量（1411 mL）保险丝区间：机身 mL 只作硬件超时兜底，App 按秒停泵为主。

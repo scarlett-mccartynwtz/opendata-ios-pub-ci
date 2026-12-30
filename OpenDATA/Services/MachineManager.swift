@@ -894,21 +894,24 @@ final class MachineManager: ObservableObject {
         }
 
         let onSentAt = Date()
+        var onEchoAt = Date()
         do {
             _ = try await runModbus(onReq, expectedFC: 0x05, timeout: 0.45, allowRetry: false,
                                     label: "点动线圈 \(coil) ON", isPulseStep: true)
+            onEchoAt = Date()
             if h > 0 {
                 try? await Task.sleep(nanoseconds: UInt64(h) * 1_000_000)
             }
         } catch {
             let pressError = error
-            litaLastPulseNote = String(format: "p%d:%dms/ON未回执补OFF", coil, h)
+            litaLastPulseNote = String(format: "p%d:hold%d/ON未回执补OFF", coil, h)
             _ = try? await releaseAndWait()
             throw pressError
         }
+        let echoGapMs = Date().timeIntervalSince(onEchoAt) * 1000.0
         try await releaseAndWait()
         let actualMs = Date().timeIntervalSince(onSentAt) * 1000.0
-        litaLastPulseNote = String(format: "p%d:%dms/实%.0fms", coil, h, actualMs)
+        litaLastPulseNote = String(format: "p%d:hold%d/gap%.0f/total%.0fms", coil, h, echoGapMs, actualMs)
         return true
     }
 
@@ -955,6 +958,11 @@ final class MachineManager: ObservableObject {
     private var litaProbePeakPressure: Double = 0
     private var litaProbeMaxClockRaw: Int = -1
     private var litaProbeSawRunCoil: Bool = false
+    /// LITA 上传前采集的机内计时/水量基线（用于首按 150 前零中间通信帧背靠背启动后的判活基准）
+    private var litaPreUploadClockRaw: Int? = nil
+    private var litaPreUploadClockS: Double? = nil
+    private var litaPreUploadVolumeMl: Double? = nil
+    private var litaPreUploadBaselineAt: Date = .distantPast
 
     /// 自由会话是否已被机身真实确认（区别于仅处于握手宽限可写 1419 的阶段）：UI 据此区分「启动确认中」与「停止自由萃取」。
     var isFreeSessionConfirmedLive: Bool {
@@ -1084,7 +1092,13 @@ final class MachineManager: ObservableObject {
         let resp = try await runModbus(req, expectedFC: 0x03, timeout: timeout, allowRetry: true, label: "参数区 0")
         var water: Bool? = nil
         if let w = try? await readSingleRegister(WDG.waterAlarmRegister, timeout: 0.8) { water = (w == 1) }
-        let c = try ModbusCodec.parseConfig(resp, waterAlarmEnabled: water)
+        var c = try ModbusCodec.parseConfig(resp, waterAlarmEnabled: water)
+        if machineModel.isLita {
+            // LITA mainBlock（0–36）非 DATA-S 电源映射：官方确认表无 reg6/7 锅炉开关，读 w[7] 判电源会误判「锅炉未开启」。
+            // LITA 锅炉电源随主机面板，App 开泵加热安全由 ensureBrewTemperatureReady 按实测水温 >40°C 且达标严格把关。
+            c.brewBoilerEnabled = true
+            c.steamBoilerEnabled = true
+        }
         config = c
         return c
     }
@@ -1392,6 +1406,13 @@ final class MachineManager: ObservableObject {
     }
 
     func setBoiler(brewEnabled: Bool? = nil, steamEnabled: Bool? = nil) async throws {
+        if machineModel.isLita && !isMockMode {
+            // LITA fw22419 实测：向 reg 7 写 FC06 会被机身静默丢弃导致「Modbus 超时：写寄存器 7=1」。LITA 不映射 DATA-S 锅炉电源寄存器。
+            log("LITA 锅炉电源由机身面板管理，已忽略 App reg6/7 锅炉开关写入（防止 Modbus 超时）")
+            config.brewBoilerEnabled = true
+            config.steamBoilerEnabled = true
+            return
+        }
         if let brewEnabled {
             if isMockMode { config.brewBoilerEnabled = brewEnabled }
             else {
@@ -2775,6 +2796,26 @@ final class MachineManager: ObservableObject {
         lastUploadSummary = "正在写入 \(plan.format.label)…"
         log("下发曲线「\(profile.name)」到基址 \(plan.base)，格式 \(plan.format.rawValue)")
 
+        if usesLITAStageProtocol && !isBinding {
+            // 上传前完成 reg15 残留清理与遥测基线采样，确保「最后一帧 reg87=2 echo → 150 ON」之间零多余 FC03/写帧（官方背靠背时序）
+            litaPreUploadClockRaw = nil
+            litaPreUploadClockS = nil
+            litaPreUploadVolumeMl = nil
+            litaPreUploadBaselineAt = .distantPast
+            if let bt = try? await readTelemetryNow() {
+                if bt.errorCode > 0 {
+                    throw ModbusProtocolError.deviceNotReady("LITA 机身当前报警码 \(bt.errorCode)（如缺水/传感告警），报警未清除时按启动键只清故障不出水；请先在机身上排除并清除报警后再试配方。")
+                }
+                litaPreUploadClockS = bt.elapsedSeconds
+                litaPreUploadClockRaw = Int((bt.elapsedSeconds * 10.0).rounded())
+                litaPreUploadVolumeMl = bt.volumeMl
+                litaPreUploadBaselineAt = Date()
+            }
+            if let cur15 = try? await readSingleRegister(WDG.regFreeVarPrepare, timeout: 0.35, allowRetry: false), cur15 >= 4 {
+                _ = await setLITAReg15Verified(0)
+            }
+        }
+
         for w in plan.writes {
             let req = try w.frameData()
             _ = try await runModbus(req, expectedFC: w.usesSingleFunction ? 0x06 : 0x10,
@@ -2879,14 +2920,26 @@ final class MachineManager: ObservableObject {
         litaProbeSawRunCoil = false
         defer { litaStartupQuietUntil = .distantPast }
 
-        let t0 = await probeLITAStartup(withCoils: true)
-        if let err = t0?.errorCode, err > 0 {
-            throw ModbusProtocolError.deviceNotReady("LITA 机身当前报警码 \(err)（如缺水/传感告警），报警未清除时按启动键只清故障不出水；请先在机身上排除并清除报警后再试配方。")
+        // 仅在工作台「上传完立即启动」（3s 内新鲜基线）走首按前零通信背靠背；闭环控制器延后触发等非紧邻场景退回常规基线探针+重写 reg87
+        let freshBaseline = litaPreUploadClockRaw != nil && Date().timeIntervalSince(litaPreUploadBaselineAt) < 3.0
+        var nonFreshClockS: Double? = nil
+        var nonFreshVolMl: Double? = nil
+        var nonFreshRaw: Int? = nil
+        if !freshBaseline {
+            if let p = await probeLITAStartup(withCoils: true) {
+                if p.errorCode > 0 {
+                    throw ModbusProtocolError.deviceNotReady("LITA 机身当前报警码 \(p.errorCode)（如缺水/传感告警），报警未清除时按启动键只清故障不出水；请先在机身上排除并清除报警后再试配方。")
+                }
+                nonFreshClockS = p.clockS
+                nonFreshVolMl = p.volumeMl
+                nonFreshRaw = p.clockRaw
+            }
         }
-        let baseElapsed = t0.map { $0.clockS }
-        let baseVolume = t0?.volumeMl
+        let baseElapsed = freshBaseline ? litaPreUploadClockS : nonFreshClockS
+        let baseVolume = freshBaseline ? litaPreUploadVolumeMl : nonFreshVolMl
         let holds = [LITAControlPolicy.litaFirstPulseHoldMs, LITAControlPolicy.litaRetryPulseHoldMs, LITAControlPolicy.litaThirdPulseHoldMs]
         var lastElapsedSeen: Double? = baseElapsed
+        var prevClockRaw: Int? = freshBaseline ? litaPreUploadClockRaw : nonFreshRaw
 
         for attempt in 0..<holds.count {
             litaStartupQuietUntil = Date().addingTimeInterval(10.0)
@@ -2896,14 +2949,16 @@ final class MachineManager: ObservableObject {
                     log("LITA 曲线第 \(attempt + 1) 次 150 补试跳过：相邻探针未确认机身已静止")
                     break
                 }
-                log("LITA 曲线第 \(attempt + 1) 次 150 受控补试（保持 \(holds[attempt])ms，已确认计时冻结/残压安全）")
+                log("LITA 曲线第 \(attempt + 1) 次 150 受控补试（ON回执后保持 \(holds[attempt])ms，已确认计时冻结/残压安全）")
+            }
+            if attempt > 0 || !freshBaseline {
+                // 补试轮与非紧邻首按重写 reg87 并核验 reg15；紧邻上传的首按轮紧贴 reg87=2 echo 立即发 150
+                if let cur15 = try? await readSingleRegister(WDG.regFreeVarPrepare, timeout: 0.35, allowRetry: false), cur15 >= 4 {
+                    _ = await setLITAReg15Verified(0)
+                }
+                try? await writeSingle(WDG.profileModeRegister, value: lastLITAModeWord, timeout: 0.4, allowRetry: false)
             }
 
-            // 官方现代曲线序列只写 reg 87 + 150；仅当 reg 15 残留自由值（>=4）时清为 0 并做 FC06/FC10 双写回读核验，正常待机绝不强写 reg15
-            if let cur15 = try? await readSingleRegister(WDG.regFreeVarPrepare, timeout: 0.35, allowRetry: false), cur15 >= 4 {
-                _ = await setLITAReg15Verified(0)
-            }
-            try? await writeSingle(WDG.profileModeRegister, value: lastLITAModeWord, timeout: 0.4, allowRetry: false)
             do {
                 _ = try await pulseCoil(WDG.coilProfileToggle, overrideHoldMs: holds[attempt])
             } catch {
@@ -2911,7 +2966,6 @@ final class MachineManager: ObservableObject {
             }
 
             let roundDeadline = Date().addingTimeInterval(3.2)
-            var prevClockRaw: Int? = t0?.clockRaw
             while Date() < roundDeadline {
                 if let pr = await probeLITAStartup(withCoils: true) {
                     lastElapsedSeen = pr.clockS
