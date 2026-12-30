@@ -82,11 +82,11 @@ extension AppModel {
             beanBatches[idx] = b
             let diff = b.remainingGrams - old.remainingGrams
             if abs(diff) > 0.05 {
-                beanLedger.insert(BeanLedgerEntry(batchId: b.id, batchName: b.name, kind: diff >= 0 ? "ADD" : "ADJUST", deltaGrams: diff, note: "库存修正", source: LedgerSource.manualAdjust.raw), at: 0)
+                beanLedger.insert(BeanLedgerEntry(batchId: b.id, batchName: b.name, kind: diff >= 0 ? "ADD" : "ADJUST", deltaGrams: diff, note: "库存修正", source: LedgerSource.manualAdjust.rawValue), at: 0)
             }
         } else {
             beanBatches.insert(b, at: 0)
-            beanLedger.insert(BeanLedgerEntry(batchId: b.id, batchName: b.name, kind: "ADD", deltaGrams: b.remainingGrams, note: "录入豆仓", source: LedgerSource.manualAdjust.raw), at: 0)
+            beanLedger.insert(BeanLedgerEntry(batchId: b.id, batchName: b.name, kind: "ADD", deltaGrams: b.remainingGrams, note: "录入豆仓", source: LedgerSource.manualAdjust.rawValue), at: 0)
         }
         if beanLedger.count > 300 { beanLedger = Array(beanLedger.prefix(300)) }
         LocalStore.save(beanBatches, file: "beans.json")
@@ -108,7 +108,7 @@ extension AppModel {
         var b = beanBatches[idx]
         b.remainingGrams = max(0, b.remainingGrams + delta)
         beanBatches[idx] = b
-        beanLedger.insert(BeanLedgerEntry(batchId: id, batchName: b.name, kind: delta >= 0 ? "ADD" : "CONSUME", deltaGrams: delta, note: note, source: LedgerSource.manualAdjust.raw), at: 0)
+        beanLedger.insert(BeanLedgerEntry(batchId: id, batchName: b.name, kind: delta >= 0 ? "ADD" : "CONSUME", deltaGrams: delta, note: note, source: LedgerSource.manualAdjust.rawValue), at: 0)
         LocalStore.save(beanBatches, file: "beans.json")
         LocalStore.save(beanLedger, file: "bean_ledger.json")
         showToast("\(b.name) 余量 \(Int(b.remainingGrams))g")

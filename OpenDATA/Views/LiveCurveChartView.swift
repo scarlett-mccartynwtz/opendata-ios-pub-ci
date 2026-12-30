@@ -282,12 +282,17 @@ struct LiveCurveChartView: View {
         return top + ph * CGFloat(1.0 - frac)
     }
 
+    private var displayMetrics: [CurveMetric] {
+        var list = CurveMetric.ordered.filter { visibleMetrics.contains($0) }
+        if visibleMetrics.contains(.pumpFlow) { list.append(.pumpFlow) }
+        return list
+    }
+
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
-            var visList = CurveMetric.ordered.filter { visibleMetrics.contains($0) }
-            if visibleMetrics.contains(.pumpFlow) { visList.append(.pumpFlow) }
+            let visList = displayMetrics
 
             ZStack(alignment: .topLeading) {
                 Canvas { ctx, _ in

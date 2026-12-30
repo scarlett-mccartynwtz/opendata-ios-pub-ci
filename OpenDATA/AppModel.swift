@@ -744,7 +744,7 @@ final class AppModel: ObservableObject {
         let src: LedgerSource = resolutionBeforeShot.fromDefault ? .defaultBean : .manualBean
         beanLedger.insert(BeanLedgerEntry(batchId: updated.id, batchName: updated.name, kind: "CONSUME",
                                           deltaGrams: -grams, note: "出杯自动扣豆（\(shot.profileName) · \(src.label)）",
-                                          source: src.raw), at: 0)
+                                          source: src.rawValue), at: 0)
         if beanLedger.count > 300 { beanLedger = Array(beanLedger.prefix(300)) }
         LocalStore.save(beanBatches, file: "beans.json")
         LocalStore.save(beanLedger, file: "bean_ledger.json")
