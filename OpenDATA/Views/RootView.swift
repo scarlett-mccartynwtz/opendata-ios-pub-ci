@@ -859,31 +859,36 @@ struct RootView: View {
         }
     }
 
+    @ViewBuilder
     private var liquidGlassBottomBar: some View {
-        GlassEffectContainer(spacing: 4) {
-            HStack(spacing: 2) {
-                ForEach(visibleDests, id: \.self) { item in
-                    let activeDest: OHDest = model.isExtractionVisible ? .home : destination
-                    let isActive = activeDest == item
-                    let tint = isActive ? Theme.studioOnPrimary(scheme) : Theme.studioInk(scheme)
-                    Button {
-                        if model.isExtractionVisible {
-                            model.showToast("萃取进行中，暂不可切换页面")
-                            return
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 4) {
+                HStack(spacing: 2) {
+                    ForEach(visibleDests, id: \.self) { item in
+                        let activeDest: OHDest = model.isExtractionVisible ? .home : destination
+                        let isActive = activeDest == item
+                        let tint = isActive ? Theme.studioOnPrimary(scheme) : Theme.studioInk(scheme)
+                        Button {
+                            if model.isExtractionVisible {
+                                model.showToast("萃取进行中，暂不可切换页面")
+                                return
+                            }
+                            destination = item
+                        } label: {
+                            liquidGlassBottomItemLabel(item: item, isActive: isActive, tint: tint)
                         }
-                        destination = item
-                    } label: {
-                        liquidGlassBottomItemLabel(item: item, isActive: isActive, tint: tint)
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
+                .padding(5)
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
             }
-            .padding(5)
-            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .padding(.horizontal, 10)
+            .padding(EdgeInsets(top: 3, leading: 0, bottom: 2, trailing: 0))
+            .background(Color.clear)
+        } else {
+            classicBottomBar
         }
-        .padding(.horizontal, 10)
-        .padding(EdgeInsets(top: 3, leading: 0, bottom: 2, trailing: 0))
-        .background(Color.clear)
     }
 
     @ViewBuilder
