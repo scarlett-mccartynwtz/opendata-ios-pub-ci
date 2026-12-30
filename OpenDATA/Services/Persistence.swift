@@ -237,6 +237,9 @@ struct AppSettings: Codable {
     var recentProfileIDs: [String] = []
     var preparedDoseG: Double = 18
     var activeBeanIDString: String = ""
+    var defaultBeanIDString: String = ""
+    var skipDefaultBeanNextShot: Bool = false
+    var curveSmoothingEnabled: Bool = true
     var mcpAllowPropose: Bool = true
     var mcpAllowWriteCurves: Bool = false
     var mcpAllowWriteBeans: Bool = false
@@ -288,6 +291,7 @@ struct AppSettings: Codable {
         case autoFlushEnabled, autoFlushDelayS, keepScreenOnDuringBrew
         case showBeansInNav, showScaleInNav, showGrinderInNav, presetSlots, recentProfileIDs, preparedDoseG, activeBeanIDString
         case mcpAllowPropose, mcpAllowWriteCurves, mcpAllowWriteBeans, mcpAllowWriteNotes, mcpAllowDisconnect
+        case defaultBeanIDString, skipDefaultBeanNextShot, curveSmoothingEnabled
         case waterSupplyMode
         case lastDailyCleanAt, lastDeepCleanAt, dailyCleanReminderOn, deepCleanReminderOn
         case dailyCleanIntervalDays, deepCleanIntervalDays
@@ -336,6 +340,9 @@ struct AppSettings: Codable {
         recentProfileIDs = try c.decodeIfPresent([String].self, forKey: .recentProfileIDs) ?? d.recentProfileIDs
         preparedDoseG = try c.decodeIfPresent(Double.self, forKey: .preparedDoseG) ?? d.preparedDoseG
         activeBeanIDString = try c.decodeIfPresent(String.self, forKey: .activeBeanIDString) ?? d.activeBeanIDString
+        defaultBeanIDString = try c.decodeIfPresent(String.self, forKey: .defaultBeanIDString) ?? d.defaultBeanIDString
+        skipDefaultBeanNextShot = try c.decodeIfPresent(Bool.self, forKey: .skipDefaultBeanNextShot) ?? d.skipDefaultBeanNextShot
+        curveSmoothingEnabled = try c.decodeIfPresent(Bool.self, forKey: .curveSmoothingEnabled) ?? d.curveSmoothingEnabled
         mcpAllowPropose = try c.decodeIfPresent(Bool.self, forKey: .mcpAllowPropose) ?? d.mcpAllowPropose
         mcpAllowWriteCurves = try c.decodeIfPresent(Bool.self, forKey: .mcpAllowWriteCurves) ?? d.mcpAllowWriteCurves
         mcpAllowWriteBeans = try c.decodeIfPresent(Bool.self, forKey: .mcpAllowWriteBeans) ?? d.mcpAllowWriteBeans

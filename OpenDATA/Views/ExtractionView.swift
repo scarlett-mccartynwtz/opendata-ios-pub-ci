@@ -234,7 +234,9 @@ struct ExtractionRunningView: View {
     }
     private func setVisibleSet(_ s: Set<CurveMetric>) {
         let kept = s.isEmpty ? CurveMetric.defaultVisible : s
-        visibleRaw = CurveMetric.ordered.filter { kept.contains($0) }.map { $0.rawValue }.joined(separator: ",")
+        let orderedPart = CurveMetric.ordered.filter { kept.contains($0) }
+        let extraPart: [CurveMetric] = kept.contains(.pumpFlow) ? [.pumpFlow] : []
+        visibleRaw = (orderedPart + extraPart).map { $0.rawValue }.joined(separator: ",")
         if !kept.contains(focusMetric), let first = CurveMetric.ordered.first(where: { kept.contains($0) }) {
             focusMetric = first
         }
@@ -421,6 +423,7 @@ struct ExtractionRunningView: View {
         }
         .sheet(isPresented: $showSeriesSheet) {
             CurveSeriesToggleSheet(visibleSet: Binding(get: { visibleSet }, set: { setVisibleSet($0) }), focusMetric: $focusMetric, samples: samples, profile: profile, flowUnitLabel: model.isCurrentFlowScaleMeasured() ? "g/s" : "mL/s")
+                .environmentObject(model)
         }
         .sheet(isPresented: $showDoseSheet) {
             DoseTuneSheet(baseProfile: profile, overrideProfile: $overrideProfile)
@@ -654,6 +657,7 @@ struct ExtractionRunningView: View {
             initialTimeSeconds: initialTime,
             referenceSamples: showReferenceOverlay ? (referenceShot?.samples ?? []) : [],
             flowUnitLabel: model.isCurrentFlowScaleMeasured() ? "g/s" : "mL/s",
+            curveSmoothingEnabled: model.settings.curveSmoothingEnabled,
             height: height ?? 260
         )
         .onChange(of: machine.freeSessionMode) { m in
@@ -2633,6 +2637,7 @@ struct CurveSeriesToggleSheet: View {
     var flowUnitLabel: String = "mL/s"
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
+    @EnvironmentObject private var model: AppModel
 
     var body: some View {
         NavigationView {
@@ -2677,6 +2682,32 @@ struct CurveSeriesToggleSheet: View {
                     Text("显示曲线（即时生效）")
                 }
                 Section {
+                    HStack(spacing: 12) {
+                        Circle().fill(CurveMetric.pumpFlow.color(scheme)).frame(width: 11, height: 11)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("泵水流（机器估算）").font(.subheadline.weight(.medium)).foregroundColor(Theme.studioInk(scheme))
+                            Text("单位 mL/s · 与流量共用刻度轴 · 不与秤流速混淆").font(.caption2).foregroundColor(Theme.studioMuted(scheme))
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { visibleSet.contains(.pumpFlow) },
+                            set: { on in
+                                var next = visibleSet
+                                if on { next.insert(.pumpFlow) } else {
+                                    guard next.count > 1 else { return }
+                                    next.remove(.pumpFlow)
+                                }
+                                visibleSet = next
+                            }
+                        ))
+                        .labelsHidden()
+                        .tint(Theme.readyGreen)
+                    }
+                    Toggle("1€ 自适应画线平滑（数字读数保持原始实测）", isOn: $model.settings.curveSmoothingEnabled)
+                } header: {
+                    Text("OpenHOYI 显示增强")
+                }
+                Section {
                     Button("恢复默认 5 条（含秤重曲线）") {
                         visibleSet = CurveMetric.defaultVisible
                         focusMetric = .pressure
@@ -2694,6 +2725,7 @@ struct CurveSeriesToggleSheet: View {
         switch m {
         case .pressure: return String(format: "%.1f bar", s.pressure)
         case .flow: return String(format: "%.1f mL/s", s.flow)
+        case .pumpFlow: return String(format: "%.1f mL/s", max(0, s.pumpFlow ?? s.flow))
         case .water: return String(format: "%.0f mL", max(0, s.volume - (samples.first?.volume ?? 0)))
         case .temperature: return String(format: "%.1f °C", s.temp)
         case .yield: return String(format: "%.1f g", s.weight)

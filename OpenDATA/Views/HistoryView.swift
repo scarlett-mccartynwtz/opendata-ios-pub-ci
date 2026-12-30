@@ -251,6 +251,9 @@ struct ShotDetailView: View {
                                 .buttonStyle(.bordered)
                                 .tint(.red)
                             }
+                            if let note = BeanDialInNote.from(doseG: s.doseG, yieldG: s.measuredYieldG, yieldIsVolumeEstimate: s.yieldIsPumpedEstimate == true, durationS: s.durationS, rating: s.rating, grindNote: s.grindNoteForNoteCard, nextAdjustment: s.nextAdjustmentForNoteCard) {
+                                BeanDialInNoteCard(note: note, accentColor: OHThemeKey.fromStored(model.settings.accentName).accent)
+                            }
                             Button {
                                 showCupLabel = true
                             } label: {

@@ -716,6 +716,12 @@ final class AppModel: ObservableObject {
             lastCompletedUnratedShotID = shot.id
         }
 
+        if DefaultBeanPolicy.isGhostShot(durationS: shot.durationS, sampleCount: shot.samples.count, netYieldG: shot.measuredYieldG) { return }
+        let resolutionBeforeShot = DefaultBeanPolicy.resolve(activeID: settings.activeBeanIDString, defaultID: settings.defaultBeanIDString,
+                                                             skipDefaultNextShot: settings.skipDefaultBeanNextShot,
+                                                             validIDs: Set(beanBatches.map { $0.id.uuidString }))
+        // 一次性跳过状态在完成一杯真实冲煮后恢复默认豆（幽灵记录不计）
+        if settings.skipDefaultBeanNextShot { settings.skipDefaultBeanNextShot = false }
         guard BrewConsumptionLogic.shouldDeduct(shot: shot) else { return }
         let dedupKey = shot.id.uuidString
         var keys = UserDefaults.standard.stringArray(forKey: "opendata.autoConsumedShotIDs") ?? []
@@ -735,8 +741,10 @@ final class AppModel: ObservableObject {
         let grams = BrewConsumptionLogic.doseToDeduct(shot: shot)
         let updated = beanBatches[idx].consuming(grams)
         beanBatches[idx] = updated
+        let src: LedgerSource = resolutionBeforeShot.fromDefault ? .defaultBean : .manualBean
         beanLedger.insert(BeanLedgerEntry(batchId: updated.id, batchName: updated.name, kind: "CONSUME",
-                                          deltaGrams: -grams, note: "出杯自动扣豆（\(shot.profileName)）"), at: 0)
+                                          deltaGrams: -grams, note: "出杯自动扣豆（\(shot.profileName) · \(src.label)）",
+                                          source: src.raw), at: 0)
         if beanLedger.count > 300 { beanLedger = Array(beanLedger.prefix(300)) }
         LocalStore.save(beanBatches, file: "beans.json")
         LocalStore.save(beanLedger, file: "bean_ledger.json")
@@ -966,7 +974,8 @@ final class AppModel: ObservableObject {
         if scaleSnap.hasFresh { trackerMaxScaleWeightG = max(trackerMaxScaleWeightG, w) }
         let sampledFlow = sampleLockedCupFlowMlS(usesScale: trackerFlowUsesScale)
         trackerSamples.append(BrewSample(seq: trackerSamples.count, time: elapsed, machineTime: t.elapsedSeconds,
-                                         pressure: t.pressureBar, flow: sampledFlow, weight: w, volume: vc.compensated, temp: t.brewTempC))
+                                         pressure: t.pressureBar, flow: sampledFlow, weight: w, volume: vc.compensated, temp: t.brewTempC,
+                                         pumpFlow: max(0, machine.estimatedFlowMlS))
         trackerLastSampleDate = Date()
         liveCurveSamples = trackerSamples
         liveTrackerStartDate = trackerStart

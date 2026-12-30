@@ -460,6 +460,9 @@ final class DirectScaleManager: ObservableObject {
     @Published var connectedName = ""
     @Published var kind: DirectScaleKind = .timemoreESP
     @Published var weightG: Double = 0
+    @Published private(set) var softwareTareOffsetG: Double = 0
+    @Published private(set) var isSoftwareTareActive: Bool = false
+    private var lastRawWeightG: Double = 0
     @Published var flowMlS: Double = 0
     @Published var batteryPercent: Int?
     @Published var lastSampleAt: Date?
@@ -617,6 +620,9 @@ final class DirectScaleManager: ObservableObject {
         }
         weightG = 0
         demoCupWeightG = 0
+        softwareTareOffsetG = 0
+        isSoftwareTareActive = false
+        lastRawWeightG = 0
         flowMlS = 0
         batteryPercent = 100
         lastSampleAt = Date()
@@ -633,6 +639,9 @@ final class DirectScaleManager: ObservableObject {
         isScanning = false
         connectedName = ""
         lastSampleAt = nil
+        lastRawWeightG = 0
+        softwareTareOffsetG = 0
+        isSoftwareTareActive = false
         statusText = "未连接直连电子秤"
     }
 
@@ -643,6 +652,9 @@ final class DirectScaleManager: ObservableObject {
         isConnected = false
         connectedName = ""
         lastSampleAt = nil
+        lastRawWeightG = 0
+        softwareTareOffsetG = 0
+        isSoftwareTareActive = false
         statusText = "未连接直连电子秤"
     }
 
@@ -686,7 +698,8 @@ final class DirectScaleManager: ObservableObject {
     private func handleValue(_ data: Data) {
         if kind == .bookoo {
             guard let s = BookooCodec.decode(data) else { return }
-            weightG = s.weightG
+            lastRawWeightG = s.weightG
+            weightG = s.weightG - softwareTareOffsetG
             flowMlS = s.flowMlS
             if let b = s.batteryPercent { batteryPercent = b }
             lastSampleAt = Date()
@@ -699,7 +712,7 @@ final class DirectScaleManager: ObservableObject {
             for msg in timemoreStream.push(data) {
                 switch msg {
                 case .weight(let w, let f, _, let overloaded):
-                    if !overloaded { weightG = w }
+                    if !overloaded { lastRawWeightG = w; weightG = w - softwareTareOffsetG }
                     flowMlS = f
                     lastSampleAt = Date()
                 case .battery(let pct): batteryPercent = pct
@@ -713,8 +726,24 @@ final class DirectScaleManager: ObservableObject {
     }
 
     /// 发送去皮并验证新鲜零位（优先回执或接近 0g 的新样本），供手动和闭环启动前调用。
+    /// OpenHOYI #365 软件去皮：只记录本地偏移基线，不向电子秤发送任何硬件清零指令。
+    func performSoftwareTare() {
+        softwareTareOffsetG = lastRawWeightG
+        if isDemoScale { demoCupWeightG = 0 }
+        weightG = 0
+        isSoftwareTareActive = true
+    }
+
+    func clearSoftwareTare() {
+        softwareTareOffsetG = 0
+        isSoftwareTareActive = false
+        weightG = lastRawWeightG
+    }
+
     func tare() async -> Bool {
         lastTareVerified = false
+        softwareTareOffsetG = 0
+        isSoftwareTareActive = false
         if isDemoScale {
             demoCupWeightG = 0
             weightG = 0
@@ -834,7 +863,8 @@ final class DirectScaleManager: ObservableObject {
                 transport.write(data)
             case .weight(let reading):
                 let w = reading.weightG
-                weightG = w
+                lastRawWeightG = w
+                weightG = w - softwareTareOffsetG
                 flowMlS = max(0, acaiaFlow.addSample(time: Date().timeIntervalSince1970, weightG: w))
                 lastSampleAt = Date()
                 if !acaiaHandshakeAnnounced {

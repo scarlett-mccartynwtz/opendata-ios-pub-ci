@@ -5,6 +5,7 @@ struct BeansView: View {
     @EnvironmentObject private var model: AppModel
     @State private var showAdd = false
     @State private var ledgerBatch: BeanBatch? = nil
+    @State private var detailBatchID: UUID? = nil
 
     private var accent: OHThemeKey { OHThemeKey.fromStored(model.settings.accentName) }
 
@@ -23,8 +24,28 @@ struct BeansView: View {
                                 Text("\(model.preparedBean?.name ?? "") · 粉量 \(Int(model.settings.preparedDoseG))g").font(.subheadline.bold())
                             }
                             Spacer()
-                            Button("取消准备") { model.prepareBean(nil) }.font(.caption)
+                            VStack(alignment: .trailing, spacing: 4) {
+                                Button("取消准备") { model.prepareBean(nil) }.font(.caption)
+                                if model.settings.skipDefaultBeanNextShot {
+                                    Text("已跳过下一杯默认豆").font(.caption2).foregroundStyle(.orange)
+                                }
+                            }
                         }
+                    }
+                }
+
+                if !model.settings.defaultBeanIDString.isEmpty {
+                    Section {
+                        HStack {
+                            Label("默认豆已启用：\(model.beanBatches.first(where: { $0.id.uuidString == model.settings.defaultBeanIDString })?.name ?? "—")", systemImage: "star.circle.fill")
+                                .font(.caption).foregroundStyle(accent.accent)
+                            Spacer()
+                            if !model.settings.skipDefaultBeanNextShot {
+                                Button("下一杯跳过") { model.skipDefaultBeanForNextShot() }.font(.caption)
+                            }
+                        }
+                    } footer: {
+                        Text("默认豆在未指定豆时会自动绑定用于萃取与扣豆；单次跳过一杯后自动恢复。台账会记录扣豆来源。")
                     }
                 }
 
@@ -43,6 +64,7 @@ struct BeansView: View {
                             HStack {
                                 Text(b.name).font(.headline)
                                 if b.isPinned { Image(systemName: "pin.fill").font(.caption2).foregroundStyle(accent.accent) }
+                                if model.settings.defaultBeanIDString == b.id.uuidString { Text("默认豆").font(.caption2.bold()).padding(.horizontal, 6).padding(.vertical, 2).background(accent.accent.opacity(0.14)).foregroundStyle(accent.accent).clipShape(Capsule()) }
                                 Spacer()
                                 Text(b.restStatusText()).font(.caption2).foregroundStyle(accent.accent)
                             }
@@ -52,6 +74,7 @@ struct BeansView: View {
                             HStack {
                                 Text("剩余 \(Int(b.remainingGrams)) g / 每份 \(Int(b.doseGrams)) g").font(.caption.bold())
                                 Spacer()
+                                Button("详情") { detailBatchID = b.id }.font(.caption)
                                 Button("出入库") { ledgerBatch = b }.font(.caption)
                                 Button(model.preparedBean?.id == b.id ? "已准备" : "准备本杯") {
                                     model.prepareBean(b, doseG: b.doseGrams)
@@ -71,6 +94,9 @@ struct BeansView: View {
             }
             .navigationTitle("豆子库存")
             .sheet(item: $ledgerBatch) { b in StockAdjustSheet(batch: b) }
+            .sheet(isPresented: Binding(get: { detailBatchID != nil }, set: { if !$0 { detailBatchID = nil } })) {
+                if let id = detailBatchID { BeanDetailBentoSheet(batchID: id) }
+            }
         }
     }
 }
@@ -92,7 +118,7 @@ struct StockAdjustSheet: View {
                 if !model.beanLedger.filter({ $0.batchId == batch.id }).isEmpty {
                     Section("最近台账") {
                         ForEach(model.beanLedger.filter { $0.batchId == batch.id }.prefix(8)) { e in
-                            HStack { Text("\(e.kind)").font(.caption); Spacer(); Text(String(format: "%+.1fg", e.deltaGrams)).font(.caption.bold()) }
+                            HStack { Text("\(e.kind)").font(.caption); Text(e.sourceLabel).font(.caption2).foregroundStyle(Theme.muted); Spacer(); Text(String(format: "%+.1fg", e.deltaGrams)).font(.caption.bold()) }
                         }
                     }
                 }
@@ -170,6 +196,76 @@ struct BeanFormSheet: View {
                 if let d = initialBean.roastDate { roastDate = d }
                 if let pr = initialBean.price { priceText = String(pr) }
             }
+        }
+    }
+}
+
+
+struct BeanDetailBentoSheet: View {
+    var batchID: UUID
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+
+    private var accent: OHThemeKey { OHThemeKey.fromStored(model.settings.accentName) }
+
+    private func estimate(for b: BeanBatch) -> BeanCupEstimate {
+        let lastBrewDose = model.shots.first(where: { $0.beanName == b.name && !$0.isMock && $0.doseG >= 3 })?.doseG
+        let lastLedgerDose = model.beanLedger.first(where: { $0.batchId == b.id && $0.deltaGrams < 0 }).map { abs($0.deltaGrams) }
+        let addedSum = model.beanLedger.filter { $0.batchId == b.id && $0.deltaGrams > 0 }.reduce(0.0) { $0 + $1.deltaGrams }
+        let initG = max(b.remainingGrams, addedSum > 0 ? addedSum : b.remainingGrams)
+        let isPourOver = b.brewStyle.localizedCaseInsensitiveContains("手冲") || b.brewStyle.localizedCaseInsensitiveContains("pour")
+        return BeanCupEstimateCalculator.compute(remainingGrams: b.remainingGrams, initialGrams: initG, beanDoseG: b.doseGrams,
+                                                 isPourOverStyle: isPourOver, lastBrewDoseG: lastBrewDose, lastLedgerConsumeG: lastLedgerDose)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let b = model.beanBatches.first(where: { $0.id == batchID }) {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            BeanCupEstimateBentoCard(estimate: estimate(for: b), batchName: b.name, accentColor: accent.accent, scheme: scheme)
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(b.name).font(.title3.bold())
+                                Text([b.roaster, b.origin, b.process, b.roastLevel].filter { !$0.isEmpty }.joined(separator: " · "))
+                                    .font(.caption).foregroundStyle(Theme.muted)
+                                Text("库存 \(Int(b.remainingGrams))g · 默认粉量 \(Int(b.doseGrams))g · \(b.restStatusText())").font(.caption)
+                                if !b.grindNote.isEmpty {
+                                    Text("研磨记录：\(b.grindNote)").font(.caption).foregroundStyle(accent.accent)
+                                }
+                            }.padding(14).frame(maxWidth: .infinity, alignment: .leading).cardStyle()
+
+                            if let last = model.shots.first(where: { $0.beanName == b.name && !$0.isMock }),
+                               let note = BeanDialInNote.from(doseG: last.doseG, yieldG: last.measuredYieldG,
+                                                            yieldIsVolumeEstimate: last.yieldIsPumpedEstimate == true,
+                                                            durationS: last.durationS, rating: last.rating,
+                                                            grindNote: last.grindNoteForNoteCard ?? (b.grindNote.isEmpty ? nil : b.grindNote),
+                                                            nextAdjustment: last.nextAdjustmentForNoteCard) {
+                                BeanDialInNoteCard(note: note, accentColor: accent.accent)
+                            }
+
+                            HStack(spacing: 10) {
+                                Button(model.settings.defaultBeanIDString == b.id.uuidString ? "取消默认豆" : "设为默认豆") {
+                                    model.setDefaultBean(model.settings.defaultBeanIDString == b.id.uuidString ? nil : b)
+                                }
+                                .buttonStyle(.bordered).tint(accent.accent)
+
+                                Button("准备本杯") {
+                                    model.prepareBean(b, doseG: b.doseGrams)
+                                    dismiss()
+                                }
+                                .buttonStyle(.borderedProminent).tint(accent.accent)
+                            }
+                        }.padding(14)
+                    }
+                } else {
+                    Text("豆子已删除").foregroundStyle(Theme.muted)
+                }
+            }
+            .navigationTitle("豆详情与杯数预估")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
         }
     }
 }

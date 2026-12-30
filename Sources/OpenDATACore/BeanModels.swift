@@ -75,9 +75,11 @@ public struct BeanLedgerEntry: Codable, Hashable, Identifiable, Sendable {
     public var deltaGrams: Double
     public var note: String
     public var date: Date
+    /// 台账来源归因（LedgerSource raw），nil 为历史旧记录。
+    public var source: String?
 
     public init(id: UUID = UUID(), batchId: UUID, batchName: String, kind: String, deltaGrams: Double,
-                note: String = "", date: Date = Date()) {
+                note: String = "", date: Date = Date(), source: String? = nil) {
         self.id = id
         self.batchId = batchId
         self.batchName = batchName
@@ -85,5 +87,6 @@ public struct BeanLedgerEntry: Codable, Hashable, Identifiable, Sendable {
         self.deltaGrams = deltaGrams
         self.note = note
         self.date = date
+        self.source = source
     }
 }

@@ -52,7 +52,28 @@ extension AppModel {
 
     // MARK: Bean inventory (OpenHOYI bean-core style)
     var preparedBean: BeanBatch? {
-        UUID(uuidString: settings.activeBeanIDString).flatMap { id in beanBatches.first { $0.id == id } }
+        let r = DefaultBeanPolicy.resolve(activeID: settings.activeBeanIDString, defaultID: settings.defaultBeanIDString,
+                                          skipDefaultNextShot: settings.skipDefaultBeanNextShot,
+                                          validIDs: Set(beanBatches.map { $0.id.uuidString }))
+        return UUID(uuidString: r.beanID).flatMap { id in beanBatches.first { $0.id == id } }
+    }
+
+    func setDefaultBean(_ b: BeanBatch?) {
+        settings.defaultBeanIDString = b?.id.uuidString ?? ""
+        recordEvent("bean.default_changed", b?.name ?? "清除默认豆")
+        if let b {
+            showToast("已将「\(b.name)」设为默认萃取豆")
+        } else {
+            showToast("已清除默认萃取豆")
+        }
+    }
+
+    /// 一次性跳过下一杯默认豆；完成一杯有效冲煮后自动恢复默认豆。
+    func skipDefaultBeanForNextShot() {
+        guard !settings.defaultBeanIDString.isEmpty else { return }
+        if settings.activeBeanIDString == settings.defaultBeanIDString { settings.activeBeanIDString = "" }
+        settings.skipDefaultBeanNextShot = true
+        showToast("下一杯已跳过默认豆，出杯后自动恢复")
     }
 
     func saveBeanBatch(_ b: BeanBatch) {
@@ -61,11 +82,11 @@ extension AppModel {
             beanBatches[idx] = b
             let diff = b.remainingGrams - old.remainingGrams
             if abs(diff) > 0.05 {
-                beanLedger.insert(BeanLedgerEntry(batchId: b.id, batchName: b.name, kind: diff >= 0 ? "ADD" : "ADJUST", deltaGrams: diff, note: "库存修正"), at: 0)
+                beanLedger.insert(BeanLedgerEntry(batchId: b.id, batchName: b.name, kind: diff >= 0 ? "ADD" : "ADJUST", deltaGrams: diff, note: "库存修正", source: LedgerSource.manualAdjust.raw), at: 0)
             }
         } else {
             beanBatches.insert(b, at: 0)
-            beanLedger.insert(BeanLedgerEntry(batchId: b.id, batchName: b.name, kind: "ADD", deltaGrams: b.remainingGrams, note: "录入豆仓"), at: 0)
+            beanLedger.insert(BeanLedgerEntry(batchId: b.id, batchName: b.name, kind: "ADD", deltaGrams: b.remainingGrams, note: "录入豆仓", source: LedgerSource.manualAdjust.raw), at: 0)
         }
         if beanLedger.count > 300 { beanLedger = Array(beanLedger.prefix(300)) }
         LocalStore.save(beanBatches, file: "beans.json")
@@ -77,6 +98,7 @@ extension AppModel {
     func deleteBeanBatch(id: UUID) {
         beanBatches.removeAll { $0.id == id }
         if settings.activeBeanIDString == id.uuidString { settings.activeBeanIDString = "" }
+        if settings.defaultBeanIDString == id.uuidString { settings.defaultBeanIDString = "" }
         LocalStore.save(beanBatches, file: "beans.json")
         LocalStore.save(beanLedger, file: "bean_ledger.json")
     }
@@ -86,7 +108,7 @@ extension AppModel {
         var b = beanBatches[idx]
         b.remainingGrams = max(0, b.remainingGrams + delta)
         beanBatches[idx] = b
-        beanLedger.insert(BeanLedgerEntry(batchId: id, batchName: b.name, kind: delta >= 0 ? "ADD" : "CONSUME", deltaGrams: delta, note: note), at: 0)
+        beanLedger.insert(BeanLedgerEntry(batchId: id, batchName: b.name, kind: delta >= 0 ? "ADD" : "CONSUME", deltaGrams: delta, note: note, source: LedgerSource.manualAdjust.raw), at: 0)
         LocalStore.save(beanBatches, file: "beans.json")
         LocalStore.save(beanLedger, file: "bean_ledger.json")
         showToast("\(b.name) 余量 \(Int(b.remainingGrams))g")

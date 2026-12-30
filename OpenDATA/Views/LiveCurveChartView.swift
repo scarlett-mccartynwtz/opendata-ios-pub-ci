@@ -12,6 +12,7 @@ enum CurveMetric: String, CaseIterable, Identifiable {
     case flow
     case temperature
     case yield
+    case pumpFlow
 
     var id: String { rawValue }
 
@@ -26,6 +27,7 @@ enum CurveMetric: String, CaseIterable, Identifiable {
         case .flow: return "流量"
         case .temperature: return "温度"
         case .yield: return "秤重"
+        case .pumpFlow: return "泵水流"
         }
     }
 
@@ -36,6 +38,7 @@ enum CurveMetric: String, CaseIterable, Identifiable {
         case .flow: return "mL/s"
         case .temperature: return "°C"
         case .yield: return "g"
+        case .pumpFlow: return "mL/s"
         }
     }
 
@@ -46,6 +49,7 @@ enum CurveMetric: String, CaseIterable, Identifiable {
         case .flow: return Color(hex: scheme == .dark ? 0x4CD8A7 : 0x0D9468)
         case .temperature: return Color(hex: scheme == .dark ? 0xF6B655 : 0xD97706)
         case .yield: return Color(hex: scheme == .dark ? 0xF485B1 : 0xB83B6E)
+        case .pumpFlow: return Color(hex: scheme == .dark ? 0x38BDF8 : 0x0891B2)
         }
     }
 
@@ -57,6 +61,7 @@ enum CurveMetric: String, CaseIterable, Identifiable {
         case .flow: return (0, 8, 2)
         case .temperature: return (80, 100, 5)
         case .yield: return (0, 60, 10)
+        case .pumpFlow: return (0, 8, 2)
         }
     }
 
@@ -67,6 +72,7 @@ enum CurveMetric: String, CaseIterable, Identifiable {
         case .flow: return (0, 6)
         case .temperature: return (85, 98)
         case .yield: return (0, 40)
+        case .pumpFlow: return (0, 6)
         }
     }
 
@@ -168,6 +174,7 @@ struct LiveCurveChartView: View {
     var referenceSamples: [BrewSample] = []
     /// 流速显示单位标签：连秤 g/s，无秤 mL/s（仅标签展示，不改变流量数值）。
     var flowUnitLabel: String = "mL/s"
+    var curveSmoothingEnabled: Bool = true
     var height: CGFloat = 260
 
     @Environment(\.colorScheme) private var scheme
@@ -186,6 +193,7 @@ struct LiveCurveChartView: View {
         case .pressure: return s.pressure
         case .water: return max(0, s.volume - baseVol)
         case .flow: return max(0, s.flow)
+        case .pumpFlow: return max(0, s.pumpFlow ?? s.flow)
         case .temperature: return s.temp
         case .yield: return max(0, s.weight)
         }
@@ -246,7 +254,7 @@ struct LiveCurveChartView: View {
                 let mp1 = p.stages.map { $0.pressure }.max() ?? 0
                 let mp2 = p.recording?.points.map { $0.pressure }.max() ?? 0
                 obs.append(max(mp1, mp2))
-            case .flow:
+            case .flow, .pumpFlow:
                 let mf1 = p.stages.map { $0.flow }.max() ?? 0
                 let mf2 = p.recording?.points.map { $0.flow }.max() ?? 0
                 obs.append(max(mf1, mf2))
@@ -254,6 +262,16 @@ struct LiveCurveChartView: View {
                 obs.append(Double(p.brewTempC))
             default: break
             }
+        }
+        // 泵水流与流量同时可见时共用同一流量刻度轴
+        if (metric == .flow || metric == .pumpFlow), visibleMetrics.contains(.flow), visibleMetrics.contains(.pumpFlow) {
+            var merged = samples.map { max(0, $0.flow) } + samples.map { max(0, $0.pumpFlow ?? $0.flow) }
+            if showTargets, let p = profile {
+                let mf1 = p.stages.map { $0.flow }.max() ?? 0
+                let mf2 = p.recording?.points.map { $0.flow }.max() ?? 0
+                merged.append(max(mf1, mf2))
+            }
+            return CurveScaleMath.axis(for: .flow, observed: merged, fixed: fixedAxes)
         }
         return CurveScaleMath.axis(for: metric, observed: obs, fixed: fixedAxes)
     }
@@ -268,7 +286,8 @@ struct LiveCurveChartView: View {
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
-            let visList = CurveMetric.ordered.filter { visibleMetrics.contains($0) }
+            var visList = CurveMetric.ordered.filter { visibleMetrics.contains($0) }
+            if visibleMetrics.contains(.pumpFlow) { visList.append(.pumpFlow) }
 
             ZStack(alignment: .topLeading) {
                 Canvas { ctx, _ in
@@ -518,12 +537,25 @@ struct LiveCurveChartView: View {
 
         let baseVol = baselineVolume
         // Solid measured lines (actual curves)
+        let sampleTimes = samples.map { $0.time }
         for metric in visList {
             let ax = axisScale(for: metric)
             var path = Path()
+            let rawVals = samples.map { value(of: metric, sample: $0, baseVol: baseVol) }
+            let drawVals: [Double]
+            if curveSmoothingEnabled && samples.count >= 4 {
+                if metric == .pressure {
+                    drawVals = CurveDisplaySmoother.smoothLivePressure(rawVals, timestamps: sampleTimes)
+                } else if metric == .flow || metric == .pumpFlow {
+                    drawVals = CurveDisplaySmoother.smoothLiveFlow(rawVals, timestamps: sampleTimes)
+                } else {
+                    drawVals = rawVals
+                }
+            } else {
+                drawVals = rawVals
+            }
             for (i, s) in samples.enumerated() {
-                let v = value(of: metric, sample: s, baseVol: baseVol)
-                let pt = CGPoint(x: xOf(s.time), y: valueY(v, axis: ax, top: topPad, ph: ph))
+                let pt = CGPoint(x: xOf(s.time), y: valueY(drawVals[i], axis: ax, top: topPad, ph: ph))
                 if i == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
             }
             ctx.stroke(path, with: .color(metric.color(scheme)), style: StrokeStyle(lineWidth: metric == .pressure ? 2.4 : 1.8, lineCap: .round, lineJoin: .round))
@@ -542,6 +574,7 @@ struct LiveCurveChartView: View {
                     switch metric {
                     case .pressure: txt = String(format: "%.1f bar", v)
                     case .flow: txt = String(format: "%.1f %@", v, flowUnitLabel)
+                    case .pumpFlow: txt = String(format: "%.1f mL/s", v)
                     case .temperature: txt = String(format: "%.1f°C", v)
                     case .yield: txt = String(format: "%.1fg", v)
                     case .water: txt = String(format: "%.0f mL", v)

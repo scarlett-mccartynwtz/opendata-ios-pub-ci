@@ -5,7 +5,7 @@ import UIKit
 
 /// 当前机型选择器选项：DATA-S、LITA BA / LA / BR / LR 全部开放（顺序对齐 GeeFlow）
 func machineModelPickerOptions(_ current: WendougeeMachineModel) -> [WendougeeMachineModel] {
-    WendougeeMachineModel.userSelectable.contains(current) ? WendougeeMachineModel.userSelectable : WendougeeMachineModel.userSelectable + [current]
+    WendougeeMachineModel.userSelectable
 }
 
 struct SettingsView: View {
@@ -35,6 +35,7 @@ struct SettingsView: View {
     @State private var grinderBridgeOn = false
     @State private var diagURL: URL? = nil
     @State private var showClearShotsConfirm = false
+    @State private var showClosedLoopSheet = false
 
     var body: some View {
         NavigationStack {
@@ -62,6 +63,25 @@ struct SettingsView: View {
                     Toggle("导航显示「磨豆机」", isOn: $model.settings.showGrinderInNav)
                 } header: {
                     Label("外观与导航", systemImage: "paintpalette").font(.subheadline.bold())
+                }
+
+                Section {
+                    Button {
+                        showClosedLoopSheet = true
+                    } label: {
+                        HStack {
+                            Label("跨杯自动闭环调参（L1 / L2 / L3）", systemImage: "arrow.triangle.2.circlepath")
+                                .font(.subheadline.weight(.medium))
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.muted)
+                        }
+                    }
+                    .foregroundStyle(Color.primary)
+                    Toggle("曲线画线 1€ 自适应平滑", isOn: $model.settings.curveSmoothingEnabled)
+                    Text("仅平滑屏幕连线与毛刺，数字读数与导出的历史原始采样不受影响。")
+                        .font(.caption2).foregroundStyle(Theme.muted)
+                } header: {
+                    Label("萃取进阶与闭环", systemImage: "slider.horizontal.below.rectangle").font(.subheadline.bold())
                 }
 
                 Section {
@@ -544,7 +564,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本").font(.subheadline)
                         Spacer()
-                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.10.22") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "61")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
+                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.11.0") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "62")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
                     }
                     Text("本 App 基于 OpenHOYI（GPL-2.0-only）的界面、图标、表盘、提示词与工具/权限架构移植并适配温豆季 DATA-S，非 OpenHOYI 或温豆季官方出品。协议实现参考公开开源社区资料，尚未经你的真机全面回归，请先使用演示模式和小粉量测试。")
                         .font(.caption2).foregroundStyle(Theme.muted)
@@ -553,6 +573,14 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("设置")
+            .sheet(isPresented: $showClosedLoopSheet) {
+                NavigationStack {
+                    ClosedLoopView()
+                        .environmentObject(model)
+                        .environmentObject(model.closedLoop)
+                        .environmentObject(machine)
+                }
+            }
             .tint(Color(uiColor: UIColor { trait in
                 trait.userInterfaceStyle == .dark
                     ? UIColor(red: 0x6E / 255, green: 0xB4 / 255, blue: 1.0, alpha: 1)

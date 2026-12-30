@@ -461,9 +461,11 @@ public struct BrewSample: Codable, Sendable {
     public var weight: Double
     public var volume: Double
     public var temp: Double
+    /// 机器泵水流估算（mL/s），与 flow（秤出液流速或泵流量口径）严格区分；nil 为旧记录未存该序列。
+    public var pumpFlow: Double?
 
     public init(seq: Int, time: Double, machineTime: Double, pressure: Double, flow: Double,
-                weight: Double, volume: Double, temp: Double) {
+                weight: Double, volume: Double, temp: Double, pumpFlow: Double? = nil) {
         self.seq = seq
         self.time = time
         self.machineTime = machineTime
@@ -472,6 +474,7 @@ public struct BrewSample: Codable, Sendable {
         self.weight = weight
         self.volume = volume
         self.temp = temp
+        self.pumpFlow = pumpFlow
     }
 }
 

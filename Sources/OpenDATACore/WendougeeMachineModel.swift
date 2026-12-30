@@ -22,7 +22,7 @@ public enum WendougeeMachineModel: String, Codable, CaseIterable, Sendable, Equa
     case litaLR = "litaLR"
 
     /// 用户可手动选择的机型：DATA-S、LITA BA / LA / BR / LR（顺序对齐 GeeFlow SupportedDevice.all()）。
-    public static let userSelectable: [WendougeeMachineModel] = [.dataS, .litaBA, .litaLA, .litaBR, .litaLR]
+    public static let userSelectable: [WendougeeMachineModel] = [.dataS, .litaBA, .litaBR]
 
     public var family: WendougeeMachineFamily { self == .dataS ? .data : .lita }
     public var isLita: Bool { family == .lita }

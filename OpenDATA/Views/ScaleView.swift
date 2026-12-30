@@ -168,6 +168,30 @@ struct ScaleView: View {
                     .buttonStyle(.plain)
 
                     Button {
+                        scale.performSoftwareTare()
+                        model.showToast("软件去皮已生效（未发送硬件指令）")
+                    } label: {
+                        Text("软件去皮")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(Theme.studioPrimary(scheme))
+                            .frame(maxWidth: .infinity).frame(height: 42)
+                            .background(Theme.studioPrimary(scheme).opacity(0.12))
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if scale.isSoftwareTareActive {
+                    HStack {
+                        Label("软件去皮生效中（偏移 \(String(format: "%.1f", scale.softwareTareOffsetG))g）", systemImage: "scalemass")
+                            .font(.caption2).foregroundStyle(Theme.muted)
+                        Spacer()
+                        Button("恢复硬件读数") { scale.clearSoftwareTare() }.font(.caption.bold())
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    Button {
                         scale.disconnect()
                     } label: {
                         Text("断开")
