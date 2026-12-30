@@ -975,7 +975,7 @@ final class AppModel: ObservableObject {
         let sampledFlow = sampleLockedCupFlowMlS(usesScale: trackerFlowUsesScale)
         trackerSamples.append(BrewSample(seq: trackerSamples.count, time: elapsed, machineTime: t.elapsedSeconds,
                                          pressure: t.pressureBar, flow: sampledFlow, weight: w, volume: vc.compensated, temp: t.brewTempC,
-                                         pumpFlow: max(0, machine.estimatedFlowMlS))
+                                         pumpFlow: max(0, machine.estimatedFlowMlS)))
         trackerLastSampleDate = Date()
         liveCurveSamples = trackerSamples
         liveTrackerStartDate = trackerStart

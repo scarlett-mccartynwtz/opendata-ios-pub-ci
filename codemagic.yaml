@@ -32,6 +32,7 @@ workflows:
         script: |
           set -euo pipefail
           mkdir -p ci-logs
+          set +e
           xcodebuild \
             -project OpenDATA.xcodeproj \
             -scheme OpenDATA \
@@ -44,6 +45,14 @@ workflows:
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
             -derivedDataPath build/DerivedData \
             clean build 2>&1 | tee ci-logs/03-xcodebuild.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            echo "=== XCODEBUILD ERROR SUMMARY (all errors) ==="
+            grep -A 5 -E "error:" ci-logs/03-xcodebuild.log | tail -c 45000 || true
+            echo "=== END XCODEBUILD ERROR SUMMARY ==="
+            exit "$RC"
+          fi
       - name: Package unsigned IPA
         script: |
           set -euo pipefail
