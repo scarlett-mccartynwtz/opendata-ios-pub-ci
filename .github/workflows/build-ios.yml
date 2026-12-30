@@ -250,11 +250,12 @@ jobs:
             "$HINGE_BIN" close --wait >> "$LOG" 2>&1 || true
             "$HINGE_BIN" orient portrait >> "$LOG" 2>&1 || true
             sleep 3
-            timeout 480 xcodebuild test \
+            xcodebuild test \
               -project OpenDATA.xcodeproj \
               -scheme OpenDATA \
               -destination "id=$UDID" \
               -only-testing:OpenDATAUITests/DuoSideNavTapTests \
+              -timeout 90 \
               -derivedDataPath build/DuoSimDD \
               CODE_SIGNING_ALLOWED=NO \
               CODE_SIGNING_REQUIRED=NO \
