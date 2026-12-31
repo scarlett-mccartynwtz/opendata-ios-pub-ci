@@ -2284,7 +2284,7 @@ final class MachineManager: ObservableObject {
             }
         } else {
             pressureRampPhase = .armed
-            pressureRampStatusNote = "斜坡已就绪（\(pressureRampConfigSnapshot().summaryText())）：点「斜坡开萃」执行，或正常手推滑杆"
+            pressureRampStatusNote = "斜坡已就绪（\(pressureRampConfigSnapshot().summaryText)）：点「斜坡开萃」执行，或正常手推滑杆"
         }
     }
 
@@ -2339,7 +2339,7 @@ final class MachineManager: ObservableObject {
         freeSessionMode = .pressure
         pressureRampPhase = .ramping
         pressureRampStatusNote = String(format: "斜坡%@中：%.1f → %.1f bar（共 %@ 秒）", cfg.directionLabel, cfg.startBar, cfg.targetBar, cfg.durationText)
-        log("压力斜坡启动：\(cfg.summaryText())（\(cfg.directionLabel)），单一下发口接管手滑目标")
+        log("压力斜坡启动：\(cfg.summaryText)（\(cfg.directionLabel)），单一下发口接管手滑目标")
         pressureRampTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.runPressureRampLoop(config: cfg, userMaxPressureBar: userMaxPressureBar, generation: gen)

@@ -1174,7 +1174,8 @@ struct ExtractionRunningView: View {
                         }
                     }
                 }
-                .frame(width: 248, maxHeight: .infinity, alignment: .top)
+                .frame(width: 248)
+                .frame(maxHeight: .infinity, alignment: .top)
             }
             .frame(maxHeight: .infinity)
 
