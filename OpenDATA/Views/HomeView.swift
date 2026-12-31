@@ -522,14 +522,10 @@ struct HomeView: View {
             tempC: hasMachine ? machine.telemetry.brewTempC : nil,
             targetC: brewPendingTarget ?? machine.config.brewTempTarget,
             pressureBar: hasMachine ? machine.telemetry.pressureBar : nil,
-            boilerOn: machine.machineModel.isLita ? true : machine.config.brewBoilerEnabled,
+            boilerOn: machine.config.brewBoilerEnabled,
             enabled: hasMachine,
             onToggle: { on in
-                if machine.machineModel.isLita && !machine.isMockMode {
-                    model.showToast("LITA 冲泡锅炉由机身面板电源管理，App 内请直接用 ＋/－ 调设定水温")
-                    return
-                }
-                model.runAsyncAction("冲泡锅炉开关") { try await machine.setBoiler(brewEnabled: on) }
+                model.runAsyncAction("冲泡锅炉开关", successText: on ? "冲泡锅炉已开启" : "冲泡锅炉已关闭") { try await machine.setBoiler(brewEnabled: on) }
             },
             onStep: { delta in stepBrewTemp(delta: delta) },
             compact: compact,

@@ -121,10 +121,16 @@ final class DualLimitControlTests: XCTestCase {
             let c = ctl.tick(mainTarget: 0, limitTarget: 2.5, measuredPressureBar: max(0, 3.0 - Double(i) * 0.15), measuredFlowMlS: 0, at: Double(i) * 0.12)
             XCTAssertEqual(c, 0)
         }
-        // 恢复一个小目标 3 bar，不应因浸泡前 9 bar 积分积压直接冲到高压力
+        // 恢复目标 3 bar：限幅器立即透传目标（不顶超 3.0），超流时才平滑下调且不跌破防停泵地板（min(3, max(1.2, 0.75))=1.2）
         let resumed = ctl.tick(mainTarget: 3.0, limitTarget: 2.5, measuredPressureBar: 0.2, measuredFlowMlS: 0, at: 3.0)
         XCTAssertLessThanOrEqual(resumed, 3.0)
-        XCTAssertLessThanOrEqual(ctl.capValue, 1.5)
+        XCTAssertLessThanOrEqual(ctl.capValue, 3.0)
+        var cLast = resumed
+        for k in 1...120 {
+            cLast = ctl.tick(mainTarget: 3.0, limitTarget: 2.5, measuredPressureBar: 4.0, measuredFlowMlS: 6.0, at: 3.0 + Double(k) * 0.12)
+            XCTAssertGreaterThanOrEqual(cLast, 1.19, "限幅介入绝不把目标砍到防停泵地板以下导致停泵")
+            XCTAssertLessThanOrEqual(cLast, 3.0)
+        }
     }
 
     // MARK: - 定流限压外环

@@ -66,6 +66,30 @@ final class BridgeAutoStopLogicTests: XCTestCase {
         XCTAssertEqual(r.resolve(modeRaw: "reg1415", w1412: 10, w1415: 50, nowS: 20), 50, accuracy: 1e-6)
     }
 
+    func testSlowBluetoothAndBridgeScalePushStillReachAutoStopTarget() {
+        // 模拟真实 BLE 直连秤 / 机身桥接秤：0.8s 才推送一次新重量，App 每 0.2s 轮询（旧版在此场景 100% 自停失效）
+        for pushInterval in [0.4, 0.8, 1.2] {
+            let it = AutoStopWeightIntegrator()
+            var rawW = 0.0
+            var lastOut = 0.0
+            var reachedAt: Double? = nil
+            for k in 0..<400 {
+                let t = Double(k) * 0.2
+                // 真实出液速率 3.6 g/s，每 0.05s 出 0.18g
+                if t > 0 { rawW += 3.6 * 0.2 }
+                let pushedRaw = (rawW / (3.6 * pushInterval)).rounded(.down) * (3.6 * pushInterval)
+                lastOut = it.update(nowS: t, inPumpState: true, hasFreshScale: true, rawScaleG: pushedRaw)
+                if lastOut >= 36.0 && reachedAt == nil { reachedAt = t }
+            }
+            XCTAssertNotNil(reachedAt, "秤推送间隔 \(pushInterval)s 时必须能到达 36g 自停目标")
+            // 到目标时刻应紧贴真实出液 36g，不应因吞重导致严重超萃（最多晚一个推送周期多出的液量）
+            if let rt = reachedAt {
+                XCTAssertLessThanOrEqual(rt, 36.0 / 3.6 + pushInterval + 0.5, "秤推送间隔 \(pushInterval)s 时不应过度晚停")
+            }
+            XCTAssertLessThanOrEqual(abs(lastOut - (rawW - rawW.truncatingRemainder(dividingBy: 3.6 * pushInterval))), 2.0)
+        }
+    }
+
     func testPumpPhysicallyPushingIgnoresProgramClock() {
         XCTAssertFalse(LITAStopSelector.isPumpPhysicallyPushing(volumeDeltaMl: 0.0, pressureBar: 0.0))
         XCTAssertFalse(LITAStopSelector.isPumpPhysicallyPushing(volumeDeltaMl: 0.2, pressureBar: 0.4))

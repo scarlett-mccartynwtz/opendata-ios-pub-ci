@@ -1185,9 +1185,9 @@ struct ExtractionRunningView: View {
     private var benchSideSummaryCard: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
-                Text("目标水量").font(.system(size: 10.5)).foregroundColor(Theme.studioMuted(scheme))
+                Text(profile.finishKind == .weight ? "目标液重" : "目标水量").font(.system(size: 10.5)).foregroundColor(Theme.studioMuted(scheme))
                 Spacer()
-                Text("\(Int(profile.finishValue)) mL").font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundColor(Theme.studioInk(scheme))
+                Text("\(Int(profile.finishValue)) \(profile.finishKind == .weight ? "g" : "mL")").font(.system(size: 12, weight: .semibold).monospacedDigit()).foregroundColor(Theme.studioInk(scheme))
             }
             HStack {
                 Text("水温 / 时长").font(.system(size: 10.5)).foregroundColor(Theme.studioMuted(scheme))
@@ -1765,7 +1765,8 @@ struct ExtractionRunningView: View {
         let secondaryVal = mode == .pressure ? refScaleFlow : machine.telemetry.pressureBar
         let secondaryUnit = mode == .pressure ? (model.isCurrentFlowScaleMeasured() ? "g/s" : "mL/s") : "bar"
         let idleBaseTarget: Double = 0
-        let targetVal = fhDragValue ?? (isHostSess ? machine.hostCurveCommandedMain : (isHandActive ? (mode == .pressure ? machine.freeTargetPressure : machine.freeTargetFlow) : (isCurveRunning ? max(0, min(upper, measuredVal)) : idleBaseTarget)))
+        // 曲线运行未接管时：大字如实显示实测主维度值，不再用 min(upper, ...) 把 12~13bar 截断成 10bar 误导用户
+        let targetVal = fhDragValue ?? (isHostSess ? machine.hostCurveCommandedMain : (isHandActive ? (mode == .pressure ? machine.freeTargetPressure : machine.freeTargetFlow) : (isCurveRunning ? max(0, measuredVal) : idleBaseTarget)))
         let isTrans = machine.isFreeModeTransitioning || fhActionBusy || takeoverInFlight || isStarting
 
         let statusTitle: String = {
@@ -1786,6 +1787,9 @@ struct ExtractionRunningView: View {
                 return machine.hostCurveStatusNote.isEmpty ? "托管曲线运行中：滑动手动可平滑接管，图内点线为限幅上限。" : machine.hostCurveStatusNote
             }
             if let fh = fhInfoText { return fh }
+            if isCurveRunning && !isHandActive && machine.freeLimitEnabled {
+                return "当前为原生曲线由机身执行，限压/限流保护在推滑接管手滑后自动生效（推滑即可立即限压接管）。"
+            }
             if isHandActive && machine.freeLimitEnabled {
                 if machine.limitEngagedNow {
                     return mode == .pressure

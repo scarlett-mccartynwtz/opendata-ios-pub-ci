@@ -53,13 +53,14 @@ public final class AutoStopWeightIntegrator: @unchecked Sendable {
     private var lastSampleAtS: Double? = nil
     private var nonPumpSinceS: Double? = nil
     private var pendingJumpRawG: Double? = nil
+    private var lastCommitAtS: Double? = nil
 
     public init() {}
 
     public func reset() {
         lock.lock(); defer { lock.unlock() }
         baseRawG = 0; baseAccumG = 0; lastRawG = nil; lastSampleAtS = nil
-        nonPumpSinceS = nil; pendingJumpRawG = nil
+        nonPumpSinceS = nil; pendingJumpRawG = nil; lastCommitAtS = nil
     }
 
     public func currentNetG() -> Double {
@@ -84,7 +85,7 @@ public final class AutoStopWeightIntegrator: @unchecked Sendable {
             if nowS - start >= 2.0 {
                 let rawKeep = (hasFreshScale && rawScaleG.isFinite) ? rawScaleG : (lastRawG ?? baseRawG)
                 baseRawG = rawKeep; baseAccumG = 0; lastRawG = rawKeep
-                lastSampleAtS = nowS; pendingJumpRawG = nil
+                lastSampleAtS = nowS; pendingJumpRawG = nil; lastCommitAtS = nowS
                 return 0
             }
             return computeNetUnlocked()
@@ -94,7 +95,7 @@ public final class AutoStopWeightIntegrator: @unchecked Sendable {
         if !hasFreshScale || !rawScaleG.isFinite { return computeNetUnlocked() }
         guard let last = lastRawG else {
             baseRawG = rawScaleG; baseAccumG = 0; lastRawG = rawScaleG
-            lastSampleAtS = nowS; pendingJumpRawG = nil
+            lastSampleAtS = nowS; pendingJumpRawG = nil; lastCommitAtS = nowS
             return 0
         }
 
@@ -104,39 +105,47 @@ public final class AutoStopWeightIntegrator: @unchecked Sendable {
 
         if dt >= 3.0 {
             baseAccumG = netAtLast; baseRawG = rawScaleG; lastRawG = rawScaleG
-            lastSampleAtS = nowS; pendingJumpRawG = nil
+            lastSampleAtS = nowS; pendingJumpRawG = nil; lastCommitAtS = nowS
             return netAtLast
         }
 
+        // 修复「连秤不到重量自停」核心：门限 dt 必须取「距上次实际记账新读数的间隔 sinceCommit」，而不是 App 固定 0.2s 轮询间隔！
+        // BLE 直连秤 / Modbus 桥接秤往往 0.5~1.0s 才推送一次新重量，中间 2~4 拍 delta=0 不更新 lastCommitAtS；
+        // 等新重量到达时真实累计出液已达 3~8g，sinceCommit 正确为 0.6~1.2s，物理流速门限随之放宽到 7~12g，直接全额计入；
+        // 而旧版 dt 恒为 0.2s（门限死卡 4g），把这些真实出液误判为尖刺并在下一拍平移基线永久抹掉，导致净重永远涨不到自停目标。
+        let sinceCommit = max(0.2, min(3.0, nowS - (lastCommitAtS ?? (nowS - dt))))
         let delta = rawScaleG - last
-        let maxDeltaG = max(4.0, dt * 12.0)
+        let maxDeltaG = max(5.0, sinceCommit * 9.0 + 1.5)
+
+        lastSampleAtS = nowS
 
         if delta >= -2.5 && delta <= maxDeltaG {
             pendingJumpRawG = nil
             lastRawG = rawScaleG
-            lastSampleAtS = nowS
+            lastCommitAtS = nowS
             return max(0, baseAccumG + (rawScaleG - baseRawG))
         }
 
         if delta < -2.5 {
+            // 机身开泵自动去皮或手动去皮（负向大跌）：保留已萃净重累计并平移锚点
             baseAccumG = netAtLast
             baseRawG = rawScaleG
             lastRawG = rawScaleG
-            lastSampleAtS = nowS
             pendingJumpRawG = nil
+            lastCommitAtS = nowS
             return max(0, baseAccumG)
         }
 
+        // 超出物理流速上限的跳变（放置重物/单帧尖刺）：首拍暂记待确认，第二拍维持高位才吸收偏载（不丢已萃净重、不误触发自停）
         if let pending = pendingJumpRawG, abs(rawScaleG - pending) <= maxDeltaG {
             baseAccumG = netAtLast
             baseRawG = rawScaleG
             lastRawG = rawScaleG
-            lastSampleAtS = nowS
+            lastCommitAtS = nowS
             pendingJumpRawG = nil
             return netAtLast
         }
         pendingJumpRawG = rawScaleG
-        lastSampleAtS = nowS
         return netAtLast
     }
 }

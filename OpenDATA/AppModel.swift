@@ -97,6 +97,7 @@ final class AppModel: ObservableObject {
     private let autoStopWeightIntegrator = AutoStopWeightIntegrator()
     private let bridgeWeightResolver = BridgeWeightResolver()
     @Published var bridgeScaleLinkActive = false
+    private var overPressureSince: Date? = nil
     private var autoStopScaleConnectedPrev = false
     private var autoStopUserDisabledInScaleSession = false
     private var autoStopScaleDisconnectedTicks = 0
@@ -550,13 +551,16 @@ final class AppModel: ObservableObject {
         }
         let age = m.telemetryAgeSeconds
         let fresh = age.isFinite && age >= 0 && age <= 3.0
-        return bridgeScalePresence.update(
+        let tracked = bridgeScalePresence.update(
             connectedScaleName: m.connectedScaleName,
             telemetryFresh: fresh,
             weightG: rawBridgeWeightG(),
             weightRateG: m.telemetry.weightRateG,
             now: Date().timeIntervalSince1970
         )
+        // 机身桥接开关已开启（integrationFlags bit2 = 0x04）且遥测新鲜时，直接认定桥接秤通道可读：
+        // 旧版要求「秤重 >5g 或有秤名/速率才承认桥接存在」，导致开杯前 5g 真实出液被当基准吞掉、自停永远慢 5g 甚至不触发。
+        return tracked || (fresh && (m.integrationFlags & 0x04) != 0)
     }
 
     /// 机身桥接秤原始净重寄存器值（1415 优先，1412 次优），不依赖任何秤名开关门控。
@@ -851,6 +855,8 @@ final class AppModel: ObservableObject {
         scaleZeroPresetAt = Date()
         autoStopGuardZeroWeightG = brewDisplayScaleOffsetG
         autoStopGuardZeroValid = true
+        // 每次开新萃显式复位自停净重积分器基准：本杯从 0 起算，绝不沿用上一杯累计读数
+        autoStopWeightIntegrator.reset()
     }
 
     /// UI 手动切换「到液重自动停」：手动关闭仅在本次秤连接期间记住，秤断开后重连自动恢复默认开启
@@ -910,9 +916,9 @@ final class AppModel: ObservableObject {
         }
 
         guard !isPerformingAutoFlush else { return }
-        // 手滑/自由会话/无托管手动定压出水均纳入到液重自停保护；切维度过渡期泵仍在出水，同样不豁免保护
-        let isFreehandLikeRun = mStatus == .freeVariable || machine.litaFreeSessionLive ||
-            (mStatus == .manual && machine.activeHostProfile == nil && !machine.isHostCurveActive)
+        // 到液重自动停（默认开启、勾选保持）：覆盖手滑、自由会话、手动定压、原生曲线与托管曲线，
+        // 谁先到谁先停（与曲线自身液重目标并行，共用 requestSafetyAutoStop 节流与锁存，绝不重复停泵）；手冲 runner 自行控制目标除外。
+        let isFreehandLikeRun = inPumpNow && (mStatus == .freeVariable || mStatus == .profile || mStatus == .manual || machine.litaFreeSessionLive || machine.isHostCurveActive)
         guard inPumpNow, isFreehandLikeRun, !pourOverRunner.isRunning, freeAutoStopEnabled, !autoStopGuardLatched else { return }
 
         if !snap.hasFresh {
@@ -1117,6 +1123,23 @@ final class AppModel: ObservableObject {
 
         // 手滑到液重自动停萃已上移至 tickAutoStopGuard 独立守护（开关默认开启、触发后不关闭、秤短断不关开关）。
 
+        // 运行中全局压力安全硬上限实时保护：任何模式（原生曲线/手动/手滑/托管）实测压力持续超硬上限 1.0s 立即安全停泵，
+        // 杜绝「设 10 bar / 硬上限 10.5 bar，实测压力冲到 12~13 bar」无人干预的情况。
+        if !machine.isMockMode, inBrewMode || mStatus == .profile || mStatus == .manual || machine.litaFreeSessionLive {
+            let hardLimit = max(4.0, settings.maxAutoPressure)
+            if t.pressureBar.isFinite && t.pressureBar > hardLimit + 0.8 {
+                if overPressureSince == nil { overPressureSince = Date() }
+                if let s = overPressureSince, Date().timeIntervalSince(s) >= 1.0 {
+                    overPressureSince = nil
+                    requestSafetyAutoStop(reason: String(format: "实测压力 %.1f bar 超出压力安全上限 %.1f bar，已自动停泵保护", t.pressureBar, hardLimit))
+                }
+            } else {
+                overPressureSince = nil
+            }
+        } else {
+            overPressureSince = nil
+        }
+
         // 分段曲线 App 侧保护（原生曲线 + 托管限幅曲线同享）：有秤按重双保险；无新鲜秤用泵水量上限保险丝防超萃
         // 注：LITA 自由手滑若状态线圈报 .profile，litaFreeSessionLive 为 true 时不套用旧曲线的墙钟/液重停止，而由手滑开关与机身安全控制。
         // LITA 曲线模式下机身状态位可能报 .profile/.manual/.freeVariable：只要不是 App 自由手滑会话，曲线液重到重提前停泵同样生效
@@ -1127,8 +1150,15 @@ final class AppModel: ObservableObject {
                     requestSafetyAutoStop(reason: "已达目标液重 \(Int((tp.finishValue).rounded()))g（含停泵延迟提前补偿，App 辅助停泵）")
                 }
             }
-            if !scaleSnap.hasFresh && vc.compensated >= settings.volumeCeilingMl, settings.volumeCeilingMl > 20 {
-                requestSafetyAutoStop(reason: "未检测到新鲜电子秤，已达安全泵水量上限 \(Int(settings.volumeCeilingMl))mL，已自动停泵")
+            if !scaleSnap.hasFresh, settings.volumeCeilingMl > 20 {
+                // 无新鲜秤读数时的泵水量保险丝：液重目标曲线按目标液重折算合理泵水余量（如 36g 液重对应约 88mL 泵水），
+                // 取用户全局上限与该折算值的较小者，避免秤断开时一路出到 160mL 严重过萃；绝不用泵水上限代替有秤时的克重自停。
+                let fuseMl = tp?.finishKind == .weight && (tp?.finishValue ?? 0) > 0
+                    ? min(settings.volumeCeilingMl, max(45.0, (tp?.finishValue ?? 36) * 2.1 + 12.0))
+                    : settings.volumeCeilingMl
+                if vc.compensated >= fuseMl {
+                    requestSafetyAutoStop(reason: "未检测到新鲜电子秤，已达无秤保护泵水量上限 \(Int(fuseMl))mL，已自动停泵")
+                }
             }
             if machine.isHostCurveActive, let tp = tp, tp.finishKind == .volume, tp.finishValue > 0, vc.compensated >= tp.finishValue {
                 requestSafetyAutoStop(reason: "已达目标泵水量 \(Int(tp.finishValue))mL，自动停泵（App 保险丝）")

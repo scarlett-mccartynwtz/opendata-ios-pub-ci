@@ -108,23 +108,25 @@ public struct DualLimitController: Equatable {
     public var maxPressureBar: Double
     public var maxFlowMlS: Double
 
-    // 定压限流外环参数（经水路容积+量化+延迟模型仿真整定）
-    public var flowDeadband: Double = 0.12
-    public var kpPressurePerFlow: Double = 0.30
-    public var kiFlowBelowUp: Double = 1.0     // 实测流量低于上限时抬升允许压力的速率系数
-    public var kiFlowOverDown: Double = 2.8    // 实测流量超上限时下调允许压力的速率系数（下调快于上调）
-    public var flowHardReliefRatio: Double = 1.45
+    // 定压限流外环参数（平滑 PI + 死区 + 抗积分饱和 + 防停泵地板）
+    public var flowDeadband: Double = 0.15
+    public var kpPressurePerFlow: Double = 0.35
+    public var kiFlowBelowUp: Double = 1.4     // 实测流量低于上限时向主目标恢复的速率系数
+    public var kiFlowOverDown: Double = 2.4    // 实测流量超上限时下调允许压力的速率系数
 
     // 定流限压外环参数（压力为 0.1bar 高精度模拟量，轻 EMA 滤波防尖刺又不拖慢保护）
     public var pressureDeadband: Double = 0.15
-    public var pressureEmaAlpha: Double = 0.65
-    public var kpFlowPerPressure: Double = 0.12
-    public var kiPressBelowUp: Double = 0.35
-    public var kiPressOverDown: Double = 0.80
-    public var pressHardReliefBand: Double = 0.6
+    public var pressureEmaAlpha: Double = 0.45
+    public var kpFlowPerPressure: Double = 0.85
+    public var kiPressBelowUp: Double = 1.8
+    public var kiPressOverDown: Double = 4.2
 
     public private(set) var capValue: Double = 0
     public private(set) var pressureEma: Double? = nil
+    private var flowEma: Double = 0
+    private var flowEmaInit: Bool = false
+    private var prevCmd: Double = 0
+    private var startedOnce: Bool = false
     private var lastTickAt: TimeInterval? = nil
 
     public init(mode: StagePriority, maxPressureBar: Double = 12.0, maxFlowMlS: Double = ProfileCompiler.defaultMaxFlowMlS) {
@@ -136,11 +138,21 @@ public struct DualLimitController: Equatable {
     public mutating func reset(initialCap: Double = 0) {
         let hi = mode == .pressure ? maxPressureBar : maxFlowMlS
         capValue = min(max(0, initialCap), hi)
+        prevCmd = capValue
         pressureEma = nil
+        flowEma = 0
+        flowEmaInit = false
+        startedOnce = false
         lastTickAt = nil
     }
 
     /// 单步计算应下发到 1419 的目标值（单位与 mode 对应：压力 bar 或流量 ml/s）。
+    /// 设计铁律：
+    /// 1) 未超限时透传主目标（积分基准顶在 mt，不叠加正向比例，保证滑块线性跟手）；
+    /// 2) 超限时只对超差方向叠加比例项并下调积分基准 capValue，绝不把含比例项的 cmd 回写进 capValue；
+    /// 3) 防停泵下限：主目标非零时输出永不低于 floor（压力 min(mt,max(1.2,0.25mt)) bar、流量 min(mt,max(0.6,0.2mt)) ml/s），
+    ///    绝不把泵目标砸到 0 导致机身停泵退出萃取、随后再恢复形成 0↔上限方波振荡；
+    /// 4) 输出 slew 平滑，单拍不突跳。
     public mutating func tick(mainTarget: Double,
                               limitTarget: Double,
                               measuredPressureBar: Double,
@@ -148,7 +160,7 @@ public struct DualLimitController: Equatable {
                               at time: TimeInterval) -> Double {
         let dt: TimeInterval
         if let last = lastTickAt {
-            dt = min(0.35, max(0.03, time - last))
+            dt = min(0.5, max(0.03, time - last))
         } else {
             dt = 0.12
         }
@@ -160,36 +172,45 @@ public struct DualLimitController: Equatable {
         let mt = mode == .pressure ? min(rawMain, hardP) : min(rawMain, hardF)
         let lim = limitTarget.isFinite ? max(0, limitTarget) : 0
 
-        if mt <= 0.02 {
-            // 浸泡关泵或目标归零：输出归零，同时把积分上限压到当前残余压力附近，恢复出水时柔和重建、不积死值
-            let residual = max(0, measuredPressureBar.isFinite ? measuredPressureBar : 0) + 0.5
-            capValue = min(capValue, residual)
-            capValue = max(0, capValue)
+        if mt <= 0.2 {
+            // 用户主动把滑块推到 0（浸泡/关泵段）：正常输出 0
+            capValue = 0
+            prevCmd = 0
             return 0
         }
 
         if lim <= 0.05 {
-            // 未设限幅：积分状态跟随主目标，100% 原样透传
             capValue = mt
+            prevCmd = mt
+            startedOnce = true
             return quantize(mt)
+        }
+        if !startedOnce {
+            startedOnce = true
+            capValue = mt
+            prevCmd = mt
         }
 
         if mode == .pressure {
-            let mFlow = (measuredFlowMlS.isFinite ? measuredFlowMlS : 0)
-            let mFlowClamped = max(0, mFlow)
-            let e = lim - mFlowClamped
+            let rawFlow = max(0, measuredFlowMlS.isFinite ? measuredFlowMlS : 0)
+            flowEma = flowEmaInit ? (0.55 * rawFlow + 0.45 * flowEma) : rawFlow
+            flowEmaInit = true
+            let e = lim - flowEma
             let eEff: Double = abs(e) <= flowDeadband ? 0 : (e - (e > 0 ? flowDeadband : -flowDeadband))
-            let ki = eEff >= 0 ? kiFlowBelowUp : kiFlowOverDown
-            capValue = min(mt, max(0, capValue + ki * eEff * dt))
-            var cmd = min(mt, max(0, capValue + kpPressurePerFlow * eEff))
-            // 通道效应导致流量远超上限时的硬性比例回压（不等积分慢爬）
-            if lim >= 0.4, mFlowClamped > lim * flowHardReliefRatio {
-                let relief = (mFlowClamped - lim) * 0.8
-                cmd = max(0, min(cmd, cmd - relief))
-                capValue = min(capValue, cmd)
+            let floorP = min(mt, max(1.2, mt * 0.25))
+            if eEff < 0 {
+                capValue = max(floorP, capValue + kiFlowOverDown * eEff * dt)
+            } else {
+                // 欠限恢复或死区内微调向 mt 靠拢
+                let upRate = max(0.2, kiFlowBelowUp * max(0, eEff)) + (e >= 0 ? 0.6 * e : 0)
+                capValue = min(mt, max(floorP, capValue + upRate * dt))
             }
-            _ = hardF
-            return quantize(min(mt, max(0, cmd)))
+            var cmd = min(mt, max(floorP, capValue + kpPressurePerFlow * min(0, eEff)))
+            cmd = min(cmd, hardP)
+            let maxStep = 14.0 * dt
+            cmd = prevCmd + min(maxStep, max(-maxStep, cmd - prevCmd))
+            prevCmd = cmd
+            return quantize(min(mt, max(floorP, cmd)))
         } else {
             let rawP = measuredPressureBar.isFinite ? max(0, measuredPressureBar) : 0
             let alpha = pressureEmaAlpha
@@ -200,16 +221,21 @@ public struct DualLimitController: Equatable {
                 ema = rawP
             }
             pressureEma = ema
-            let e = lim - ema
+            let effLim = min(hardP, max(1.0, lim))
+            let e = effLim - ema
             let eEff: Double = abs(e) <= pressureDeadband ? 0 : (e - (e > 0 ? pressureDeadband : -pressureDeadband))
-            let ki = eEff >= 0 ? kiPressBelowUp : kiPressOverDown
-            capValue = min(mt, max(0, capValue + ki * eEff * dt))
-            var cmd = min(mt, max(0, capValue + kpFlowPerPressure * eEff))
-            if ema > lim + pressHardReliefBand {
-                cmd = max(0, cmd - (ema - lim - pressHardReliefBand) * 0.5)
-                capValue = min(capValue, cmd)
+            let floorF = min(mt, max(0.6, mt * 0.2))
+            if eEff < 0 {
+                capValue = max(floorF, capValue + kiPressOverDown * eEff * dt)
+            } else {
+                let upRate = max(0.3, kiPressBelowUp * max(0, eEff)) + (e >= 0 ? 1.2 * e : 0)
+                capValue = min(mt, max(floorF, capValue + upRate * dt))
             }
-            return quantize(min(mt, max(0, cmd)))
+            var cmd = min(mt, max(floorF, capValue + kpFlowPerPressure * min(0, eEff)))
+            let maxStep = 8.0 * dt
+            cmd = prevCmd + min(maxStep, max(-maxStep, cmd - prevCmd))
+            prevCmd = cmd
+            return quantize(min(mt, max(floorF, cmd)))
         }
     }
 
