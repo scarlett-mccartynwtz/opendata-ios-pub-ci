@@ -2482,6 +2482,7 @@ struct ExtractionRunningView: View {
                 if !hasPhysicalBrewEvidence {
                     // 全程未建压未出水（如未确认启动/空跑）：即便手动点停止也标「启动未出水」，绝不显示「已完成 n/n 段」
                     startAbortedNoBrew = true
+                    machine.noteSilentNoBrew("手动结束时检测全程未建压未出水（hasPhysicalBrewEvidence=false）")
                     finished = false
                     userStopRequested = false
                     return
@@ -2582,6 +2583,7 @@ struct ExtractionRunningView: View {
         let dWeight = (samples.last?.weight ?? 0) - (samples.first?.weight ?? 0)
         if !stopping && peakP < 0.5 && dVol < 3.0 && dWeight < 3.0 {
             startAbortedNoBrew = true
+            machine.noteSilentNoBrew("会话结束拦截假完成：峰值压力=\(peakP)bar，水量增量dVol=\(dVol)mL，秤重增量dWeight=\(dWeight)g 均未达出水阈值")
             finished = false
             userStopRequested = false
             freeSessionLocked = false

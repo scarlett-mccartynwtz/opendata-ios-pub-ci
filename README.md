@@ -1,4 +1,4 @@
-# OpenDATA 温豆季联合版（v0.11.3）
+# OpenDATA 温豆季联合版（v0.11.4）
 
 ## v0.11.3（构建号 65）开放 LITA LA / LR 机型选择
 
@@ -304,3 +304,9 @@
 - 本项目遵循 **GPL-2.0-only**（见 `LICENSE`）。
 - UI 布局、Studio 组件、文案键、矢量图标路径与提示词策略参考并改编自 OpenHOYI（GPL-2.0-only）。
 - DATA-S 蓝牙协议参考公开开源社区（GeeFlow、wendougee-data-ha、Crema 等）公开实现交叉核对，非温豆季官方或 OpenHOYI 官方出品。
+
+
+## v0.11.4（构建号 66）不出水远程诊断增强
+- 设置 →「诊断、来源与关于」新增一键「生成并分享「不出水诊断」文件」，生成后自动弹出系统分享面板（直接发微信 `.txt`），另保留再次分享入口。
+- 导出报告包含：自动初步判读线索、机型识别与广播名（排查 LITA 被识别成 DATA-S）、导出瞬间实时只读回执（fw / reg15 / m1465 / 1406 报警 / reg17 / reg19 / reg14 / reg9，均 0.3s 超时且不在脉冲窗口内读取）、lastLITAStartDiagnostics 快照、最近 10 条持久化启动尝试记录（含未抛异常的「假完成未出水」）、纯内存遥测时间线（运行 0.35s / 待机 3s，不发额外蓝牙指令）、过滤后台遥测轮询的 Modbus TX/RX/超时环形收发追踪及完整通信日志。
+- 纯逻辑初判与帧描述在 `Sources/OpenDATACore/NoBrewTriage.swift`，附 `NoBrewTriageTests` 单元测试。

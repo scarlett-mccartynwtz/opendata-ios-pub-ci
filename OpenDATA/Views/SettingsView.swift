@@ -112,6 +112,8 @@ struct SettingsView: View {
     @State private var scaleBridgeOn = false
     @State private var grinderBridgeOn = false
     @State private var diagURL: URL? = nil
+    @State private var isExportingDiag = false
+    @State private var diagShareItem: DiagShareItem? = nil
     @State private var showClearShotsConfirm = false
     @State private var showClosedLoopSheet = false
 
@@ -621,12 +623,31 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    if let url = diagURL {
-                        ShareLink(item: url) { Label("分享诊断日志文件", systemImage: "square.and.arrow.up") }
+                    Button {
+                        guard !isExportingDiag else { return }
+                        isExportingDiag = true
+                        Task { @MainActor in
+                            do {
+                                let url = try await machine.exportDiagnostics()
+                                diagURL = url
+                                diagShareItem = DiagShareItem(url: url)
+                            } catch {
+                                model.showToast("生成诊断文件失败：\(error.localizedDescription)")
+                            }
+                            isExportingDiag = false
+                        }
+                    } label: {
+                        HStack {
+                            Label(isExportingDiag ? "正在采集寄存器与日志…" : "生成并分享「不出水诊断」文件", systemImage: "square.and.arrow.up")
+                            Spacer()
+                            if isExportingDiag { ProgressView() }
+                        }
                     }
-                    Button("生成诊断日志包") {
-                        diagURL = try? machine.exportDiagnostics()
-                        if diagURL == nil { model.showToast("生成诊断日志失败") }
+                    .disabled(isExportingDiag)
+                    Text("远程排查「不出水」专用：先连上咖啡机复现一次不出水（等出现失败提示或约 15 秒后再回来点），点上方按钮会直接弹出分享面板，选微信把 .txt 文件发给开发者即可。文件内含机型识别、固件与寄存器回执、脉冲参数、最近启动失败记录与 Modbus 收发帧，比截图完整得多。")
+                        .font(.caption2).foregroundStyle(Theme.muted)
+                    if let url = diagURL {
+                        ShareLink(item: url) { Label("重新分享刚生成的诊断文件", systemImage: "doc.share") }
                     }
                     Link("DATA-S 协议参考：Wendougee SDK", destination: URL(string: "https://github.com/Wendougee/wendougee-sdk")!)
                     Link("OpenHOYI 开源原型（GPL-2.0）", destination: URL(string: "https://github.com/boolean93/openhoyi")!)
@@ -635,7 +656,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本").font(.subheadline)
                         Spacer()
-                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.11.3") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "65")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
+                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.11.4") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "66")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
                     }
                     Text("本 App 基于 OpenHOYI（GPL-2.0-only）的界面、图标、表盘、提示词与工具/权限架构移植并适配温豆季 DATA-S，非 OpenHOYI 或温豆季官方出品。协议实现参考公开开源社区资料，尚未经你的真机全面回归，请先使用演示模式和小粉量测试。")
                         .font(.caption2).foregroundStyle(Theme.muted)
@@ -651,6 +672,9 @@ struct SettingsView: View {
                         .environmentObject(model.closedLoop)
                         .environmentObject(machine)
                 }
+            }
+            .sheet(item: $diagShareItem) { item in
+                ActivityShareSheet(activityItems: [item.url])
             }
             .tint(Color(uiColor: UIColor { trait in
                 trait.userInterfaceStyle == .dark
@@ -928,4 +952,20 @@ struct BrewSafetyCheckSettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
         }
     }
+}
+
+
+private struct DiagShareItem: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct ActivityShareSheet: UIViewControllerRepresentable {
+    let activityItems: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let vc = UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+        vc.popoverPresentationController?.sourceView = vc.view
+        return vc
+    }
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

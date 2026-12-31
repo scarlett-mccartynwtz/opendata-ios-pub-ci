@@ -81,6 +81,14 @@ final class MachineManager: ObservableObject {
     private(set) var lastLITACoilDebug: String = "A:-- B:--"
     /// LITA 最近一次启动失败的精简诊断串（供报错文案附加，方便真机截图一次定位）。
     private(set) var lastLITAStartDiagnostics: String = ""
+    let modbusTrace = ModbusTraceRing(capacity: 450)
+    private var telemetryTimeline: [String] = []
+    private var lastTimelineSampleAt: Date = .distantPast
+    private lazy var timelineFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss.S"
+        return f
+    }()
     /// 最近一次在 LITA 上确认启动泵所用的线圈通道（150 曲线 / 154 M档手动 / 157 自由手滑），辅助停止选首发线圈。
     private var litaLastPumpChannel: Int = 150
     /// LITA 手动定压（150 单段曲线）后台定时停机监督任务与代际令牌（防用户手动停止后迟到脉冲误重开泵）。
@@ -294,6 +302,7 @@ final class MachineManager: ObservableObject {
         let continuation: CheckedContinuation<Data, Error>
         let priorityFirst: Bool
         var isPulseStep: Bool = false
+        var isBackgroundPoll: Bool = false
     }
     private var commandQueue: [PendingCommand] = []
     private var activeCommand: PendingCommand?
@@ -422,15 +431,140 @@ final class MachineManager: ObservableObject {
         if logs.count > 300 { logs.removeLast(logs.count - 300) }
     }
 
-    func exportDiagnostics() throws -> URL {
-        let body = ([
-            "OpenDATA diagnostic \(ISO8601DateFormatter().string(from: Date()))",
-            "mock=\(isMockMode) connected=\(isConnected) ready=\(isReady) status=\(runStatus.rawValue)",
-            "firmware=\(String(describing: firmwareVersion)) format=\(effectiveFormat.rawValue) weightSource=\(weightSource.rawValue)",
-            "config=\(config)", "telemetry=\(telemetry)",
-            "--- recent events ---"
-        ] + Array(logs.reversed())).joined(separator: "\n")
-        return try LocalStore.writeTemp(Data(body.utf8), filename: "OpenDATA-诊断-\(Int(Date().timeIntervalSince1970)).txt")
+    private func appendTelemetryTimelineSample() {
+        let now = Date()
+        let t = telemetry
+        let active = !isMockMode && (abs(t.pressureBar) > 0.25 || t.flowMlS > 0.2 || t.elapsedSeconds > 0.2 || t.volumeMl > 0.5)
+        let minInterval: TimeInterval = active ? 0.35 : 3.0
+        guard now.timeIntervalSince(lastTimelineSampleAt) >= minInterval else { return }
+        lastTimelineSampleAt = now
+        let line = String(format: "%@ 温%.1f℃ 压%.2fbar 流%.2f 水%.0fmL 秤%.1fg 钟%.1fs 警%d",
+                          timelineFmt.string(from: now), t.brewTempC, t.pressureBar, t.flowMlS, t.volumeMl, t.weightG, t.elapsedSeconds, t.errorCode)
+        telemetryTimeline.append(line)
+        if telemetryTimeline.count > 180 { telemetryTimeline.removeFirst(telemetryTimeline.count - 180) }
+    }
+
+    private func recordStartAttempt(entry: String, profileSummary: String, ok: Bool, detail: String) {
+        let clean = detail.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm:ss"
+        StartAttemptStore.append(StartAttemptRecord(timeISO: f.string(from: Date()), entry: entry,
+                                                    profileSummary: profileSummary, ok: ok, detail: clean))
+        if !ok {
+            log("【启动未成功·\(entry)】\(profileSummary) → \(clean)")
+        }
+    }
+
+    /// 工作台「没抛异常但整杯判为未出水」路径调用，确保假完成也落进持久化诊断记录。
+    func noteSilentNoBrew(_ reason: String) {
+        recordStartAttempt(entry: "工作台未出水判定", profileSummary: "页面显示「启动未出水」但未抛异常", ok: false,
+                           detail: "\(reason) ｜ 遥测: 水温\(telemetry.brewTempC)℃ 压\(telemetry.pressureBar)bar 泵水\(telemetry.volumeMl)mL 秤\(telemetry.weightG)g 钟\(telemetry.elapsedSeconds)s 警\(telemetry.errorCode)")
+    }
+
+    func exportDiagnostics() async throws -> URL {
+        // 先快照纯内存环形缓冲与遥测时间线，避免本次导出补读的指令混进「客户失败现场」
+        let traceSnapshot = modbusTrace.lines()
+        let timelineSnapshot = telemetryTimeline
+        let recentAttempts = StartAttemptStore.load()
+        let lastFailOrLast = recentAttempts.last(where: { !$0.ok }) ?? recentAttempts.last
+        let lastSummaryForTriage = lastFailOrLast?.detail ?? lastLITAStartDiagnostics
+
+        // 导出瞬间实时只读寄存器（仅在已连接且不在脉冲点动独占窗口内执行；每帧 0.3s 硬超时、不重试）
+        let canReadLive = isConnected && !isMockMode && !pulseGateActive
+        let rFw: Int? = canReadLive ? (try? await readSingleRegister(WDG.firmwareRegister, timeout: 0.3, allowRetry: false)) : nil
+        let r15: Int? = canReadLive ? (try? await readSingleRegister(WDG.regFreeVarPrepare, timeout: 0.3, allowRetry: false)) : nil
+        let r1465: Int? = canReadLive ? (try? await readSingleRegister(1465, timeout: 0.3, allowRetry: false)) : nil
+        let r1406: Int? = canReadLive ? (try? await readSingleRegister(1406, timeout: 0.3, allowRetry: false)) : nil
+        let r17: Int? = canReadLive ? (try? await readSingleRegister(17, timeout: 0.3, allowRetry: false)) : nil
+        let r19: Int? = canReadLive ? (try? await readSingleRegister(19, timeout: 0.3, allowRetry: false)) : nil
+        let r14: Int? = canReadLive ? (try? await readSingleRegister(14, timeout: 0.3, allowRetry: false)) : nil
+        let r9: Int? = canReadLive ? (try? await readSingleRegister(WDG.regBrewTemp, timeout: 0.3, allowRetry: false)) : nil
+
+        let effectiveFw = rFw ?? firmwareVersion
+        var ti = NoBrewTriageInput()
+        ti.isConnected = isConnected
+        ti.isReady = isReady
+        ti.machineModelRaw = String(describing: machineModel)
+        ti.machineDisplayName = machineModel.displayName
+        ti.isLitaModel = (machineModel != .dataS)
+        ti.isSinglePump = !capabilities.supportsFlowControl
+        ti.modelIsUncertain = modelIsUncertain
+        ti.deviceName = connectedDeviceName
+        ti.firmware = effectiveFw
+        ti.effectiveFormatDesc = effectiveFormat.label
+        ti.reg15 = r15
+        ti.mode1465 = r1465
+        ti.alarm1406 = r1406
+        ti.mTimeReg17 = r17
+        ti.mPressReg19 = r19
+        ti.standbyTempReg14 = r14
+        ti.brewTempC = telemetry.brewTempC
+        ti.brewTargetC = config.brewTempTarget
+        ti.boilerEnabled = config.brewBoilerEnabled
+        ti.uploadSummary = "lastUploadVerified=\(lastUploadVerified)"
+        ti.lastStartSummary = lastSummaryForTriage
+
+        let advice = NoBrewTriage.evaluate(ti)
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let fileTs = DateFormatter()
+        fileTs.dateFormat = "yyyyMMdd-HHmmss"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        let savedName = UserDefaults.standard.string(forKey: "opendata.lastMachineName") ?? ""
+        func optInt(_ v: Int?) -> String { v.map(String.init) ?? "未读到(nil)" }
+
+        var lines: [String] = []
+        lines.append("==================== OpenDATA「不出水」专项诊断报告 ====================")
+        lines.append("生成时间: \(df.string(from: Date()))    App 版本: \(ver) (\(build))")
+        lines.append("平台: iOS / OpenDATA（温豆季联合版）")
+        lines.append("")
+        lines.append("【一、自动初步判读（按命中线索列出，最终请结合下文原始数据核对）】")
+        for a in advice { lines.append("• " + a) }
+        lines.append("")
+        lines.append("【二、连接与机型识别（优先排查 LITA 被识别成 DATA-S / 固件格式不符）】")
+        lines.append("当前机型: \(machineModel.displayName)（\(String(describing: machineModel))）  modelIsUncertain=\(modelIsUncertain)")
+        lines.append("isLitaModel=\(machineModel != .dataS)  supportsFlowControl=\(capabilities.supportsFlowControl)")
+        lines.append("当前连接广播名 connectedDeviceName: \(connectedDeviceName)")
+        lines.append("记忆的上次机型名 lastMachineName: \(savedName.isEmpty ? "无" : savedName)")
+        lines.append("isConnected=\(isConnected)  isReady=\(isReady)  isMockMode=\(isMockMode)  rssi=\(rssi)")
+        lines.append("固件版本: \(effectiveFw.map(String.init) ?? "未知")  生效曲线格式: \(effectiveFormat.label)")
+        lines.append("上传验证状态 lastUploadVerified=\(lastUploadVerified)  最近上传曲线ID=\(lastUploadedProfileID.map { $0.uuidString } ?? "无")")
+        lines.append("")
+        lines.append("【三、关键寄存器实时只读回执（导出瞬间读取，0.3s 超时未回标 nil）与配置/遥测】")
+        lines.append("fw(1441)=\(optInt(rFw))  reg15=\(optInt(r15))（上次 reg15 写入记录：\(litaLastReg15WriteNote)）")
+        lines.append("m1465=\(optInt(r1465))  alarm1406=\(optInt(r1406))  reg17(M档时间,0.1s)=\(optInt(r17))  reg19(M档压力,0.1bar)=\(optInt(r19))")
+        lines.append("reg14(待机温)=\(optInt(r14))  reg9(冲泡设定温)=\(optInt(r9))")
+        lines.append("config: \(config)")
+        lines.append("telemetry: brewTempC=\(telemetry.brewTempC) steamTempC=\(telemetry.steamTempC) pressureBar=\(telemetry.pressureBar) flowMlS=\(telemetry.flowMlS) volumeMl=\(telemetry.volumeMl) weightG=\(telemetry.weightG) elapsedSeconds=\(telemetry.elapsedSeconds) shotTimeS=\(telemetry.shotTimeS) errorCode=\(telemetry.errorCode)")
+        lines.append("weightSource=\(weightSource.rawValue)  connectedScaleName=\(connectedScaleName ?? "未连")  errorBanner=\(errorBanner ?? "无")")
+        lines.append("")
+        lines.append("【四、最近一次 LITA 启动确认快照 lastLITAStartDiagnostics（脉冲宽度/钟/压峰/模式）】")
+        lines.append(lastLITAStartDiagnostics.isEmpty ? "（空：本次 App 运行期间尚无进入脉冲确认失败阶段的记录，请看第五节最近启动尝试详情）" : lastLITAStartDiagnostics)
+        lines.append("")
+        lines.append("【五、最近启动尝试记录（最新在最前，最多 10 条；持久化保存，重启 App 不丢）】")
+        if recentAttempts.isEmpty {
+            lines.append("（暂无记录：请让客户先复现一次「不出水」，等提示或 15 秒后再导出）")
+        } else {
+            for (idx, rec) in recentAttempts.reversed().enumerated() {
+                lines.append("#\(idx + 1) [\(rec.timeISO)] [\(rec.entry)] [\(rec.ok ? "启动握手通过" : "未成功")] \(rec.profileSummary)\n     详情: \(rec.detail)")
+            }
+        }
+        lines.append("")
+        lines.append("【六、遥测时间线（最近 \(timelineSnapshot.count) 点，纯内存节流采样，无额外蓝牙读；运行/有压力时每 0.35s 一条，待机每 3s 一条）】")
+        if timelineSnapshot.isEmpty { lines.append("（空：连接并轮询遥测后自动产生）") }
+        for s in timelineSnapshot { lines.append(s) }
+        lines.append("")
+        lines.append("【七、Modbus 关键收发追踪（最近 \(traceSnapshot.count) 行，纯内存环形缓冲；已滤除后台常规遥测轮询，保留启动探针/表头段表写入回读/150/157 脉冲步）】")
+        lines.append("阅读方法：重点看失败发生时间点附近最后几组 TX → / RX ←。TX 后只有 TIMEOUT-RETRY 和 FAIL 而没有 RX ← 即为机身未回应该指令。")
+        for s in traceSnapshot { lines.append(s) }
+        lines.append("")
+        lines.append("【八、通信与操作日志（最近 \(min(250, logs.count)) 条，时间正序）】")
+        for s in Array(logs.prefix(250)).reversed() { lines.append(s) }
+
+        let text = lines.joined(separator: "\n")
+        let fileName = "OpenDATA-不出水诊断-\(fileTs.string(from: Date())).txt"
+        return try LocalStore.writeTemp(Data(text.utf8), filename: fileName)
     }
 
     // MARK: - 连接与扫描
@@ -635,7 +769,7 @@ final class MachineManager: ObservableObject {
             let item = PendingCommand(id: UUID(), request: request, expectedFC: expectedFC,
                                       timeout: timeout, retriesLeft: allowRetry ? 2 : 0,
                                       label: label, continuation: cont, priorityFirst: effectivePriority,
-                                      isPulseStep: isPulseStep)
+                                      isPulseStep: isPulseStep, isBackgroundPoll: isBackgroundPoll)
             commandQueue.append(item)
             pumpQueue()
         }
@@ -656,6 +790,9 @@ final class MachineManager: ObservableObject {
         guard let idx = pickIndex, commandQueue.indices.contains(idx) else { return }
         let next = commandQueue.remove(at: idx)
         activeCommand = next
+        if !next.isBackgroundPoll {
+            modbusTrace.add("TX → " + (next.isPulseStep ? "[脉冲步] " : "") + ModbusFrameSummary.describe(next.request))
+        }
         ble.writeModbus(next.request)
         armActiveTimeout()
     }
@@ -678,6 +815,7 @@ final class MachineManager: ObservableObject {
             item.retriesLeft -= 1
             activeCommand = item
             log("Modbus 超时重试（\(item.label)）")
+            if !item.isBackgroundPoll { modbusTrace.add("TIMEOUT-RETRY ← [\(item.label)] 120ms 后重发") }
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 120_000_000)
                 guard let self, self.activeCommand?.id == id else { return }
@@ -701,12 +839,20 @@ final class MachineManager: ObservableObject {
         case .success(let data):
             do {
                 _ = try ModbusCodec.validateFrame(data)
+                if !item.isBackgroundPoll {
+                    modbusTrace.add("RX ← " + (item.isPulseStep ? "[脉冲步] " : "") + ModbusFrameSummary.describe(data))
+                }
                 item.continuation.resume(returning: data)
             } catch {
                 // Modbus 异常帧（0x8x）属于机器明确拒绝，必须作为失败抛出，绝不能当写入成功
+                modbusTrace.add("RX-ERR ← [\(item.label)] " + ModbusFrameSummary.describe(data) + " 原因=\(error.localizedDescription)")
                 item.continuation.resume(throwing: error)
             }
-        case .failure(let error): item.continuation.resume(throwing: error)
+        case .failure(let error):
+            if !item.isBackgroundPoll {
+                modbusTrace.add("FAIL ← [\(item.label)] \(error.localizedDescription)")
+            }
+            item.continuation.resume(throwing: error)
         }
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 25_000_000)
@@ -727,6 +873,10 @@ final class MachineManager: ObservableObject {
 
     private func handleModbusData(_ data: Data) {
         let frames = modbusStream.push(data)
+        if frames.isEmpty && !data.isEmpty && (activeCommand.map { !$0.isBackgroundPoll } ?? false) {
+            let hex = data.prefix(40).map { String(format: "%02X", $0) }.joined(separator: " ")
+            modbusTrace.add("RX-CHUNK 收到尚未凑成完整帧的字节 len=\(data.count) [\(hex)\(data.count > 40 ? "…" : "")]")
+        }
         for frame in frames {
             if let active = activeCommand,
                ModbusCodec.matchesResponse(frame, request: active.request, expectedFC: active.expectedFC) {
@@ -947,6 +1097,7 @@ final class MachineManager: ObservableObject {
             telemetry = t
             lastPollAt = Date()
             recordFlowEstimatorSample(t)
+            appendTelemetryTimelineSample()
             return t
         }
         let words = try ModbusCodec.parseRegisters(resp)
@@ -955,6 +1106,7 @@ final class MachineManager: ObservableObject {
         telemetry = t
         lastPollAt = Date()
         recordFlowEstimatorSample(t)
+        appendTelemetryTimelineSample()
         return t
     }
 
@@ -1525,6 +1677,20 @@ final class MachineManager: ObservableObject {
     }
 
     func startManualBrew(timeS: Double, pressureBar: Double) async throws {
+        do {
+            try await startManualBrewImpl(timeS: timeS, pressureBar: pressureBar)
+            recordStartAttempt(entry: "手动定压", profileSummary: "目标 \(timeS)s / \(pressureBar)bar", ok: true, detail: "启动握手确认通过")
+        } catch {
+            if error is CancellationError || Task.isCancelled { throw error }
+            let extraSnap = (usesLITAStageProtocol && isConnected && !isMockMode && lastLITAStartDiagnostics.isEmpty)
+                ? await litaDiagnosticSnapshot(baseElapsed: nil, lastElapsed: nil) : lastLITAStartDiagnostics
+            recordStartAttempt(entry: "手动定压", profileSummary: "目标 \(timeS)s / \(pressureBar)bar", ok: false,
+                               detail: error.localizedDescription + (extraSnap.isEmpty ? "" : " ｜ 现场快照: \(extraSnap)"))
+            throw error
+        }
+    }
+
+    private func startManualBrewImpl(timeS: Double, pressureBar: Double) async throws {
         guard timeS >= 1, timeS <= 60, pressureBar >= 0.5, pressureBar <= 12 else {
             throw ModbusProtocolError.invalidArgument("手动萃取需 1–60s、0.5–12 bar")
         }
@@ -1679,6 +1845,20 @@ final class MachineManager: ObservableObject {
     }
 
     func startFreeVariable(mode: StagePriority, target: Double, expectedStopGen: Int? = nil) async throws {
+        do {
+            try await startFreeVariableImpl(mode: mode, target: target, expectedStopGen: expectedStopGen)
+            recordStartAttempt(entry: "自由手滑", profileSummary: "\(mode.label) 初始目标 \(target)", ok: true, detail: "启动握手确认通过")
+        } catch {
+            if error is CancellationError || Task.isCancelled { throw error }
+            let extraSnap = (usesLITAStageProtocol && isConnected && !isMockMode && lastLITAStartDiagnostics.isEmpty)
+                ? await litaDiagnosticSnapshot(baseElapsed: nil, lastElapsed: nil) : lastLITAStartDiagnostics
+            recordStartAttempt(entry: "自由手滑", profileSummary: "\(mode.label) 初始目标 \(target)", ok: false,
+                               detail: error.localizedDescription + (extraSnap.isEmpty ? "" : " ｜ 现场快照: \(extraSnap)"))
+            throw error
+        }
+    }
+
+    private func startFreeVariableImpl(mode: StagePriority, target: Double, expectedStopGen: Int? = nil) async throws {
         if mode == .flow && !capabilities.supportsFlowControl {
             throw ModbusProtocolError.invalidArgument("\(machineModel.displayName) 为单泵机型，不支持变流手滑")
         }
@@ -3091,6 +3271,20 @@ final class MachineManager: ObservableObject {
     }
 
     func startProfileBrew(_ profile: BrewProfile) async throws {
+        do {
+            try await startProfileBrewImpl(profile)
+            recordStartAttempt(entry: "曲线启动", profileSummary: "\(profile.name)（\(profile.stages.count)段）", ok: true, detail: "启动握手确认通过")
+        } catch {
+            if error is CancellationError || Task.isCancelled { throw error }
+            let extraSnap = (usesLITAStageProtocol && isConnected && !isMockMode && lastLITAStartDiagnostics.isEmpty)
+                ? await litaDiagnosticSnapshot(baseElapsed: nil, lastElapsed: nil) : lastLITAStartDiagnostics
+            recordStartAttempt(entry: "曲线启动", profileSummary: "\(profile.name)（\(profile.stages.count)段，格式 \(effectiveFormat.label)）", ok: false,
+                               detail: error.localizedDescription + (extraSnap.isEmpty ? "" : " ｜ 现场快照: \(extraSnap)"))
+            throw error
+        }
+    }
+
+    private func startProfileBrewImpl(_ profile: BrewProfile) async throws {
         cancelLITAManualTimerSupervision()
         if !isMockMode, !config.brewBoilerEnabled {
             throw ModbusProtocolError.deviceNotReady("冲泡锅炉未开启，已阻止开泵冷萃；请先开启冲泡锅炉并等待水温达标")
@@ -3979,6 +4173,7 @@ final class MachineManager: ObservableObject {
         telemetry = t
         lastPollAt = Date()
         recordFlowEstimatorSample(t)
+        appendTelemetryTimelineSample()
     }
 }
 
