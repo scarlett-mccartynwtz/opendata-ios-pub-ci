@@ -95,7 +95,7 @@ final class V0110CurveAndBeanFeatureTests: XCTestCase {
         XCTAssertNil(legacy.pumpFlow)
     }
 
-    func testUserSelectableOnlyDomesticModels() {
-        XCTAssertEqual(WendougeeMachineModel.userSelectable, [.dataS, .litaBA, .litaBR])
+    func testUserSelectableIncludesAllFiveModels() {
+        XCTAssertEqual(WendougeeMachineModel.userSelectable, [.dataS, .litaBA, .litaBR, .litaLA, .litaLR])
     }
 }

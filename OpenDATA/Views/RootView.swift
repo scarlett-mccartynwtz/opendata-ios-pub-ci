@@ -1212,7 +1212,7 @@ struct MachineConnectSheet: View {
                         }
                     }
                 } footer: {
-                    Text("支持 DATA-S 与 LITA（BA 双泵 / BR 单泵）直连，无需系统配对。部分机器广播名同为 WDG_Data_xxx 时，右侧胶囊可切换机型；点行连接即记住该机型，之后自动连接与首页图标都会按此机型显示。连接前请彻底退出官方 E-Bar / GeeFlow，蓝牙一对一独占。")
+                    Text("支持 DATA-S 与 LITA（BA / BR / LA / LR）直连，无需系统配对。部分机器广播名同为 WDG_Data_xxx 时，右侧胶囊可切换机型；点行连接即记住该机型，之后自动连接与首页图标都会按此机型显示。连接前请彻底退出官方 E-Bar / GeeFlow，蓝牙一对一独占。")
                 }
             }
             .navigationTitle("连接咖啡机")

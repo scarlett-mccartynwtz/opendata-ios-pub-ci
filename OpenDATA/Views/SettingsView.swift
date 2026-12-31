@@ -3,7 +3,7 @@ import SwiftUI
 import OpenDATACore
 import UIKit
 
-/// 国内手动可选机型固定三项：DATA-S、LITA BA（双泵）、LITA BR（单泵）；若记忆了历史 LA/LR 则附加显示以免丢当前态
+/// 手动可选机型：DATA-S、LITA BA / BR（国内）与 LA / LR（带热水）全部开放；异常旧记忆机型兜底附加
 func machineModelPickerOptions(_ current: WendougeeMachineModel) -> [WendougeeMachineModel] {
     let base = WendougeeMachineModel.userSelectable
     return base.contains(current) ? base : base + [current]
@@ -20,42 +20,66 @@ struct ModelDirectSelectButtons: View {
         case .dataS: return "变压+变流"
         case .litaBA: return "双泵·变压变流"
         case .litaBR: return "单泵·仅变压"
+        case .litaLA: return "双泵·带热水"
+        case .litaLR: return "单泵·带热水"
         default: return m.isSinglePump ? "单泵·仅变压" : "双泵·变压变流"
         }
     }
 
+    private func chunks3(_ arr: [WendougeeMachineModel]) -> [[WendougeeMachineModel]] {
+        guard !arr.isEmpty else { return [] }
+        return stride(from: 0, to: arr.count, by: 3).map { Array(arr[$0 ..< min($0 + 3, arr.count)]) }
+    }
+
+    @ViewBuilder
+    private func modelChip(_ m: WendougeeMachineModel) -> some View {
+        let sel = machine.machineModel == m
+        Button {
+            machine.setActiveModelForCurrent(m)
+            onToast("当前机型已设为 \(m.pickerLabel)")
+        } label: {
+            VStack(spacing: 3) {
+                Text(m.displayName)
+                    .font(.system(size: 14, weight: .bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Text(subLabel(m))
+                    .font(.system(size: 10))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            .foregroundColor(sel ? Theme.studioOnPrimary(scheme) : Theme.studioInk(scheme))
+            .frame(maxWidth: .infinity)
+            .frame(height: 56)
+            .background(sel ? Theme.studioPrimary(scheme) : Theme.studioCard(scheme))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(sel ? Color.clear : Theme.studioBorder(scheme), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
     var body: some View {
+        let opts = machineModelPickerOptions(machine.machineModel)
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("当前机型").font(.system(size: 13, weight: .semibold)).foregroundColor(Theme.studioInk(scheme))
                 Spacer()
                 Text("点选切换并记忆").font(.system(size: 11)).foregroundColor(Theme.studioMuted(scheme))
             }
-            HStack(spacing: 8) {
-                ForEach(machineModelPickerOptions(machine.machineModel), id: \.self) { m in
-                    let sel = machine.machineModel == m
-                    Button {
-                        machine.setActiveModelForCurrent(m)
-                        onToast("当前机型已设为 \(m.pickerLabel)")
-                    } label: {
-                        VStack(spacing: 3) {
-                            Text(m.displayName)
-                                .font(.system(size: 14, weight: .bold))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                            Text(subLabel(m))
-                                .font(.system(size: 10))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
+            VStack(spacing: 8) {
+                ForEach(Array(chunks3(opts).enumerated()), id: \.offset) { _, rowOpts in
+                    HStack(spacing: 8) {
+                        ForEach(rowOpts, id: \.self) { m in
+                            modelChip(m)
                         }
-                        .foregroundColor(sel ? Theme.studioOnPrimary(scheme) : Theme.studioInk(scheme))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 54)
-                        .background(sel ? Theme.studioPrimary(scheme) : Theme.studioCard(scheme))
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(sel ? Color.clear : Theme.studioBorder(scheme), lineWidth: 1))
+                        if rowOpts.count < 3 {
+                            ForEach(0 ..< (3 - rowOpts.count), id: \.self) { _ in
+                                Color.clear
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 56)
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }
@@ -611,7 +635,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本").font(.subheadline)
                         Spacer()
-                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.11.2") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "64")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
+                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.11.3") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "65")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
                     }
                     Text("本 App 基于 OpenHOYI（GPL-2.0-only）的界面、图标、表盘、提示词与工具/权限架构移植并适配温豆季 DATA-S，非 OpenHOYI 或温豆季官方出品。协议实现参考公开开源社区资料，尚未经你的真机全面回归，请先使用演示模式和小粉量测试。")
                         .font(.caption2).foregroundStyle(Theme.muted)
