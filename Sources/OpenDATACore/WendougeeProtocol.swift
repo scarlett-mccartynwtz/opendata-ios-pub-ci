@@ -69,7 +69,7 @@ public enum WeightRegisterSource: String, Codable, CaseIterable, Sendable {
 
     public var label: String {
         switch self {
-        case .automatic: return "自动（优先 1415）"
+        case .automatic: return "自动（智能匹配）"
         case .reg1415: return "固定 1415"
         case .reg1412: return "固定 1412"
         }
@@ -276,7 +276,7 @@ public enum ModbusCodec {
         if w.count > 13 { t.shotTimeS = w[13] } // 1417
         t.weight1415G = w.count > 11 ? Double(w[11]) / 10.0 : 0
         t.flowMlS = w.count > 18 ? Double(w[18]) : 0 // 1422 原始 mL/s（非 ×10）
-        t.weightRateG = w.count > 19 ? min(max(Double(w[19]) / 10.0, 0), 12.0) : 0
+        t.weightRateG = w.count > 19 ? min(max(Double(Int16(bitPattern: UInt16(truncatingIfNeeded: w[19]))) / 10.0, 0), 12.0) : 0
         switch weightSource {
         case .reg1415: t.weightG = t.weight1415G
         case .reg1412: t.weightG = t.weight1412G
@@ -446,9 +446,9 @@ public enum FF55Codec {
     }
 
     public static func isScaleName(_ name: String) -> Bool {
-        if isMotto80GrinderName(name) || isGrinderName(name) { return false }
+        if isMotto80GrinderName(name) || isGrinderName(name) || name.lowercased().contains("mt80") { return false }
         let lower = name.lowercased()
-        let prefixes = ["bookoo", "tfy_", "ailink_", "eclair", "wiseda"]
+        let prefixes = ["bookoo", "tfy_", "ailink_", "eclair", "wiseda", "wendougee"]
         return prefixes.contains { lower.hasPrefix($0) }
     }
 
@@ -482,8 +482,14 @@ public enum FF55Codec {
             let type = data[0]
             let connected = data[1] == 1
             let name = cleanASCII(data[2...])
-            if type == 2 { return .scaleStatus(connected ? name : nil) }
-            if type == 0 { return .grinderStatus(connected ? name : nil) }
+            if type == 2 {
+                if connected && name.isEmpty { return nil }
+                return .scaleStatus(connected ? name : nil)
+            }
+            if type == 0 || type == 1 {
+                if connected && name.isEmpty { return nil }
+                return .grinderStatus(connected ? name : nil)
+            }
             return nil
         case 0x8C:
             guard data.count >= 2 else { return nil }

@@ -175,7 +175,13 @@ public enum AITransportCodec {
         guard !base.isEmpty else { return nil }
         switch kind {
         case .openAI:
-            if !base.hasSuffix("/chat/completions") { base += "/chat/completions" }
+            if !base.hasSuffix("/chat/completions") {
+                if base.hasSuffix("/responses") {
+                    base = String(base.dropLast("/responses".count)) + "/chat/completions"
+                } else {
+                    base += "/chat/completions"
+                }
+            }
         case .anthropic:
             if base.hasSuffix("/v1/messages") {
                 // already complete

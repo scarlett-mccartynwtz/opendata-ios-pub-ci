@@ -29,6 +29,10 @@ final class AIProviderTests: XCTestCase {
                        "https://api.moonshot.cn/v1/chat/completions")
         XCTAssertNil(AITransportCodec.endpointURLString(baseURL: "", kind: .openAI))
         XCTAssertNil(AITransportCodec.endpointURLString(baseURL: "ftp://example.com", kind: .openAI))
+        XCTAssertEqual(AITransportCodec.endpointURLString(baseURL: "https://ark.cn-beijing.volces.com/api/v3/responses", kind: .openAI),
+                       "https://ark.cn-beijing.volces.com/api/v3/chat/completions")
+        XCTAssertEqual(AITransportCodec.endpointURLString(baseURL: "https://ark.cn-beijing.volces.com/api/v3/responses/", kind: .openAI),
+                       "https://ark.cn-beijing.volces.com/api/v3/chat/completions")
     }
 
     func testAnthropicEndpointResolution() {

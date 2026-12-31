@@ -191,6 +191,7 @@ struct ExtractionRunningView: View {
     @State private var reviewText = ""
     @State private var isReviewLoading = false
     @State private var stopping = false
+    @State private var lastStopTapAt: Date? = nil
     @State private var isStarting = false
     @State private var launchedAt: Date? = nil
     @State private var lastFinishedDuration: Double = 0
@@ -2449,8 +2450,16 @@ struct ExtractionRunningView: View {
         return peakP >= 0.5 || dVol >= 3.0 || dWeight >= 3.0
     }
 
+    @State private var stopAttemptSeq = 0
+
     private func stopBrewNow() {
-        guard !stopping else { return }
+        // 防 UI 假死：仅当上一次点击停止不足 2.5s 时才视为重复防抖；超 2.5s 未完成则立即重新触发停止打断旧任务
+        if stopping, let t0 = lastStopTapAt, Date().timeIntervalSince(t0) < 2.5 {
+            return
+        }
+        lastStopTapAt = Date()
+        stopAttemptSeq += 1
+        let mySeq = stopAttemptSeq
         startBrewTask?.cancel()
         startBrewTask = nil
         stopping = true
@@ -2461,6 +2470,13 @@ struct ExtractionRunningView: View {
         bodyIdleTicks = 0
         fhDragValue = nil
         let dur = max(0.5, displayElapsed(now: Date()))
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            if stopAttemptSeq == mySeq && stopping {
+                stopping = false
+                stopUnconfirmed = true
+            }
+        }
         Task { @MainActor in
             do {
                 try await machine.stopBrewing()

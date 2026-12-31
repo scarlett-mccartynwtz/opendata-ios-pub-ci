@@ -420,6 +420,13 @@ public struct LITAManualTimerState {
 
 /// LITA 停止线圈选择器（纯逻辑，便于单测）：任何线圈脉冲仅在调用方已实时确认运行状态的前提下发出。
 public enum LITAStopSelector {
+
+    /// 泵/阀是否仍在物理推水（严禁把 1405 程序计时器走字单独当泵活铁证：拨杆暂停/预浸浸泡期 1405 仍走但水路已关）。
+    public static func isPumpPhysicallyPushing(volumeDeltaMl: Double?, pressureBar: Double) -> Bool {
+        let p = pressureBar.isFinite ? pressureBar : 0
+        guard let v = volumeDeltaMl, v.isFinite else { return p >= 6.0 }
+        return v >= 1.5 || (p >= 3.0 && v >= 0.5)
+    }
     /// 首发停止线圈（安全红线：App 内曲线/定压/手滑统一从 150/157 启动，停止只使用 150 与 157，绝不混点 154/跨通道补 toggle；
     /// 优先停「启动时的本通道」防止状态位延迟误切通道）。
     public static func primaryStopCoil(status: MachineRunStatus, lastChannel: Int, freeLive: Bool) -> Int {

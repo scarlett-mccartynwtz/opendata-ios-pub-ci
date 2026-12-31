@@ -390,7 +390,11 @@ struct HomeView: View {
 
             Button {
                 if running {
-                    model.runAsyncAction("停止自由萃取") { try await machine.stopBrewing() }
+                    Task { @MainActor in
+                        do { try await machine.stopBrewing() } catch {
+                            model.notifyStopFailure("停止未确认：\(error.localizedDescription)，请再点一次或按机身停止键！")
+                        }
+                    }
                 } else {
                     let startMode: StagePriority = machine.capabilities.supportsFlowControl ? freeVarMode : .pressure
                     let target = startMode == .pressure ? 6.0 : 3.0
@@ -539,14 +543,10 @@ struct HomeView: View {
             tempC: hasMachine ? machine.telemetry.steamTempC : nil,
             targetC: steamPendingTarget ?? machine.config.steamTempTarget,
             pressureBar: nil,
-            boilerOn: machine.machineModel.isLita ? true : machine.config.steamBoilerEnabled,
+            boilerOn: machine.config.steamBoilerEnabled,
             enabled: hasMachine,
             onToggle: { on in
-                if machine.machineModel.isLita && !machine.isMockMode {
-                    model.showToast("LITA 蒸汽锅炉由机身面板电源管理，App 内请直接用 ＋/－ 调设定水温")
-                    return
-                }
-                model.runAsyncAction("蒸汽锅炉开关") { try await machine.setBoiler(steamEnabled: on) }
+                model.runAsyncAction("蒸汽锅炉开关", successText: on ? "蒸汽锅炉开关指令已确认" : nil) { try await machine.setBoiler(steamEnabled: on) }
             },
             onStep: { delta in stepSteamTemp(delta: delta) },
             compact: compact,

@@ -94,6 +94,9 @@ final class AppModel: ObservableObject {
     private var autoStopGuardIdleTicks = 0
     private var autoStopGuardZeroWeightG = 0.0
     private var autoStopGuardZeroValid = false
+    private let autoStopWeightIntegrator = AutoStopWeightIntegrator()
+    private let bridgeWeightResolver = BridgeWeightResolver()
+    @Published var bridgeScaleLinkActive = false
     private var autoStopScaleConnectedPrev = false
     private var autoStopUserDisabledInScaleSession = false
     private var autoStopScaleDisconnectedTicks = 0
@@ -512,7 +515,7 @@ final class AppModel: ObservableObject {
             return false
         }
         let age = m.telemetryAgeSeconds
-        let fresh = age.isFinite && age >= 0 && age <= 1.5
+        let fresh = age.isFinite && age >= 0 && age <= 3.0
         return bridgeScalePresence.update(
             connectedScaleName: m.connectedScaleName,
             telemetryFresh: fresh,
@@ -525,9 +528,7 @@ final class AppModel: ObservableObject {
     /// 机身桥接秤原始净重寄存器值（1415 优先，1412 次优），不依赖任何秤名开关门控。
     private func rawBridgeWeightG() -> Double {
         let t = machine.telemetry
-        if abs(t.weight1415G) > 0.01 { return t.weight1415G }
-        if abs(t.weight1412G) > 0.01 { return t.weight1412G }
-        return t.weightG
+        return bridgeWeightResolver.resolve(modeRaw: settings.weightSource.rawValue, w1412: t.weight1412G, w1415: t.weight1415G, nowS: Date().timeIntervalSince1970)
     }
 
     /// 统一电子秤快照：直连秤优先（查新鲜度 3.0s，兼容低推送频率/静置降频秤），否则机身桥接秤（需真实在线且遥测新鲜）。
@@ -851,13 +852,17 @@ final class AppModel: ObservableObject {
 
         guard (machine.isConnected || machine.isMockMode), machine.isReady || machine.isMockMode else { return }
         let mStatus = machine.runStatus
+        bridgeScaleLinkActive = hasBridge || (machine.isConnected && (machine.connectedScaleName?.isEmpty == false))
         let inPumpNow = mStatus == .freeVariable || mStatus == .profile || mStatus == .manual || machine.isFreeModeTransitioning || machine.litaFreeSessionLive
         autoStopGuardIdleTicks = inPumpNow ? 0 : (autoStopGuardIdleTicks + 1)
+
+        let rawGuardInput = scale.isConnected ? snap.weight : rawBridgeWeightG()
+        let integratedNetG = autoStopWeightIntegrator.update(nowS: now.timeIntervalSince1970, inPumpState: inPumpNow, hasFreshScale: snap.hasFresh, rawScaleG: rawGuardInput)
 
         if FreehandLiveLogic.shouldResetAutoStopLatch(
             latched: autoStopGuardLatched, inPumpState: inPumpNow, idleTicks: autoStopGuardIdleTicks,
             idleTicksNeeded: 10, hasFreshScale: snap.hasFresh,
-            netWeightG: max(0, snap.weight - autoStopGuardZeroWeightG)) {
+            netWeightG: integratedNetG) {
             autoStopGuardLatched = false
         }
 
@@ -874,7 +879,7 @@ final class AppModel: ObservableObject {
         // 手滑/自由会话/无托管手动定压出水均纳入到液重自停保护；切维度过渡期泵仍在出水，同样不豁免保护
         let isFreehandLikeRun = mStatus == .freeVariable || machine.litaFreeSessionLive ||
             (mStatus == .manual && machine.activeHostProfile == nil && !machine.isHostCurveActive)
-        guard isFreehandLikeRun, !pourOverRunner.isRunning, freeAutoStopEnabled, !autoStopGuardLatched else { return }
+        guard inPumpNow, isFreehandLikeRun, !pourOverRunner.isRunning, freeAutoStopEnabled, !autoStopGuardLatched else { return }
 
         if !snap.hasFresh {
             autoStopScaleLossTicks += 1
@@ -885,7 +890,7 @@ final class AppModel: ObservableObject {
             return
         }
         autoStopScaleLossTicks = 0
-        let netW = max(0, snap.weight - autoStopGuardZeroWeightG)
+        let netW = integratedNetG
         let adv = effectiveWeightLeadG()
         if netW > 3.0 && WeightTargetLead.isReached(netWeightG: netW, targetG: freeAutoStopWeightG, preDripG: 0, advanceG: adv) {
             autoStopGuardLatched = true
@@ -1047,7 +1052,7 @@ final class AppModel: ObservableObject {
         }
         let w: Double
         if scaleSnap.hasFresh {
-            w = max(0, scaleSnap.weight - trackerBaselineWeight)
+            w = scale.isConnected ? max(0, scaleSnap.weight - trackerBaselineWeight) : max(0, autoStopWeightIntegrator.currentNetG())
             lastTrackerCupWeightG = w
         } else {
             // 秤短暂不新鲜时沿用本杯最近有效净重，避免秤重曲线掉崖归 0（液重跳段引擎本身仍严格查 scaleFresh）
@@ -1464,7 +1469,12 @@ final class AppModel: ObservableObject {
             showToast(msg)
             return msg
         } catch {
-            let msg = "\(providerName) 连接失败：\(error.localizedDescription)"
+            let baseMsg = "\(providerName) 连接失败：\(error.localizedDescription)"
+            let lower = baseMsg.lowercased()
+            let extra: String = (lower.contains("does not exist") || lower.contains("http 404") || (lower.contains("404") && lower.contains("model")))
+                ? "（模型或接入点无效：火山方舟模型名须填控制台「推理接入点 ID」即 ep- 开头那串 ID，且 Key 有该接入点权限；若想用 Kimi 官方接口，接口地址请填 https://api.moonshot.cn/v1 ，并填 Moonshot 的 API Key 与对应模型名）"
+                : ""
+            let msg = baseMsg + extra
             showToast(msg)
             return msg
         }

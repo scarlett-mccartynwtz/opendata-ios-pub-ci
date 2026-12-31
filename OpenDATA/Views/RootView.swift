@@ -409,7 +409,7 @@ struct RootView: View {
     private var compactSummaryCard: some View {
         let brewOn = machine.config.brewBoilerEnabled
         let mStatus: String = !machine.isConnected ? "未连接" : (machine.isReady ? ((machine.machineModel.isLita && !machine.isMockMode) ? "已连接" : (brewOn ? "待机" : "已休眠")) : "连接中")
-        let scaleBridgeLinked = machine.connectedScaleName != nil
+        let scaleBridgeLinked = machine.connectedScaleName != nil || model.bridgeScaleLinkActive
         let scaleBridgeToggle = (machine.integrationFlags & 0x04) != 0
         let scaleOn = scale.isConnected || scaleBridgeLinked || scale.isDemoScale
         let sStatus: String = {
@@ -469,7 +469,7 @@ struct RootView: View {
         let mDot: Color = mConn && mReady ? Theme.readyGreen : (mConn ? Color.orange : Theme.studioMuted(scheme))
         let mStatus: String = !mConn ? "未连接" : (mReady ? "已连接" : "连接中")
 
-        let scaleBridgeLinked = machine.connectedScaleName != nil
+        let scaleBridgeLinked = machine.connectedScaleName != nil || model.bridgeScaleLinkActive
         let scaleBridgeToggle = (machine.integrationFlags & 0x04) != 0
         let scaleOn = scale.isConnected || scaleBridgeLinked || scale.isDemoScale
         let scaleDot: Color = scaleOn ? Theme.readyGreen : Theme.studioMuted(scheme)
@@ -797,7 +797,7 @@ struct RootView: View {
 
     private func railScaleCard(compact: Bool = false) -> some View {
         let scaleBridgeToggle = (machine.integrationFlags & 0x04) != 0
-        let scaleBridgeLinked = machine.connectedScaleName != nil
+        let scaleBridgeLinked = machine.connectedScaleName != nil || model.bridgeScaleLinkActive
         let scaleOn = scale.isConnected || scaleBridgeLinked || scale.isDemoScale
         let statusText: String = scale.isDemoScale ? "演示秤已连" : (scale.isConnected ? "已连接" : (scaleBridgeLinked ? "机身桥接" : (scaleBridgeToggle ? "桥接未连秤" : "未连接")))
         return railDeviceCard(title: "电子秤", dotColor: scaleOn ? Theme.readyGreen : Theme.studioMuted(scheme), status: statusText,
@@ -871,7 +871,7 @@ struct RootView: View {
         let machineDotColor: Color = machine.isConnected && machine.isReady ? Theme.readyGreen : (machine.isConnected ? Color.orange : Theme.studioMuted(scheme))
         let machineStatus: String = !machine.isConnected ? "未连接" : (machine.isReady ? ((machine.machineModel.isLita && !machine.isMockMode) ? "已连接" : (brewOn ? "待机" : "已休眠")) : "连接中")
 
-        let scaleBridgeLinked = machine.connectedScaleName != nil
+        let scaleBridgeLinked = machine.connectedScaleName != nil || model.bridgeScaleLinkActive
         let scaleBridgeToggle = (machine.integrationFlags & 0x04) != 0
         let scaleOn = scale.isConnected || scaleBridgeLinked || scale.isDemoScale
         let scaleStatus: String = scale.isDemoScale ? "演示秤" : (scale.isConnected ? "已连接" : (scaleBridgeLinked ? "机身桥接" : (scaleBridgeToggle ? "桥接未连秤" : "未连接")))

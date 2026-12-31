@@ -522,7 +522,7 @@ struct SettingsView: View {
                                 .padding(.horizontal, 12).padding(.vertical, 9)
                                 .background(Color.gray.opacity(0.08)).clipShape(RoundedRectangle(cornerRadius: 10))
 
-                            Text("支持填根域名、…/v1 或完整 /chat/completions、/v1/messages 地址，App 会自动补全请求路径。")
+                            Text("支持根域名、…/v1 或完整 /chat/completions、/v1/messages 地址（/responses 结尾会自动转为 chat/completions）。火山方舟模型名须填控制台 ep- 接入点 ID；Kimi 官方请填 https://api.moonshot.cn/v1 。")
                                 .font(.caption2).foregroundStyle(Theme.muted)
                                 .fixedSize(horizontal: false, vertical: true)
 
@@ -656,7 +656,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本").font(.subheadline)
                         Spacer()
-                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.12.2") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "70")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
+                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.12.3") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "71")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
                     }
                     Text("本 App 基于 OpenHOYI（GPL-2.0-only）的界面、图标、表盘、提示词与工具/权限架构移植并适配温豆季 DATA-S，非 OpenHOYI 或温豆季官方出品。协议实现参考公开开源社区资料，尚未经你的真机全面回归，请先使用演示模式和小粉量测试。")
                         .font(.caption2).foregroundStyle(Theme.muted)
