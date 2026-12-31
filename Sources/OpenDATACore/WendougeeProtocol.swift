@@ -272,9 +272,10 @@ public enum ModbusCodec {
         t.brewTempC = Double(w[5]) / 10.0 // 1409
         t.pressureBar = Double(w[6]) / 10.0 // 1410
         t.volumeMl = Double(w[7]) // 1411
-        t.weight1412G = Double(w[8]) / 10.0
+        // 1412/1415 为 16 位有符号整型（0.1g 单位）：负漂 -0.1g (0xFFFF) 必须解析为 -0.1 而非 6553.5
+        t.weight1412G = Double(Int16(bitPattern: UInt16(truncatingIfNeeded: w[8]))) / 10.0
         if w.count > 13 { t.shotTimeS = w[13] } // 1417
-        t.weight1415G = w.count > 11 ? Double(w[11]) / 10.0 : 0
+        t.weight1415G = w.count > 11 ? Double(Int16(bitPattern: UInt16(truncatingIfNeeded: w[11]))) / 10.0 : 0
         t.flowMlS = w.count > 18 ? Double(w[18]) : 0 // 1422 原始 mL/s（非 ×10）
         t.weightRateG = w.count > 19 ? min(max(Double(Int16(bitPattern: UInt16(truncatingIfNeeded: w[19]))) / 10.0, 0), 12.0) : 0
         switch weightSource {

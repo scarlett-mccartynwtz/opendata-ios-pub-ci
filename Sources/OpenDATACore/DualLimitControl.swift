@@ -195,9 +195,9 @@ public struct DualLimitController: Equatable {
             let floorP = min(mt, max(1.2, mt * 0.25))
             if eEff < 0 {
                 capValue = max(floorP, capValue + kiFlowOverDown * eEff * dt)
-            } else {
-                // 欠限恢复或死区内微调向 mt 靠拢
-                let upRate = max(0.2, kiFlowBelowUp * max(0, eEff)) + (e >= 0 ? 0.6 * e : 0)
+            } else if e > 0 {
+                // 死区积分保持：仅真实欠限（流量低于限流目标）才恢复上拉；死区内/轻微超限不再强制上爬，消除爬坡-骤降锯齿
+                let upRate = kiFlowBelowUp * max(0, eEff) + 0.6 * e
                 capValue = min(mt, max(floorP, capValue + upRate * dt))
             }
             var cmd = min(mt, max(floorP, capValue + kpPressurePerFlow * min(0, eEff)))
@@ -222,8 +222,9 @@ public struct DualLimitController: Equatable {
             let floorF = min(mt, max(0.6, mt * 0.2))
             if eEff < 0 {
                 capValue = max(floorF, capValue + kiPressOverDown * eEff * dt)
-            } else {
-                let upRate = max(0.3, kiPressBelowUp * max(0, eEff)) + (e >= 0 ? 1.2 * e : 0)
+            } else if e > 0 {
+                // 死区积分保持：仅压力低于限压目标时恢复流量命令，死区内不积分上爬
+                let upRate = kiPressBelowUp * max(0, eEff) + 1.2 * e
                 capValue = min(mt, max(floorF, capValue + upRate * dt))
             }
             var cmd = min(mt, max(floorF, capValue + kpFlowPerPressure * min(0, eEff)))

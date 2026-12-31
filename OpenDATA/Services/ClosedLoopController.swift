@@ -552,7 +552,8 @@ final class ClosedLoopController: ObservableObject {
 
         if !stopRequested, Date() >= nextStopRetryAllowedAt {
             let targetReached = profileAtShot?.finishKind == .weight && scale.hasFresh && yield >= (targetFinishG - app.settings.preDripCompensation)
-            let ceilingReached = uploadUsedVolumeCeiling && t.volumeMl >= app.settings.volumeCeilingMl * 0.98
+            let netVolMl = max(0, t.volumeMl - (t.volumeMl >= shotInitialVolume ? shotInitialVolume : 0))
+            let ceilingReached = uploadUsedVolumeCeiling && netVolMl >= app.settings.volumeCeilingMl * 0.98
             let timeCap = elapsed >= hardMaxShotSeconds
             if t.isWaterAlarm && !m.isSupplyMode {
                 stopRequested = true

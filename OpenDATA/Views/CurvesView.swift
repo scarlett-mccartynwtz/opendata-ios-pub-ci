@@ -145,7 +145,7 @@ struct CurvesView: View {
         case .custom:
             let userIDs = Set(model.userProfiles.map { $0.id })
             let byID = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            let orderedUser = model.userProfiles.map { byID[$0.id] ?? $0 }
+            let orderedUser = model.userProfiles.compactMap { byID[$0.id] }
             let rest = list.filter { !userIDs.contains($0.id) }
             list = orderedUser + rest
         }

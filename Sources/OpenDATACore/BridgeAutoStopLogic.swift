@@ -89,7 +89,9 @@ public final class AutoStopWeightIntegrator: @unchecked Sendable {
                 if hasFreshScale && rawScaleG.isFinite {
                     if let last = lastRawG {
                         let oldNet = baseAccumG + (last - baseRawG)
-                        baseAccumG = max(0.0, oldNet + (rawScaleG - last))
+                        let delta = rawScaleG - last
+                        // 非泵态不出液：放杯/挪动秤造成的 >12g 跃升不计入净液重（防停泵间隙放 150g 新杯虚增），余滴小增量如实累计
+                        baseAccumG = max(0.0, delta > 12.0 ? oldNet : oldNet + delta)
                     } else {
                         baseAccumG = 0.0
                     }

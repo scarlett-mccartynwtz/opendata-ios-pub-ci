@@ -91,6 +91,7 @@ final class AppModel: ObservableObject {
         didSet { UserDefaults.standard.set(freeAutoStopWeightG, forKey: "free_auto_stop_target_g") }
     }
     private var autoStopGuardLatched = false
+    private var volumeAutoStopLatched = false
     private var autoStopGuardIdleTicks = 0
     private var autoStopLastGuardRawG: Double? = nil
     private var autoStopNonPumpSinceS: TimeInterval? = nil
@@ -867,6 +868,8 @@ final class AppModel: ObservableObject {
         autoStopGuardZeroValid = true
         autoStopLastGuardRawG = currentCupScaleWeight()
         volStopBaseRawMl = nil; volStopOffsetMl = 0; volStopPrevRawMl = 0
+        volumeAutoStopLatched = false
+        autoStopGuardLatched = false
     }
 
     /// UI 手动切换「到液重自动停」：手动关闭仅在本次秤连接期间记住，秤断开后重连自动恢复默认开启
@@ -933,7 +936,7 @@ final class AppModel: ObservableObject {
                 autoStopGuardZeroValid = true
                 autoStopLastGuardRawG = rawGuardInput
             }
-            if let prevRaw = autoStopLastGuardRawG, rawGuardInput - prevRaw < -3.0 {
+            if inPumpNow, autoStopGuardZeroValid, let prevRaw = autoStopLastGuardRawG, rawGuardInput - prevRaw < -3.0 {
                 // 萃取途中用户手动按秤硬件去皮：零点随之下移补偿，已萃净重不丢失
                 autoStopGuardZeroWeightG += (rawGuardInput - prevRaw)
             }
@@ -950,7 +953,10 @@ final class AppModel: ObservableObject {
             autoStopGuardLatched = false
         }
 
+        if !inPumpNow, autoStopGuardIdleTicks >= 10 { volumeAutoStopLatched = false }
         guard !isPerformingAutoFlush else { return }
+        let clPh = closedLoop.phase
+        if inPumpNow && (clPh == .extracting || clPh == .taring) { return }
         guard inPumpNow, !pourOverRunner.isRunning else { return }
 
         // 本杯累计机身注水量（处理 1411 中途清零与切维度 <6s 短停泵间隙连续累计）
@@ -963,15 +969,14 @@ final class AppModel: ObservableObject {
         }
         let netPumpedMl = max(0.0, rawV - (volStopBaseRawMl ?? rawV) + volStopOffsetMl)
 
-        // ① 总注水量自动停（跟官方 APP 一致按机身累计注水量 mL 停萃，不依赖电子秤；与液重自停共用锁存，先到先停，开关保持勾选）
-        if settings.volumeAutoStopEnabled, !autoStopGuardLatched {
+        // ① 总注水量自动停：独立 latch（与液重锁存互不锁死），触发后绝不重置注水量基线，开关保持勾选
+        if settings.volumeAutoStopEnabled, !volumeAutoStopLatched {
             let targetMl = min(300.0, max(20.0, settings.volumeAutoStopTargetMl))
             let flowEst = max(0.0, machine.estimatedFlowMlS)
             let leadMl = min(4.0, flowEst * 0.45)
             if netPumpedMl >= max(10.0, targetMl - leadMl) {
-                autoStopGuardLatched = true
-                volStopBaseRawMl = rawV; volStopPrevRawMl = rawV; volStopOffsetMl = 0
-                requestSafetyAutoStop(reason: String(format: "已达总注水量 %dmL（机身累计 %.1fmL），已自动停泵（总注水量开关保持开启）", Int(targetMl.rounded()), netPumpedMl))
+                volumeAutoStopLatched = true
+                requestSafetyAutoStop(reason: String(format: "已达总注水量 %dmL（本杯净注水 %.1fmL），已自动停泵（总注水量开关保持开启）", Int(targetMl.rounded()), netPumpedMl))
                 return
             }
         }
@@ -1022,6 +1027,28 @@ final class AppModel: ObservableObject {
         }
 
         tickAutoFlushStateMachine()
+        // 5b 时序修复：在进入自停守护前先完成新杯零点与注水量基线锁定，消除「先用上一杯旧零点判第一拍」窗口
+        do {
+            let mSt = machine.runStatus
+            let brewNow = mSt == .profile || mSt == .manual || mSt == .freeVariable || machine.isFreeModeTransitioning || machine.litaFreeSessionLive
+            let allowSplitNow = (trackerForceFreshStart && (trackerNonBrewTicks > 0 || mSt == .idle || mSt == .unknown)) ||
+                BrewSessionClockPolicy.shouldSplitForNonBrewGap(nonBrewTicks: trackerNonBrewTicks, isTransitioning: machine.isFreeModeTransitioning)
+            let clPh0 = closedLoop.phase
+            if !isPerformingAutoFlush, clPh0 != .extracting, clPh0 != .taring,
+               BrewSessionClockPolicy.shouldStartNewSession(inBrewMode: brewNow, trackerActive: trackerActive, forceFreshStart: allowSplitNow) {
+                let curW0 = currentCupScaleWeight()
+                if Date().timeIntervalSince(scaleZeroPresetAt) > 10.0 { brewDisplayScaleOffsetG = curW0 }
+                autoStopGuardZeroWeightG = brewDisplayScaleOffsetG
+                autoStopGuardZeroValid = true
+                autoStopLastGuardRawG = curW0
+                volStopBaseRawMl = machine.telemetry.volumeMl
+                volStopPrevRawMl = machine.telemetry.volumeMl
+                volStopOffsetMl = 0
+                volStopNonPumpSinceS = nil
+                volumeAutoStopLatched = false
+                autoStopGuardLatched = false
+            }
+        }
         tickAutoStopGuard(now: Date())
 
         guard !isPerformingAutoFlush else {
@@ -1223,11 +1250,11 @@ final class AppModel: ObservableObject {
                 let fuseMl = tp?.finishKind == .weight && (tp?.finishValue ?? 0) > 0
                     ? min(settings.volumeCeilingMl, max(45.0, (tp?.finishValue ?? 36) * 2.1 + 12.0))
                     : settings.volumeCeilingMl
-                if vc.compensated >= fuseMl {
+                if netPumpedMl >= fuseMl {
                     requestSafetyAutoStop(reason: "未检测到新鲜电子秤，已达无秤保护泵水量上限 \(Int(fuseMl))mL，已自动停泵")
                 }
             }
-            if machine.isHostCurveActive, let tp = tp, tp.finishKind == .volume, tp.finishValue > 0, vc.compensated >= tp.finishValue {
+            if machine.isHostCurveActive, let tp = tp, tp.finishKind == .volume, tp.finishValue > 0, netPumpedMl >= tp.finishValue {
                 requestSafetyAutoStop(reason: "已达目标泵水量 \(Int(tp.finishValue))mL，自动停泵（App 保险丝）")
                 return
             }

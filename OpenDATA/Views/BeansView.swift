@@ -165,7 +165,7 @@ struct BeanFormSheet: View {
                 }
                 Section("库存与冲煮") {
                     Stepper("入库总克数：\(Int(b.remainingGrams)) g", value: $b.remainingGrams, in: 0...3000, step: 10)
-                    Stepper("单杯粉量：\(Int(b.doseGrams)) g", value: $b.doseGrams, in: 8...30, step: 0.5)
+                    Stepper("单杯粉量：" + String(format: "%.1f", b.doseGrams) + " g", value: $b.doseGrams, in: 8...30, step: 0.5)
                     TextField("风味描述", text: $b.flavorNotes)
                     TextField("研磨参考备注", text: $b.grindNote)
                     TextField("价格（元，选填）", text: $priceText).keyboardType(.decimalPad)
@@ -185,7 +185,6 @@ struct BeanFormSheet: View {
                         for p in model.inboxProposals where p.kind == .beanEntry && p.bean?.id == b.id {
                             model.dismissProposalFromInbox(p)
                         }
-                        model.consumePreparedDoseIfNeeded()
                         dismiss()
                     }.disabled(b.name.trimmingCharacters(in: .whitespaces).isEmpty)
                 }

@@ -452,6 +452,9 @@ extension AppModel {
                   beanBatches.contains(where: { $0.id == uuid }) else { return OHToolOutcome(text: ohEncode(["error": "bean_not_found"])) }
             var delta = ohArgDouble(args, "deltaGrams", 0)
             if (args["mode"] as? String) == "consume" { delta = -abs(delta) }
+            guard delta.isFinite, delta != 0, abs(delta) <= 5000 else {
+                return OHToolOutcome(text: ohEncode(["error": "invalid_deltaGrams", "message": "deltaGrams 必须为 ±5000g 内的有限非零数值"]))
+            }
             adjustBeanStock(id: uuid, delta: delta, note: "Open MCP 调整")
             return OHToolOutcome(text: ohEncode(["status": "adjusted", "deltaGrams": delta]))
         case "set_prepared_dose":

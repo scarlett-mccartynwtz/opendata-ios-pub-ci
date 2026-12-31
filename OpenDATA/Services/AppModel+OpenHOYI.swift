@@ -104,11 +104,16 @@ extension AppModel {
     }
 
     func adjustBeanStock(id: UUID, delta: Double, note: String = "手动扣减/补充") {
+        guard delta.isFinite, delta != 0, abs(delta) <= 5000 else {
+            showToast("库存调整数值无效（须为 ±5000g 内有限数值），已拒绝")
+            return
+        }
         guard let idx = beanBatches.firstIndex(where: { $0.id == id }) else { return }
         var b = beanBatches[idx]
-        b.remainingGrams = max(0, b.remainingGrams + delta)
+        b.remainingGrams = min(100000.0, max(0, b.remainingGrams + delta))
         beanBatches[idx] = b
         beanLedger.insert(BeanLedgerEntry(batchId: id, batchName: b.name, kind: delta >= 0 ? "ADD" : "CONSUME", deltaGrams: delta, note: note, source: LedgerSource.manualAdjust.rawValue), at: 0)
+        if beanLedger.count > 2000 { beanLedger = Array(beanLedger.prefix(2000)) }
         LocalStore.save(beanBatches, file: "beans.json")
         LocalStore.save(beanLedger, file: "bean_ledger.json")
         showToast("\(b.name) 余量 \(Int(b.remainingGrams))g")

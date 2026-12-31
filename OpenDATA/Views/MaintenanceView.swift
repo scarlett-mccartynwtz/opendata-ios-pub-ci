@@ -84,6 +84,27 @@ struct MaintenanceView: View {
             } message: {
                 Text("请先在冲煮头手柄安装盲碗并加入适量咖啡机清洁粉。本次临时按冲水 \(Int(CleaningProgramLogic.deepDefault.timeS))s / 间歇 \(Int(CleaningProgramLogic.deepDefault.standbyS))s × \(Int(CleaningProgramLogic.deepDefault.count)) 次执行，清洁结束后会自动恢复机身原清洁参数；结束后建议再执行一次日常清水冲洗。")
             }
+            .alert("确认保存并启动自定义清洁？", isPresented: $confirmOverwritePreset) {
+                Button("取消", role: .cancel) { pendingOverwrite = nil }
+                Button("保存并启动") {
+                    if let p = pendingOverwrite {
+                        launchCleaning(kind: "custom", timeS: p.time, standbyS: p.standby, count: p.count, writeFirst: true, label: "自定义清洁")
+                    }
+                    pendingOverwrite = nil
+                }
+            } message: {
+                if let p = pendingOverwrite {
+                    Text("将写入机身清洁参数并立即启动：冲水 \(Int(p.time))s / 间歇 \(Int(p.standby))s × \(p.count) 次。请确认手柄已安装盲碗并加入清洁粉。")
+                } else {
+                    Text("将保存自定义清洁参数并启动，请确认已安装盲碗。")
+                }
+            }
+            .alert("确认清空全部保养记录？", isPresented: $confirmClearLogs) {
+                Button("取消", role: .cancel) {}
+                Button("清空", role: .destructive) { model.clearMaintenanceLogs() }
+            } message: {
+                Text("本地保养历史记录将被清除，此操作不可撤销（不会修改咖啡机机身参数）。")
+            }
         }
     }
 

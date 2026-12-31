@@ -374,7 +374,8 @@ private final class PrinterBLETransport: NSObject, CBCentralManagerDelegate, CBP
                     if p.state != .connected { return false }
                 }
                 p.writeValue(piece, for: c, type: .withoutResponse)
-                if interDelayMs > 0 {
+                // 仅在还有下一片时等待片间间隔（末片不空睡），参数单位为毫秒（ms -> ns 乘 1_000_000）
+                if interDelayMs > 0, end < data.count {
                     try? await Task.sleep(nanoseconds: interDelayMs * 1_000_000)
                 }
             }
@@ -460,7 +461,7 @@ private final class PrinterBLETransport: NSObject, CBCentralManagerDelegate, CBP
     }
 
     func writeRawWait(_ data: Data) async -> Bool {
-        await writeFragmented(data, fragmentSize: max(20, min(maxWritePayload, 128)), interDelayMs: 10_000)
+        await writeFragmented(data, fragmentSize: max(20, min(maxWritePayload, 128)), interDelayMs: 10)
     }
 }
 
@@ -722,8 +723,12 @@ final class PrinterManager: ObservableObject {
             while offset < chunk.count {
                 let end = min(offset + pieceSize, chunk.count)
                 let piece = Data(chunk[offset..<end])
-                _ = await transport.writeFragmented(piece, fragmentSize: pieceSize, interDelayMs: 24_000)
+                // 单片下发后在片间由外层控制 24ms 间隔（修复 24_000ms=24s 放大千倍延时）
+                _ = await transport.writeFragmented(piece, fragmentSize: pieceSize, interDelayMs: 0)
                 offset = end
+                if offset < chunk.count {
+                    try? await Task.sleep(nanoseconds: 24_000_000)
+                }
             }
         }
     }

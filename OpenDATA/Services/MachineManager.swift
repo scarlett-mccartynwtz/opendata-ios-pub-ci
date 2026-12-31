@@ -486,6 +486,23 @@ final class MachineManager: ObservableObject {
                 self.failAllCommands(ModbusProtocolError.deviceNotReady("蓝牙连接已断开"))
                 self.pollTask?.cancel()
                 self.teardownDualLimitTasksOnDisconnect()
+                // 意外断线必须清理瞬态会话状态，否则重连后 litaFreeSessionLive/isFreeModeTransitioning 残留会锁死手滑与停止
+                self.litaFreeSessionLive = false
+                self.isFreeModeTransitioning = false
+                self.preFreeTransitionStatus = .idle
+                self.freeTransitionToken = UUID()
+                self.pendingLiveFreeTarget = nil
+                self.liveFreeTimerTask?.cancel()
+                self.liveFreeTimerTask = nil
+                self.hotWaterDispensing = false
+                self.dataResidualStopLatched = false
+                self.pulseGateActive = false
+                self.litaPulseBusy = false
+                self.litaIdleWatchdog.reset()
+                self.litaSessionIdleStopTicks = 0
+                self.litaIdleFirstShotClockS = nil
+                self.litaIdleClearTicks = 0
+                self.litaReg15BeforeFreeSession = nil
                 self.isConnected = false
                 self.isReady = false
                 self.runStatus = .unknown
@@ -1406,11 +1423,8 @@ final class MachineManager: ObservableObject {
         let resp = try await runModbus(req, expectedFC: 0x03, timeout: timeout, allowRetry: true, label: "参数区 0")
         var water: Bool? = nil
         if let w = try? await readSingleRegister(WDG.waterAlarmRegister, timeout: 0.8) { water = (w == 1) }
-        var c = try ModbusCodec.parseConfig(resp, waterAlarmEnabled: water)
-        if machineModel.isLita {
-            // LITA 冲泡锅炉电源随主机面板且萃取安全由 ensureBrewTemperatureReady 把关；蒸汽锅炉 reg6 按机身实读显示（w[6]==0 为开）。
-            c.brewBoilerEnabled = true
-        }
+        // reg7 冲泡锅炉按机身实读（w[7]==0 为开），LITA 同样尊重面板锅炉开关：关炉时 UI 状态如实显示且拦截冷萃
+        let c = try ModbusCodec.parseConfig(resp, waterAlarmEnabled: water)
         config = c
         return c
     }
@@ -1685,7 +1699,10 @@ final class MachineManager: ObservableObject {
                 let t = try await readTelemetryNow()
                 consecutiveFailures = 0
                 onProgress?(t.brewTempC)
-                if t.brewTempC > 40, t.brewTempC >= Double(targetC) - tol {
+                if t.brewTempC > 105.0 {
+                    throw ModbusProtocolError.deviceNotReady(String(format: "冲泡水温传感器读数异常偏高（%.1f°C > 105°C），已拒绝开萃保护", t.brewTempC))
+                }
+                if t.brewTempC > 40, t.brewTempC <= 105.0, t.brewTempC >= Double(targetC) - tol {
                     if t.brewTempC > Double(targetC) + tol {
                         log(String(format: "当前水温 %.1f°C 高于目标 %d°C，已写入目标设定并直接开萃控温（出水换热自然回落），不再空转等待降温", t.brewTempC, targetC))
                     }
@@ -2796,15 +2813,21 @@ final class MachineManager: ObservableObject {
         let f1 = await readTelemetryFastForStop()
         try? await Task.sleep(nanoseconds: 380_000_000)
         let f2 = await readTelemetryFastForStop()
-        let fcd: Double? = (f1 != nil && f2 != nil) ? (f2!.elapsedSeconds - f1!.elapsedSeconds) : nil
-        let fvd: Double? = (f1 != nil && f2 != nil) ? max(0, f2!.volumeMl - f1!.volumeMl) : nil
-        let finalStill = !LITAStopSelector.isPumpPhysicallyPushing(volumeDeltaMl: fvd, pressureBar: f2?.pressureBar ?? 0)
-        if finalStill || (f1 == nil && f2 == nil) {
+        // 只有两次遥测都成功读到且确认无物理推水，才判定停泵成功；丢包读不到绝不算停稳
+        guard let t1 = f1, let t2 = f2 else {
+            let msgMiss = "LITA 停泵末次复核未能读到有效遥测（蓝牙丢包），无法确认物理停泵，请立即按咖啡机机身停止键确认！"
+            onStopFailureNotice?(msgMiss)
+            throw ModbusProtocolError.deviceNotReady(msgMiss)
+        }
+        let fcd: Double = t2.elapsedSeconds - t1.elapsedSeconds
+        let fvd: Double = max(0, t2.volumeMl - t1.volumeMl)
+        let finalStill = !LITAStopSelector.isPumpPhysicallyPushing(volumeDeltaMl: fvd, pressureBar: t2.pressureBar)
+        if finalStill {
             log("LITA 停泵末次复核无物理推水，判定物理停泵成功")
             litaLastPumpChannel = WDG.coilProfileToggle
             return
         }
-        let msg2 = "LITA 停止后未能确认停泵（末次 cDelta=\(String(describing: fcd)), vDelta=\(String(describing: fvd))），请按咖啡机机身停止键确认！"
+        let msg2 = "LITA 停止后未能确认停泵（末次 cDelta=\(fcd), vDelta=\(fvd)），请按咖啡机机身停止键确认！"
         onStopFailureNotice?(msg2)
         throw ModbusProtocolError.deviceNotReady(msg2)
     }
@@ -3103,7 +3126,7 @@ final class MachineManager: ObservableObject {
 
                 let roundDeadline = Date().addingTimeInterval(4.2)
                 var prevClockRaw: Int? = baseProbe.map { $0.clockRaw } ?? nil
-                var sawUserNonZeroTarget = initialTarget > 0.3
+                var sawUserNonZeroTarget = false // 初始目标只是残留值，绝不算用户推杆/泵活证据
                 var confirmedOK = false
                 var confirmedStatusLabel = "探针"
                 var confirmedPressure = 0.0
@@ -3130,7 +3153,7 @@ final class MachineManager: ObservableObject {
                         confirmedPressure = pr.pressureBar
                         confirmedClockS = pr.clockS
                         let st = pr.status ?? .unknown
-                        if let pc = prevClockRaw, pr.clockRaw < pc - 2 {
+                        if let pc = prevClockRaw, (pr.clockRaw > pc || pr.clockRaw < pc - 2) {
                             sawClockAdvance = true
                         }
                         let clockTicking = (prevClockRaw != nil && pr.clockRaw > prevClockRaw!)
@@ -3138,7 +3161,7 @@ final class MachineManager: ObservableObject {
                         //       3) 压力与水量同增；4) 用户已推非零目标且机身报运行态。
                         if st == .freeVariable || clockTicking ||
                             (pr.pressureBar >= 0.8 && pr.volumeMl > (baseVolume ?? 0) + 2.0) ||
-                            (sawUserNonZeroTarget && (st == .profile || st == .manual)) {
+                            (sawUserNonZeroTarget && (st == .profile || st == .manual) && (pr.pressureBar >= 0.5 || pr.volumeMl > (baseVolume ?? 0) + 1.0)) {
                             confirmedOK = true
                             confirmedStatusLabel = st == .unknown ? "走字/出水" : st.label
                             prevClockRaw = pr.clockRaw
@@ -3149,8 +3172,8 @@ final class MachineManager: ObservableObject {
                     try? await Task.sleep(nanoseconds: 380_000_000)
                 }
 
-                // 宽限期末：只要用户正在推滑杆给了非零目标（用户手滑意图明确），也视为会话已激活，绝不回滚杀泵
-                if confirmedOK || sawUserNonZeroTarget {
+                // 只有机身给出物理运行证据（193 亮/走时递增/压力水量同增）才确认成功；绝不仅因目标非零就假成功跳过回滚
+                if confirmedOK {
                     litaFreeSessionLive = true
                     litaIdleWatchdog.reset()
                     litaSessionIdleStopTicks = 0
