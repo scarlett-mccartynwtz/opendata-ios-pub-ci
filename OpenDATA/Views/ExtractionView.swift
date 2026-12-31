@@ -247,6 +247,7 @@ struct ExtractionRunningView: View {
     /// 切维度/接管重启泵握手期间机身物理上短暂退回 idle 泄压再重启；UI 会话视同连续运行，绝不当作已结束或待机。
     private var benchRunStatus: MachineRunStatus {
         if userStopRequested || stopping { return machine.runStatus }
+        if machine.dataResidualStopLatched && !machine.machineModel.isLita { return .idle }
         // 切维度/接管过渡窗口：机身短暂回 idle 泄压期间保持原运行态呈现，绝不闪回待机
         if machine.isFreeModeTransitioning || dimensionSwitchInFlight || takeoverInFlight {
             return machine.preFreeTransitionStatus != .idle ? machine.preFreeTransitionStatus : .freeVariable
@@ -273,11 +274,18 @@ struct ExtractionRunningView: View {
     }
 
     private var isLiveRunning: Bool {
-        BrewSessionSyncPolicy.isLiveRunning(
+        // 停止未确认但机身仍报运行模式：继续保持运行工作台与实时监控，按钮因 stopUnconfirmed 显示「再点停止」，绝不出现「界面显示已结束但机器仍在转」的撕裂态
+        if stopUnconfirmed && !finished && !stopping {
+            switch machine.runStatus {
+            case .profile, .manual, .freeVariable: return true
+            default: break
+            }
+        }
+        return BrewSessionSyncPolicy.isLiveRunning(
             stopping: stopping, userStopRequested: userStopRequested, stopUnconfirmed: stopUnconfirmed,
             finished: finished, isStarting: false,
             isTransitioning: machine.isFreeModeTransitioning || dimensionSwitchInFlight || takeoverInFlight,
-            isBodyRunning: BrewSessionSyncPolicy.isBodyRunning(runStatus: machine.runStatus, isHostCurveActive: machine.isHostCurveActive) || machine.litaFreeSessionLive,
+            isBodyRunning: (BrewSessionSyncPolicy.isBodyRunning(runStatus: machine.runStatus, isHostCurveActive: machine.isHostCurveActive) && !(machine.dataResidualStopLatched && !machine.machineModel.isLita)) || machine.litaFreeSessionLive,
             bodyIdleTicks: bodyIdleTicks,
             sawRunningOrLocked: sawRunning || freeSessionLocked,
             startupElapsedS: launchedAt.map { Date().timeIntervalSince($0) }
@@ -2454,7 +2462,7 @@ struct ExtractionRunningView: View {
 
     private func stopBrewNow() {
         // 防 UI 假死：仅当上一次点击停止不足 2.5s 时才视为重复防抖；超 2.5s 未完成则立即重新触发停止打断旧任务
-        if stopping, let t0 = lastStopTapAt, Date().timeIntervalSince(t0) < 2.5 {
+        if stopping, let t0 = lastStopTapAt, Date().timeIntervalSince(t0) < 1.2 {
             return
         }
         lastStopTapAt = Date()
@@ -2474,14 +2482,17 @@ struct ExtractionRunningView: View {
             try? await Task.sleep(nanoseconds: 3_500_000_000)
             if stopAttemptSeq == mySeq && stopping {
                 stopping = false
+                userStopRequested = false
                 stopUnconfirmed = true
             }
         }
         Task { @MainActor in
             do {
                 try await machine.stopBrewing()
+                guard stopAttemptSeq == mySeq else { return }
                 model.finalizeLiveTrackerSessionNow()
                 stopping = false
+                userStopRequested = false
                 stopUnconfirmed = false
                 freeSessionLocked = false
                 sessionWasFreeHand = false
@@ -2514,10 +2525,15 @@ struct ExtractionRunningView: View {
                     }
                 }
             } catch {
-                // 停止未确认：保持非运行态并给出明确的「再点停止」红色入口，绝不复活运行态也不往 readoutsRow 插红字顶卡片
+                // 被新一轮停止取代或已取消的旧任务静默忽略，绝不覆盖当前新停止任务的 UI 状态
+                if error is CancellationError { return }
+                if case ModbusProtocolError.cancelled = error { return }
+                guard stopAttemptSeq == mySeq else { return }
+                // 停止未确认：清掉 userStopRequested 隐藏锁（让机身监控继续追踪），保留「再点停止」红色入口并立刻可点
                 stopping = false
+                userStopRequested = false
                 stopUnconfirmed = true
-                model.showToast("停泵指令未确认完成：\(error.localizedDescription)。请立即再点一次停止，或按咖啡机机身停止键！")
+                model.showToast("停泵未确认：\(error.localizedDescription)")
             }
         }
     }
