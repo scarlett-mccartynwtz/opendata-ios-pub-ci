@@ -656,7 +656,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本").font(.subheadline)
                         Spacer()
-                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.12.1") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "69")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
+                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.12.2") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "70")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
                     }
                     Text("本 App 基于 OpenHOYI（GPL-2.0-only）的界面、图标、表盘、提示词与工具/权限架构移植并适配温豆季 DATA-S，非 OpenHOYI 或温豆季官方出品。协议实现参考公开开源社区资料，尚未经你的真机全面回归，请先使用演示模式和小粉量测试。")
                         .font(.caption2).foregroundStyle(Theme.muted)

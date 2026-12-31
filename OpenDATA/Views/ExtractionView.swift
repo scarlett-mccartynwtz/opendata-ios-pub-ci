@@ -208,8 +208,6 @@ struct ExtractionRunningView: View {
     @State private var showReferenceOverlay = false
 
     @AppStorage("opendata.extraction.freehandMode") private var freehandModePref = false
-    @State private var fhAutoStop = false
-    @State private var fhTargetWeight: Double = 36.0
     @State private var fhSwitchMode: StagePriority = .pressure
     @State private var pendingSwitchTargetMode: StagePriority? = nil
     @State private var pendingSwitchTarget: Double = 0
@@ -1575,12 +1573,13 @@ struct ExtractionRunningView: View {
             effectiveErrorCode: machine.effectiveErrorCode,
             brewBoilerEnabled: machine.config.brewBoilerEnabled || machine.isMockMode,
             isTransitioning: machine.isFreeModeTransitioning,
-            autoStopEnabled: model.freeAutoStopEnabled,
-            hasFreshScale: hasFreshScaleSignal
+            autoStopEnabled: false,
+            hasFreshScale: true
         )
     }
 
     private var freeHandStartBlocker: String? {
+        // 自动停已默认开启：秤未连接/瞬时读数不新鲜时不阻断开泵（自停守护在秤数据可用时自动生效）
         FreehandLiveLogic.startBlockerReason(
             isConnected: machine.isConnected || machine.isMockMode,
             isMockMode: machine.isMockMode,
@@ -1589,8 +1588,8 @@ struct ExtractionRunningView: View {
             effectiveErrorCode: machine.effectiveErrorCode,
             brewBoilerEnabled: machine.config.brewBoilerEnabled || machine.isMockMode,
             pressureBar: machine.telemetry.pressureBar,
-            autoStopEnabled: fhAutoStop,
-            hasFreshScale: hasFreshScaleSignal
+            autoStopEnabled: false,
+            hasFreshScale: true
         )
     }
 
@@ -1968,13 +1967,12 @@ struct ExtractionRunningView: View {
             HStack(spacing: 8) {
                 Button {
                     if model.freeAutoStopEnabled {
-                        model.freeAutoStopEnabled = false
+                        model.setFreeAutoStopEnabledByUser(false)
                     } else {
-                        if !hasFreshScaleSignal {
-                            model.showToast("未检测到新鲜电子秤读数，请先连接电子秤再开启自动停萃")
-                            return
+                        model.setFreeAutoStopEnabledByUser(true)
+                        if !model.scale.isConnected {
+                            model.showToast("已开启到液重自动停，连接电子秤后自动生效")
                         }
-                        model.freeAutoStopEnabled = true
                     }
                 } label: {
                     HStack(spacing: 4) {
@@ -2254,8 +2252,7 @@ struct ExtractionRunningView: View {
         let initTarget: Double = 0.0
         Task { @MainActor in
             do {
-                model.freeAutoStopEnabled = fhAutoStop
-                model.freeAutoStopWeightG = fhTargetWeight
+                // 开关与目标克重直接以 AppModel（手滑卡勾选值）为唯一事实源，启动绝不用残留副本覆盖
                 await model.prepareScaleZeroBeforeBrew()
                 model.prepareFreshLiveCurveForNextBrew()
                 try await machine.switchOrTakeOverToFreeSession(mode: mode, target: initTarget, userMaxPressureBar: model.settings.maxAutoPressure)
@@ -2298,7 +2295,7 @@ struct ExtractionRunningView: View {
             effectiveErrorCode: machine.effectiveErrorCode,
             brewBoilerEnabled: machine.config.brewBoilerEnabled || machine.isMockMode,
             pressureBar: machine.telemetry.pressureBar,
-            autoStopEnabled: model.freeAutoStopEnabled, hasFreshScale: hasFreshScaleSignal
+            autoStopEnabled: false, hasFreshScale: true
         ) {
             fhDragValue = nil
             model.showToast(blocker)
@@ -2313,9 +2310,7 @@ struct ExtractionRunningView: View {
         freeSessionLocked = true
         sessionWasFreeHand = true
         fhSwitchMode = mode
-        // 同步到量自动停参数副本，但不改用户在手滑卡上的开关选择
-        fhAutoStop = model.freeAutoStopEnabled
-        fhTargetWeight = model.freeAutoStopWeightG
+        // 开关与目标克重由 AppModel 统一维护，启动不再覆盖用户勾选
         isStarting = true
         startAbortedNoBrew = false
         startError = nil
@@ -3111,7 +3106,7 @@ struct ManualControlSheet: View {
                         isConnected: machine.isConnected || machine.isMockMode, isMockMode: machine.isMockMode,
                         isReady: machine.isReady || machine.isMockMode, status: machine.runStatus,
                         effectiveErrorCode: machine.effectiveErrorCode, brewBoilerEnabled: machine.config.brewBoilerEnabled || machine.isMockMode,
-                        isTransitioning: machine.isFreeModeTransitioning, autoStopEnabled: model.freeAutoStopEnabled,
+                        isTransitioning: machine.isFreeModeTransitioning, autoStopEnabled: false,
                         hasFreshScale: model.currentScaleSnapshot().hasFresh
                     )
                     if let blocker {

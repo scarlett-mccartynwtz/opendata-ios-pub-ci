@@ -57,4 +57,25 @@ final class FreehandLiveTests: XCTestCase {
                                                              status: .idle, effectiveErrorCode: 2, brewBoilerEnabled: true,
                                                              pressureBar: 0, autoStopEnabled: false, hasFreshScale: true))
     }
+
+    func testAutoStopLatchReset() {
+        // Still brewing same cup, weight above target -> stays latched (no repeated stop)
+        XCTAssertFalse(FreehandLiveLogic.shouldResetAutoStopLatch(
+            latched: true, inPumpState: true, idleTicks: 0, idleTicksNeeded: 10, hasFreshScale: true, netWeightG: 36.5))
+        // Non-pump briefly below threshold -> stays latched (no restart flicker retrigger)
+        XCTAssertFalse(FreehandLiveLogic.shouldResetAutoStopLatch(
+            latched: true, inPumpState: false, idleTicks: 5, idleTicksNeeded: 10, hasFreshScale: true, netWeightG: 36.5))
+        // Non-pump reaches threshold -> resets for next cup without turning off user switch
+        XCTAssertTrue(FreehandLiveLogic.shouldResetAutoStopLatch(
+            latched: true, inPumpState: false, idleTicks: 10, idleTicksNeeded: 10, hasFreshScale: true, netWeightG: 36.5))
+        // Pause-to-zero inside free session then tare/cup-change (weight drops < 3g) -> resets
+        XCTAssertTrue(FreehandLiveLogic.shouldResetAutoStopLatch(
+            latched: true, inPumpState: true, idleTicks: 0, idleTicksNeeded: 10, hasFreshScale: true, netWeightG: 0.4))
+        // Stale scale reading at < 3g must NOT unlock via weight rule while still in pump state
+        XCTAssertFalse(FreehandLiveLogic.shouldResetAutoStopLatch(
+            latched: true, inPumpState: true, idleTicks: 0, idleTicksNeeded: 10, hasFreshScale: false, netWeightG: 0.0))
+        // Unlatched always false
+        XCTAssertFalse(FreehandLiveLogic.shouldResetAutoStopLatch(
+            latched: false, inPumpState: false, idleTicks: 50, idleTicksNeeded: 10, hasFreshScale: true, netWeightG: 0.0))
+    }
 }

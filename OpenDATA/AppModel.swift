@@ -85,8 +85,20 @@ final class AppModel: ObservableObject {
     private var trackerLastRawVolumeMl = 0.0
     private var trackerHadFreeHand = false
     private var trackerLastFreeMode: StagePriority = .pressure
-    @Published var freeAutoStopEnabled = false
-    @Published var freeAutoStopWeightG: Double = 36.0
+    /// 到液重自动停：默认勾选开启；用户手动关闭仅在本次秤连接期间保持，重新连秤恢复默认开启
+    @Published var freeAutoStopEnabled = true
+    @Published var freeAutoStopWeightG: Double = (UserDefaults.standard.object(forKey: "free_auto_stop_target_g") as? Double) ?? 36.0 {
+        didSet { UserDefaults.standard.set(freeAutoStopWeightG, forKey: "free_auto_stop_target_g") }
+    }
+    private var autoStopGuardLatched = false
+    private var autoStopGuardIdleTicks = 0
+    private var autoStopGuardZeroWeightG = 0.0
+    private var autoStopGuardZeroValid = false
+    private var autoStopScaleConnectedPrev = false
+    private var autoStopUserDisabledInScaleSession = false
+    private var autoStopScaleDisconnectedTicks = 0
+    private var autoStopScaleLossTicks = 0
+    private var autoStopLastLossToastAt = Date.distantPast
     // AutoFlush（萃取后自动冲水降温）与常亮状态
     @Published var autoFlushCountdownRemaining: Int? = nil
     private var autoFlushDeadline: Date? = nil
@@ -518,7 +530,7 @@ final class AppModel: ObservableObject {
         return t.weightG
     }
 
-    /// 统一电子秤快照：直连秤优先（查新鲜度 1.5s），否则机身桥接秤（需真实在线且遥测新鲜），与闭环判定一致。
+    /// 统一电子秤快照：直连秤优先（查新鲜度 3.0s，兼容低推送频率/静置降频秤），否则机身桥接秤（需真实在线且遥测新鲜）。
     func currentScaleSnapshot() -> (hasFresh: Bool, age: Double, weight: Double, canTare: Bool) {
         let hasBridge = !scale.isConnected && (isBridgeScalePresent() || machine.isMockMode)
         return currentScaleSnapshot(bridgePresent: hasBridge)
@@ -527,13 +539,13 @@ final class AppModel: ObservableObject {
     private func currentScaleSnapshot(bridgePresent: Bool) -> (hasFresh: Bool, age: Double, weight: Double, canTare: Bool) {
         if scale.isConnected {
             let age = scale.sampleAgeSeconds
-            let fresh = age.isFinite && age >= 0 && age <= 1.5
+            let fresh = age.isFinite && age >= 0 && age <= 3.0
             return (fresh, age, scale.weightG, true)
         }
         if bridgePresent {
             let m = machine
             let age = m.telemetryAgeSeconds
-            let fresh = m.isConnected && age.isFinite && age >= 0 && age <= 1.5
+            let fresh = m.isConnected && age.isFinite && age >= 0 && age <= 3.0
             return (fresh, age, rawBridgeWeightG(), false)
         }
         return (false, 999, 0, false)
@@ -643,6 +655,8 @@ final class AppModel: ObservableObject {
         let delta = newOffset - brewDisplayScaleOffsetG
         brewDisplayScaleOffsetG = newOffset
         scaleZeroPresetAt = Date()
+        autoStopGuardZeroWeightG = newOffset
+        autoStopGuardZeroValid = true
         guard trackerActive else { return }
         trackerBaselineWeight = newOffset
         trackerSamples = trackerSamples.map { s in
@@ -800,6 +814,85 @@ final class AppModel: ObservableObject {
             brewDisplayScaleOffsetG = rawNow
         }
         scaleZeroPresetAt = Date()
+        autoStopGuardZeroWeightG = brewDisplayScaleOffsetG
+        autoStopGuardZeroValid = true
+    }
+
+    /// UI 手动切换「到液重自动停」：手动关闭仅在本次秤连接期间记住，秤断开后重连自动恢复默认开启
+    func setFreeAutoStopEnabledByUser(_ on: Bool) {
+        freeAutoStopEnabled = on
+        autoStopUserDisabledInScaleSession = !on
+    }
+
+    /// 独立到液重自动停守护（每 200ms 全局 tick 最前部执行，不受 trackerActive / clPhase / session 重建提前 return 影响）：
+    /// - 开关默认开启；连秤上升沿自动恢复默认勾选（本轮手动关过则不强行改回）；触发停泵不关闭开关；
+    /// - 用独立锁存防同一次出水重复停泵，停稳 ≥2s 或去皮/换杯净重 < 3g 自动解锁供下一杯；
+    /// - 秤短暂不新鲜只跳过当帧按重并限频提醒，绝不悄悄把开关关掉；独立净重零点不随 tracker 会话重建而漂移。
+    private func tickAutoStopGuard(now: Date) {
+        let hasBridge = !scale.isConnected && (isBridgeScalePresent() || machine.isMockMode)
+        let snap = currentScaleSnapshot(bridgePresent: hasBridge)
+        let scaleConnectedNow = scale.isConnected || (hasBridge && machine.isConnected)
+
+        if scaleConnectedNow {
+            autoStopScaleDisconnectedTicks = 0
+            if !autoStopScaleConnectedPrev {
+                autoStopScaleConnectedPrev = true
+                if !autoStopUserDisabledInScaleSession && !freeAutoStopEnabled {
+                    freeAutoStopEnabled = true
+                }
+            }
+        } else {
+            autoStopScaleDisconnectedTicks += 1
+            if autoStopScaleDisconnectedTicks >= 15 {
+                autoStopScaleConnectedPrev = false
+                autoStopUserDisabledInScaleSession = false
+            }
+        }
+
+        guard (machine.isConnected || machine.isMockMode), machine.isReady || machine.isMockMode else { return }
+        let mStatus = machine.runStatus
+        let inPumpNow = mStatus == .freeVariable || mStatus == .profile || mStatus == .manual || machine.isFreeModeTransitioning || machine.litaFreeSessionLive
+        autoStopGuardIdleTicks = inPumpNow ? 0 : (autoStopGuardIdleTicks + 1)
+
+        if FreehandLiveLogic.shouldResetAutoStopLatch(
+            latched: autoStopGuardLatched, inPumpState: inPumpNow, idleTicks: autoStopGuardIdleTicks,
+            idleTicksNeeded: 10, hasFreshScale: snap.hasFresh,
+            netWeightG: max(0, snap.weight - autoStopGuardZeroWeightG)) {
+            autoStopGuardLatched = false
+        }
+
+        if inPumpNow {
+            if !autoStopGuardZeroValid && snap.hasFresh {
+                autoStopGuardZeroWeightG = Date().timeIntervalSince(scaleZeroPresetAt) <= 10.0 ? brewDisplayScaleOffsetG : snap.weight
+                autoStopGuardZeroValid = true
+            }
+        } else {
+            autoStopGuardZeroValid = false
+        }
+
+        guard !isPerformingAutoFlush else { return }
+        // 手滑/自由会话/无托管手动定压出水均纳入到液重自停保护；切维度过渡期泵仍在出水，同样不豁免保护
+        let isFreehandLikeRun = mStatus == .freeVariable || machine.litaFreeSessionLive ||
+            (mStatus == .manual && machine.activeHostProfile == nil && !machine.isHostCurveActive)
+        guard isFreehandLikeRun, !pourOverRunner.isRunning, freeAutoStopEnabled, !autoStopGuardLatched else { return }
+
+        if !snap.hasFresh {
+            autoStopScaleLossTicks += 1
+            if autoStopScaleLossTicks >= 25, now.timeIntervalSince(autoStopLastLossToastAt) >= 20 {
+                autoStopLastLossToastAt = now
+                showToast("电子秤读数中断超 5 秒，自动停萃暂未触发（开关保持开启，恢复读数后自动继续保护），请留意杯量")
+            }
+            return
+        }
+        autoStopScaleLossTicks = 0
+        let netW = max(0, snap.weight - autoStopGuardZeroWeightG)
+        let adv = effectiveWeightLeadG()
+        if netW > 3.0 && WeightTargetLead.isReached(netWeightG: netW, targetG: freeAutoStopWeightG, preDripG: 0, advanceG: adv) {
+            autoStopGuardLatched = true
+            let targetStr = String(format: "%.0f", freeAutoStopWeightG)
+            let wStr = String(format: "%.1f", netW)
+            requestSafetyAutoStop(reason: "已达目标液重 \(targetStr)g（净液重 \(wStr)g 提前触发，含停泵延迟补偿），已自动停泵（自动停保持开启）")
+        }
     }
 
     private func currentCupScaleWeight() -> Double {
@@ -825,6 +918,7 @@ final class AppModel: ObservableObject {
         }
 
         tickAutoFlushStateMachine()
+        tickAutoStopGuard(now: Date())
 
         guard !isPerformingAutoFlush else {
             trackerActive = false
@@ -982,28 +1076,7 @@ final class AppModel: ObservableObject {
         liveTrackerStartDate = trackerStart
         trackerPeakP = max(trackerPeakP, t.pressureBar)
 
-        // 手滑到液重自动停萃（严格校验新鲜秤；秤掉线自动关闭开关防静默失效）
-        if (mStatus == .freeVariable || machine.litaFreeSessionLive) && !machine.isHostCurveActive && !machine.isFreeModeTransitioning && freeAutoStopEnabled {
-            if !scaleSnap.hasFresh {
-                trackerScaleLossTicks += 1
-                if trackerScaleLossTicks >= 12 {
-                    freeAutoStopEnabled = false
-                    trackerScaleLossTicks = 0
-                    showToast("电子秤数据中断，自动停萃已自动关闭，请手动控制或按机身键停萃")
-                }
-            } else {
-                trackerScaleLossTicks = 0
-                let adv = effectiveWeightLeadG()
-                if WeightTargetLead.isReached(netWeightG: w, targetG: freeAutoStopWeightG, preDripG: 0, advanceG: adv) {
-                    freeAutoStopEnabled = false
-                    let targetStr = String(format: "%.0f", freeAutoStopWeightG)
-                    let wStr = String(format: "%.1f", w)
-                    requestSafetyAutoStop(reason: "已达目标液重 \(targetStr)g（净液重 \(wStr)g 提前触发，含停泵延迟补偿），已自动停泵")
-                }
-            }
-        } else if mStatus != .freeVariable && !machine.litaFreeSessionLive {
-            trackerScaleLossTicks = 0
-        }
+        // 手滑到液重自动停萃已上移至 tickAutoStopGuard 独立守护（开关默认开启、触发后不关闭、秤短断不关开关）。
 
         // 分段曲线 App 侧保护（原生曲线 + 托管限幅曲线同享）：有秤按重双保险；无新鲜秤用泵水量上限保险丝防超萃
         // 注：LITA 自由手滑若状态线圈报 .profile，litaFreeSessionLive 为 true 时不套用旧曲线的墙钟/液重停止，而由手滑开关与机身安全控制。

@@ -51,6 +51,18 @@ public enum FreehandLiveLogic {
         enabled && targetWeightG > 0 && netWeightG.isFinite && netWeightG >= targetWeightG
     }
 
+    /// 到液重自动停触发锁存复位判定（开关本身保持用户开启状态，仅用锁存防同一次出水重复触发）：
+    /// 1) 机器退出出水态持续达到 idleTicksNeeded 拍 → 本杯结束，解锁供下一杯使用；
+    /// 2) 出水态内净液重因换杯去皮/手动去皮回落到 < 3g → 解锁供新一杯/下一段重萃使用。
+    public static func shouldResetAutoStopLatch(latched: Bool, inPumpState: Bool, idleTicks: Int,
+                                               idleTicksNeeded: Int = 10, hasFreshScale: Bool,
+                                               netWeightG: Double) -> Bool {
+        guard latched else { return false }
+        if !inPumpState && idleTicks >= idleTicksNeeded { return true }
+        if hasFreshScale && netWeightG < 3.0 { return true }
+        return false
+    }
+
     /// 自由手滑启动专用安全门禁（区别于机身曲线 SafetyGate：不强制电子秤，仅在自动液重停萃开启时要求秤）
     public static func startBlockerReason(isConnected: Bool, isMockMode: Bool, isReady: Bool,
                                           status: MachineRunStatus, effectiveErrorCode: Int,
