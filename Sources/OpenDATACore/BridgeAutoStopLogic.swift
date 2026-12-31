@@ -83,9 +83,17 @@ public final class AutoStopWeightIntegrator: @unchecked Sendable {
                 start = nowS
             }
             // 非泵态短窗口（<8s，覆盖开萃确认窗、手滑切维度停泵重启 2~4s 间隙）绝不清零、绝不吞已萃液重：
-            // 只把 lastRawG 对齐到最新真实秤读数并推进锚点，恢复出水后从当前真实克重继续累加。
+            // 保持 baseAccumG + (raw - baseRawG) 不变量：首次或每拍把当前净重结算进 baseAccumG 并将 baseRawG 同步到当前读数，
+            // 既不把首次进入时的皮重（如空杯 20g）误算成液重，也不在切维度间隙丢液重。
             if nowS - start < 8.0 {
                 if hasFreshScale && rawScaleG.isFinite {
+                    if let last = lastRawG {
+                        let oldNet = baseAccumG + (last - baseRawG)
+                        baseAccumG = max(0.0, oldNet + (rawScaleG - last))
+                    } else {
+                        baseAccumG = 0.0
+                    }
+                    baseRawG = rawScaleG
                     lastRawG = rawScaleG
                 }
                 lastSampleAtS = nowS; pendingJumpRawG = nil; lastCommitAtS = nowS
