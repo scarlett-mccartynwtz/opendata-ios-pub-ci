@@ -138,7 +138,10 @@ public final class AutoStopWeightIntegrator: @unchecked Sendable {
         // 而旧版 dt 恒为 0.2s（门限死卡 4g），把这些真实出液误判为尖刺并在下一拍平移基线永久抹掉，导致净重永远涨不到自停目标。
         let sinceCommit = max(0.2, min(3.0, nowS - (lastCommitAtS ?? (nowS - dt))))
         let delta = rawScaleG - last
-        let maxDeltaG = max(5.0, sinceCommit * 9.0 + 1.5)
+        // 秤读数未变化（慢推间隔内的 App 重复轮询帧）：不刷新时间窗基准、不动 pending，直接返回当前净重
+        if abs(delta) < 1e-9 { lastSampleAtS = nowS; return netAtLast }
+        // 正常下限 12g 覆盖开萃确认前已萃首段液重与 BLE 慢推单帧增量；放杯子/重物（百克级突跳）仍进 pending 次拍平移吸收
+        let maxDeltaG = max(12.0, sinceCommit * 9.0 + 2.0)
 
         lastSampleAtS = nowS
 
