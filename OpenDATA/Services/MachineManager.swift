@@ -2989,7 +2989,7 @@ final class MachineManager: ObservableObject {
     /// OFF 帧 dataStopEpoch=0（不过期）且失败后直写原始 FC05 补释放，杜绝 150 线圈卡在「按住不放」。
     private func pulseDataStopCoil(_ coil: Int, expectedEpoch: Int) async throws -> Bool {
         guard isConnected, !isMockMode else { throw ModbusProtocolError.deviceNotReady("机器未连接") }
-        let work = Task { @MainActor () -> Bool in
+        let work: Task<Bool, Error> = Task { @MainActor in
             // 点动互斥锁等待（自带 0.9s 上限，不无限等）
             let lockDeadline = Date().addingTimeInterval(0.9)
             while litaPulseBusy && Date() < lockDeadline {
