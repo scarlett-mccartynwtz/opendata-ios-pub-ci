@@ -694,6 +694,10 @@ struct SettingsView: View {
                 loadCurrentProviderKey()
                 handleAIScrollRequest(proxy: proxy)
             }
+            .onChange(of: machine.integrationFlags) { flags in
+                scaleBridgeOn = (flags & 0x04) != 0
+                grinderBridgeOn = (flags & 0x01) != 0
+            }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("opendata.openAISettings"))) { _ in
                 loadCurrentProviderKey()
                 handleAIScrollRequest(proxy: proxy)

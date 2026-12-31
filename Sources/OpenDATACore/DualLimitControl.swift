@@ -169,7 +169,8 @@ public struct DualLimitController: Equatable {
         let lim = limitTarget.isFinite ? max(0, limitTarget) : 0
 
         if mt <= 0.2 {
-            // 用户主动把滑块推到 0（浸泡/关泵段）：正常输出 0
+            // 用户主动把滑块推到 0（浸泡/关泵段）：正常输出 0，并重置启动沿
+            startedOnce = false
             capValue = 0
             prevCmd = 0
             return 0

@@ -2884,7 +2884,7 @@ struct DoseTuneSheet: View {
                         .font(.caption).foregroundColor(.secondary)
                 }
                 Section("本次萃取目标与水温") {
-                    Stepper(value: $waterMl, in: 20...200, step: 2) {
+                    Stepper(value: $waterMl, in: 20...250, step: 2) {
                         HStack { Text("目标泵水量"); Spacer(); Text("\(Int(waterMl)) mL").monospacedDigit() }
                     }
                     Stepper(value: $tempC, in: 85...100, step: 1) {
@@ -3140,6 +3140,8 @@ struct ManualControlSheet: View {
                         model.showToast("\(machine.machineModel.displayName) 为单泵机型，仅支持变压")
                         return
                     }
+                    // 回写到机身当前维度（不支持提示回退或切换失败回滚）时直接退出，避免 onChange 自触发二次切换
+                    if m == machine.freeSessionMode { return }
                     freeTarget = machine.isFreeSessionInteractive ? (m == .pressure ? max(0.0, machine.telemetry.pressureBar) : max(0.0, model.currentDisplayFlowMlS())) : 0.0
                     guard machine.isFreeSessionInteractive else { return }
                     let blocker = FreehandLiveLogic.switchBlockerReason(

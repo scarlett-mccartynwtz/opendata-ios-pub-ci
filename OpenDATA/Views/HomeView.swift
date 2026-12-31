@@ -16,8 +16,10 @@ struct HomeView: View {
     @State private var freeVarMode: StagePriority = .pressure
     @AppStorage("opendata.home.viewMode") private var homeViewMode = "machine"
     @State private var brewPendingTarget: Int? = nil
+    @State private var brewStepAnchor: Int? = nil
     @State private var brewStepRunning: Bool = false
     @State private var steamPendingTarget: Int? = nil
+    @State private var steamStepAnchor: Int? = nil
     @State private var steamStepRunning: Bool = false
 
     private var hasMachine: Bool { machine.isConnected || machine.isMockMode }
@@ -477,12 +479,14 @@ struct HomeView: View {
     // 连续快点 ＋/－ 目标累加 + 乐观即时显示 + 串行下发：避免 runAsyncAction 的 isActionBusy 丢弃连点，
     // 也不会用尚未回读的旧 config 反复算出同一个目标温度。
     private func stepBrewTemp(delta: Int) {
-        let base = brewPendingTarget ?? machine.config.brewTempTarget
-        brewPendingTarget = min(max(base + delta, 85), 100)
+        let base = brewPendingTarget ?? brewStepAnchor ?? machine.config.brewTempTarget
+        let nextTarget = min(max(base + delta, 85), 100)
+        brewStepAnchor = nextTarget
+        brewPendingTarget = nextTarget
         guard !brewStepRunning else { return }
         brewStepRunning = true
         Task { @MainActor in
-            defer { brewStepRunning = false }
+            defer { brewStepAnchor = nil; brewStepRunning = false }
             while let next = brewPendingTarget {
                 brewPendingTarget = nil
                 do {
@@ -497,12 +501,14 @@ struct HomeView: View {
     }
 
     private func stepSteamTemp(delta: Int) {
-        let base = steamPendingTarget ?? machine.config.steamTempTarget
-        steamPendingTarget = min(max(base + delta, 105), 140)
+        let base = steamPendingTarget ?? steamStepAnchor ?? machine.config.steamTempTarget
+        let nextTarget = min(max(base + delta, 105), 140)
+        steamStepAnchor = nextTarget
+        steamPendingTarget = nextTarget
         guard !steamStepRunning else { return }
         steamStepRunning = true
         Task { @MainActor in
-            defer { steamStepRunning = false }
+            defer { steamStepAnchor = nil; steamStepRunning = false }
             while let next = steamPendingTarget {
                 steamPendingTarget = nil
                 do {

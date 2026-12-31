@@ -216,7 +216,7 @@ private struct PourOverSEQContentView: View {
                     }
 
                     ForEach(steps.indices, id: \.self) { idx in
-                        stepEditorRow(idx: idx)
+                        if idx < steps.count { stepEditorRow(idx: idx) }
                     }
 
                     Button {
@@ -384,7 +384,7 @@ private struct PourOverSEQContentView: View {
 
             HStack {
                 Text("水量").font(.system(size: 12)).foregroundColor(Theme.muted).frame(width: 34, alignment: .leading)
-                Stepper(value: bindingVolume(idx), in: 20...300, step: 5) {
+                Stepper(value: bindingVolume(idx), in: 2...800, step: 5) {
                     Text("\(step.volumeMl) ml").font(.system(size: 13, weight: .semibold).monospacedDigit())
                 }
             }
@@ -495,21 +495,22 @@ private struct PourOverSEQContentView: View {
     // MARK: - 状态绑定辅助
 
     private func bindingVolume(_ idx: Int) -> Binding<Double> {
-        Binding(get: { Double(steps[idx].volumeMl) },
-                set: { steps[idx].volumeMl = Int($0.rounded()) })
+        Binding(get: { steps.indices.contains(idx) ? Double(steps[idx].volumeMl) : 0 },
+                set: { v in guard steps.indices.contains(idx) else { return }; steps[idx].volumeMl = Int(v.rounded()) })
     }
     private func bindingTemp(_ idx: Int) -> Binding<Double> {
-        Binding(get: { Double(steps[idx].temperatureC) },
-                set: { steps[idx].temperatureC = Int($0.rounded()) })
+        Binding(get: { steps.indices.contains(idx) ? Double(steps[idx].temperatureC) : 90 },
+                set: { v in guard steps.indices.contains(idx) else { return }; steps[idx].temperatureC = Int(v.rounded()) })
     }
     private func bindingFlow(_ idx: Int) -> Binding<Double> {
-        Binding(get: { steps[idx].flowMlS },
-                set: { steps[idx].flowMlS = $0 })
+        Binding(get: { steps.indices.contains(idx) ? steps[idx].flowMlS : 0 },
+                set: { v in guard steps.indices.contains(idx) else { return }; steps[idx].flowMlS = v })
     }
     private func bindingRest(_ idx: Int) -> Binding<Double> {
-        Binding(get: { Double(steps[idx].restAfterSeconds) },
-                set: {
-                    let v = Int($0.rounded())
+        Binding(get: { steps.indices.contains(idx) ? Double(steps[idx].restAfterSeconds) : 0 },
+                set: { raw in
+                    guard steps.indices.contains(idx) else { return }
+                    let v = Int(raw.rounded())
                     steps[idx].restAfterSeconds = (v == 0) ? 0 : max(PourOverSEQLogic.minSettleSeconds, v)
                 })
     }
@@ -607,7 +608,7 @@ private struct PourOverSEQContentView: View {
                 if let dg = imported.doseG, dg >= 5, dg <= 40 {
                     doseG = dg
                 }
-                mode = "machine" // 导入 xBloom 机器配方默认在机器自动模式下冲煮
+                mode = (model.machine.supportsLiveFreeSession && model.machine.capabilities.supportsFlowControl) ? "machine" : "guide" // 双泵支持变流手滑才默认机器 SEQ，否则回退引导模式
                 importNotices = imported.notices
                 model.saveUserProfile(imported.profile, select: false)
                 savedToast = "已导入并保存「\(imported.profile.name)」到曲线库 ✓"

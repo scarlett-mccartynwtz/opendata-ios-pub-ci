@@ -626,7 +626,8 @@ struct CurveDetailView: View {
                 Text("\(machine.machineModel.displayName) 仅支持一条曲线绑定到机身冲煮按键（出厂默认 Constant Pressure）。绑定后按机身物理键即可离线启动该曲线。\(machine.capabilities.supportsFlowControl ? "" : "当前单泵机型不支持绑定流量优先曲线。")")
             }
             .onAppear {
-                if p.stages.contains(where: { $0.priority == .pressure }) { previewFocus = .pressure } else { previewFocus = .flow }
+                if !machine.capabilities.supportsFlowControl { previewFocus = .pressure }
+                else if p.stages.contains(where: { $0.priority == .pressure }) { previewFocus = .pressure } else { previewFocus = .flow }
             }
         }
         .navigationBarTitleDisplayMode(.inline)

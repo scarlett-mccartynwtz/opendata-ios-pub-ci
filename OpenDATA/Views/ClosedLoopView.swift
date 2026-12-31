@@ -53,7 +53,7 @@ private struct ClosedLoopBody: View {
                     }
                     if cl.bean.process == .other { TextField("自定义处理法", text: $cl.bean.customProcess).textFieldStyle(.roundedBorder) }
                     HStack {
-                        Stepper("粉量 \(Int(cl.bean.doseG))g", value: $cl.bean.doseG, in: 12...24, step: 0.5)
+                        Stepper("粉量 " + String(format: "%.1f", cl.bean.doseG) + "g", value: $cl.bean.doseG, in: 12...24, step: 0.5)
                     }
                     Stepper("目标液重 \(Int(cl.bean.targetYieldG))g", value: $cl.bean.targetYieldG, in: 20...60, step: 1)
                     TextField("目标口感（如：甜感突出、低酸均衡）", text: $cl.bean.styleGoal).textFieldStyle(.roundedBorder)
