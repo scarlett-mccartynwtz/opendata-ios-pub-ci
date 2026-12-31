@@ -11,8 +11,8 @@ func machineModelPickerOptions(_ current: WendougeeMachineModel) -> [WendougeeMa
 
 /// 三机型直选按钮（不再用下拉 Picker 藏住 L 系机型）：两个 L 机型与 DATA-S 同屏直接可见可点
 struct ModelDirectSelectButtons: View {
-    @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var machine: MachineManager
+    let machine: MachineManager
+    let onToast: (String) -> Void
     @Environment(\.colorScheme) private var scheme
 
     private func subLabel(_ m: WendougeeMachineModel) -> String {
@@ -36,7 +36,7 @@ struct ModelDirectSelectButtons: View {
                     let sel = machine.machineModel == m
                     Button {
                         machine.setActiveModelForCurrent(m)
-                        model.showToast("当前机型已设为 \(m.pickerLabel)")
+                        onToast("当前机型已设为 \(m.pickerLabel)")
                     } label: {
                         VStack(spacing: 3) {
                             Text(m.displayName)
@@ -144,7 +144,7 @@ struct SettingsView: View {
                         Spacer()
                         Text(machine.isConnected ? (machine.isMockMode ? "演示模式" : "已连接") : "未连接").font(.caption).foregroundStyle(Theme.muted)
                     }
-                    ModelDirectSelectButtons()
+                    ModelDirectSelectButtons(machine: machine, onToast: { msg in model.showToast(msg) })
                     HStack {
                         Text("当前机型能力").font(.subheadline)
                         Spacer()

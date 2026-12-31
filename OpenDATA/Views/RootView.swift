@@ -598,7 +598,7 @@ struct RootView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 10) {
-                        ModelDirectSelectButtons()
+                        ModelDirectSelectButtons(machine: machine, onToast: { msg in model.showToast(msg) })
                         HStack {
                             Text("机型能力").font(.caption).foregroundColor(Theme.studioMuted(scheme))
                             Spacer()
@@ -943,7 +943,7 @@ struct RootView: View {
                 if scaleOn {
                     shellActionButton(title: "断开", icon: "disconnect") {
                         if scale.isConnected || scale.isDemoScale { scale.disconnect() }
-                        if scaleBridgeOn && machine.isConnected {
+                        if scaleBridgeLinked && machine.isConnected {
                             model.runAsyncAction("断开桥接秤") { try await machine.disconnectMachineScale() }
                         }
                     }
