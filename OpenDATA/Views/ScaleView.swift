@@ -11,7 +11,7 @@ struct ScaleView: View {
     private var useDirect: Bool { scale.isConnected }
 
     private var liveWeightText: String {
-        let w = useDirect ? scale.weightG : machine.telemetry.weightG
+        let w = useDirect ? scale.weightG : model.rawBridgeWeightG()
         if w < 0 { return String(format: "%.1f", w) }
         return String(format: "%.1f", w)
     }
@@ -67,7 +67,7 @@ struct ScaleView: View {
             .onAppear {
                 scale.machineWeightProvider = { [weak machine] in
                     guard let machine else { return (0, 0) }
-                    return (machine.telemetry.weightG, machine.telemetry.flowMlS)
+                    return (model.rawBridgeWeightG(), machine.telemetry.weightRateG)
                 }
             }
         }
@@ -86,7 +86,7 @@ struct ScaleView: View {
             Spacer(minLength: 0)
             if scale.isConnected {
                 pillLabel(text: scale.isDemoScale ? "演示中" : "直连已连接", on: true)
-            } else if scaleBridgeOn && machine.isConnected {
+            } else if (scaleBridgeOn || model.bridgeScaleLinkActive || machine.connectedScaleName != nil) && machine.isConnected {
                 pillLabel(text: "机身桥接中", on: true)
             }
         }
@@ -109,7 +109,7 @@ struct ScaleView: View {
                 Text("实时液重")
                     .font(.system(size: 14))
                     .foregroundColor(Theme.studioMuted(scheme))
-                Text(useDirect ? "· 手机直连秤" : "· 机器读数")
+                Text(useDirect ? "· 手机直连秤" : "· 机身桥接秤")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(Theme.studioMuted(scheme))
                 Spacer(minLength: 0)
@@ -329,10 +329,26 @@ struct ScaleView: View {
             Text("咖啡机桥接电子秤（走机器通道）")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundColor(Theme.studioInk(scheme))
-            Text("若电子秤已绑在 DATA-S 机身上，可让机器代为连接秤并由手机读取机器桥接读数（液重寄存器 1415）：")
+            Text("电子秤可绑在 DATA-S 机身上，由机器代为连接电子秤，手机读取桥接重量并支持到液重自停（自动匹配 1412/1415）：")
                 .font(.system(size: 12))
                 .foregroundColor(Theme.studioMuted(scheme))
                 .fixedSize(horizontal: false, vertical: true)
+
+            Button {
+                model.connectBridgeScaleFlow()
+            } label: {
+                HStack(spacing: 8) {
+                    if model.isConnectingBridgeScale { ProgressView().tint(Theme.studioInk(scheme)) }
+                    Text(model.isConnectingBridgeScale ? "正在搜秤并连接机身…" : "一键连接桥接秤（自动开桥接+搜秤+连接）")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(Theme.studioInk(scheme))
+                }
+                .frame(maxWidth: .infinity).frame(height: 40)
+                .background(Theme.actionIdleBg(scheme))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(model.isConnectingBridgeScale || !machine.isConnected)
 
             HStack(spacing: 12) {
                 Button {

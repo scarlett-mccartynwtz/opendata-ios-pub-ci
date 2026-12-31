@@ -150,11 +150,14 @@ public struct BrewProfile: Codable, Hashable, Identifiable, Sendable {
     public var isPourOverSeq: Bool?
     /// 手冲 SEQ 执行方式："machine" 机器变流自动手冲 / "guide" 手动壶冲 App 引导。
     public var pourOverMode: String?
+    /// 曲线级总注水量自停目标（mL）：nil 表示关闭，20...300 表示本条曲线开启总注水量自停
+    public var totalWaterMl: Double?
 
     public init(id: UUID = UUID(), name: String, notes: String = "", roastTag: String = "通用",
                 brewTempC: Int = 93, finishKind: FinishKind = .weight, finishValue: Double = 36,
                 autoLink: Bool = false, stages: [BrewStage], isAI: Bool = false, updatedAt: Date = Date(),
-                recording: FreeCurveRecording? = nil, isPourOverSeq: Bool? = nil, pourOverMode: String? = nil) {
+                recording: FreeCurveRecording? = nil, isPourOverSeq: Bool? = nil, pourOverMode: String? = nil,
+                 totalWaterMl: Double? = nil) {
         self.id = id
         self.name = name
         self.notes = notes
@@ -169,6 +172,7 @@ public struct BrewProfile: Codable, Hashable, Identifiable, Sendable {
         self.recording = recording
         self.isPourOverSeq = isPourOverSeq
         self.pourOverMode = pourOverMode
+        self.totalWaterMl = totalWaterMl
     }
 
     public var usesRecordingCurve: Bool {

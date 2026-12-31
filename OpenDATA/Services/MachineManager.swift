@@ -63,7 +63,7 @@ final class MachineManager: ObservableObject {
     /// 桥接秤掉线后自动向机身发 0x80 连接记忆的秤（不发 0x82 全局扫描，避免射频扫描抢占/干扰）
     func tickBridgeScaleAutoReconnect(now: Date = Date()) {
         guard bridgeScaleAutoReconnectEnabled, !bridgeScaleManualStopped, !isMockMode, isConnected, !bridgeAutoConnectRunning else { return }
-        if let cur = connectedScaleName, !cur.isEmpty, FF55Codec.isScaleName(cur) {
+        if let cur = connectedScaleName, !cur.isEmpty, !isGrinderOnly(cur) {
             bridgeScaleOfflineSince = nil
             return
         }
@@ -93,7 +93,7 @@ final class MachineManager: ObservableObject {
                 try? await self.setScaleBridgeEnabled(true)
                 try? await Task.sleep(nanoseconds: 400_000_000)
             }
-            if let cur = self.connectedScaleName, !cur.isEmpty, FF55Codec.isScaleName(cur) { return }
+            if let cur = self.connectedScaleName, !cur.isEmpty, !self.isGrinderOnly(cur) { return }
             try? await self.sendControlFrame(FF55Codec.connectAccessory(name: target))
             self.log("桥接秤自动重连：已向机身发送连接 \(target)")
         }
@@ -3937,15 +3937,26 @@ final class MachineManager: ObservableObject {
         log("已写入机身绑定曲线槽并确认绑定寄存器 = 1")
     }
 
+    private var lastScaleBridgeEnableAt: Date = .distantPast
+    private var lastManualScaleScanAt: Date = .distantPast
+    private var bridgeConnectNowInFlight = false
+
     // MARK: - 机身附件（FF55）
 
     private func handleControlData(_ data: Data) {
         let frames = controlStream.push(data)
         for f in frames {
+            if let extra = extractBridgeScaleCandidate(f, manualWindow: Date().timeIntervalSince(lastManualScaleScanAt) < 15.0), !isGrinderOnly(extra) {
+                if !foundScaleNames.contains(extra) { foundScaleNames.append(extra) }
+            }
             guard let event = FF55Codec.parseEvent(f) else { continue }
             switch event {
             case .integrationFlags(let flags):
-                integrationFlags = flags
+                if Date().timeIntervalSince(lastScaleBridgeEnableAt) < 5.0, flags & 0x04 == 0 {
+                    integrationFlags = flags | 0x04
+                } else {
+                    integrationFlags = flags
+                }
             case .scanStatus:
                 break
             case .scaleFound(let name), .scaleHistory(let name):
@@ -4011,17 +4022,26 @@ final class MachineManager: ObservableObject {
         if integrationFlags & 0x05 != 0 {
             try? await sendControlFrame(FF55Codec.scaleListRequest)
         }
+        try? await Task.sleep(nanoseconds: 180_000_000)
+        try? await sendControlFrame(FF55Codec.scaleOnlyStatusRequest)
+        if integrationFlags & 0x04 != 0 || Date().timeIntervalSince(lastScaleBridgeEnableAt) < 60 {
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            try? await sendControlFrame(FF55Codec.scaleOnlyListRequest)
+        }
         lastScaleStatusQueryAt = Date()
         log("已安静查询机身附件集成标志与秤在线状态")
     }
 
     func scanMachineScales() async throws {
+        lastManualScaleScanAt = Date()
         if integrationFlags & 0x04 == 0 {
             try await setScaleBridgeEnabled(true)
             try await Task.sleep(nanoseconds: 600_000_000)
         }
+        // 发完 0x82 扫描指令后给机身留安静扫描窗口，不紧跟 0x8B 查询打断射频扫描
         try await sendControlFrame(FF55Codec.scaleScan)
-        try await sendControlFrame(FF55Codec.scaleStatusRequest)
+        try? await Task.sleep(nanoseconds: 4_200_000_000)
+        try? await sendControlFrame(FF55Codec.scaleOnlyStatusRequest)
     }
 
     func scanMachineGrinders() async throws {
@@ -4035,6 +4055,7 @@ final class MachineManager: ObservableObject {
 
     func setScaleBridgeEnabled(_ enabled: Bool) async throws {
         bridgeScaleManualStopped = !enabled
+        if enabled { lastScaleBridgeEnableAt = Date() }
         if isMockMode {
             integrationFlags = enabled ? (integrationFlags | 0x04) : (integrationFlags & ~0x04)
             return
@@ -4080,6 +4101,96 @@ final class MachineManager: ObservableObject {
         }
         try await sendControlFrame(FF55Codec.connectAccessory(name: name))
         log("已发送机身连接配件请求：\(name)")
+    }
+
+    /// 一键连接机身桥接秤全流程：开桥接位 → 查秤状态/配对列表 → 连记忆秤 → 搜秤 → 自动连唯一候选
+    @discardableResult
+    func connectBridgeScaleNow() async -> String {
+        guard isConnected || isMockMode else { return "请先连接咖啡机，再连接机身桥接秤" }
+        if bridgeConnectNowInFlight { return "正在自动搜索并连接桥接秤，请稍候…" }
+        bridgeConnectNowInFlight = true
+        defer { bridgeConnectNowInFlight = false }
+        bridgeScaleManualStopped = false
+        lastScaleBridgeEnableAt = Date()
+        if isMockMode {
+            integrationFlags |= 0x04
+            return "演示模式：桥接已开启"
+        }
+        var baseFlags = integrationFlags != 0 ? integrationFlags : 0x01
+        baseFlags |= 0x04
+        integrationFlags = baseFlags
+        try? await sendControlFrame(FF55Codec.integrationConnectivity(flags: baseFlags, mask: 0x04, enabled: true))
+        try? await Task.sleep(nanoseconds: 350_000_000)
+
+        try? await sendControlFrame(FF55Codec.scaleSearchQuery)
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        try? await sendControlFrame(FF55Codec.scaleOnlyStatusRequest)
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        try? await sendControlFrame(FF55Codec.scaleOnlyListRequest)
+        try? await Task.sleep(nanoseconds: 1_200_000_000)
+        if let cur = connectedScaleName, !cur.isEmpty, !isGrinderOnly(cur) {
+            lastBridgeAutoConnectAt = Date()
+            log("桥接秤已在线：\(cur)")
+            return "桥接秤已连接：\(cur)"
+        }
+
+        let remembered = rememberedBridgeScaleName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !remembered.isEmpty, !isGrinderOnly(remembered) {
+            lastBridgeAutoConnectAt = Date()
+            try? await sendControlFrame(FF55Codec.connectAccessory(name: remembered))
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
+            if let cur = connectedScaleName, !cur.isEmpty, !isGrinderOnly(cur) { return "桥接秤已连接：\(cur)" }
+        }
+
+        lastManualScaleScanAt = Date()
+        try? await sendControlFrame(FF55Codec.scaleScan)
+        try? await Task.sleep(nanoseconds: 4_500_000_000)
+        if let cur = connectedScaleName, !cur.isEmpty, !isGrinderOnly(cur) { return "桥接秤已连接：\(cur)" }
+
+        let candidates = Array(Set(foundScaleNames.filter { !isGrinderOnly($0) })).sorted()
+        var autoTarget: String? = nil
+        if !remembered.isEmpty, candidates.contains(remembered) { autoTarget = remembered }
+        else if candidates.count == 1 { autoTarget = candidates.first }
+        if let target = autoTarget {
+            lastBridgeAutoConnectAt = Date()
+            noteBridgeScaleRemembered(target, notifyAlways: false)
+            try? await sendControlFrame(FF55Codec.connectAccessory(name: target))
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            if let cur = connectedScaleName, !cur.isEmpty, !isGrinderOnly(cur) { return "桥接秤已连接：\(cur)" }
+            return "已向机身发送连接 \(target)，可点「刷新秤状态」确认上线"
+        }
+        if !candidates.isEmpty {
+            return "找到 \(candidates.count) 台候选秤，请在电子秤页下方列表点选你的秤连接"
+        }
+        return "暂未搜到电子秤：请确认秤已开机并在咖啡机附近，然后再点一次「一键连接桥接秤」"
+    }
+
+    /// 从原始 FF55 帧提取候选秤名：0x81 在手动扫描 15s 窗口内放宽非磨豆机白名单；0x8C 机身明确 type==2 标为秤时也收
+    private func extractBridgeScaleCandidate(_ frame: Data, manualWindow: Bool) -> String? {
+        let b = [UInt8](frame)
+        guard b.count >= 9, b[0] == 0xFF, b[1] == 0x55 else { return nil }
+        let cmd = b[4]
+        let len = (Int(b[5]) << 8) | Int(b[6])
+        guard len > 0, b.count >= 7 + len else { return nil }
+        let data = Array(b[7..<(7 + len)])
+        if cmd == 0x81 {
+            guard manualWindow else { return nil }
+            return printableScaleName(from: data)
+        } else if cmd == 0x8C, data.count >= 2 {
+            let type = data[0]
+            guard type == 2 || (manualWindow && type == 1) else { return nil }
+            let nameLen = Int(data[1])
+            guard nameLen > 0, 2 + nameLen <= data.count else { return nil }
+            return printableScaleName(from: data[2..<(2 + nameLen)])
+        }
+        return nil
+    }
+
+    private func printableScaleName<S: Sequence>(from bytes: S) -> String? where S.Element == UInt8 {
+        let cleanBytes = bytes.filter { $0 >= 32 && $0 < 127 }
+        let trimmed = String(bytes: cleanBytes, encoding: .ascii)?.trimmingCharacters(in: .whitespaces) ?? ""
+        guard trimmed.count >= 2, trimmed.count <= 32, !isGrinderOnly(trimmed), !trimmed.lowercased().contains("mt80") else { return nil }
+        return trimmed
     }
 
     func disconnectMachineScale() async throws {

@@ -1987,8 +1987,8 @@ struct ExtractionRunningView: View {
                         model.setFreeAutoStopEnabledByUser(false)
                     } else {
                         model.setFreeAutoStopEnabledByUser(true)
-                        if !model.scale.isConnected {
-                            model.showToast("已开启到液重自动停，连接电子秤后自动生效")
+                        if !model.currentScaleSnapshot().hasFresh {
+                            model.showToast("已开启到液重自动停，电子秤（含机身桥接）上线后自动生效")
                         }
                     }
                 } label: {
@@ -2020,15 +2020,15 @@ struct ExtractionRunningView: View {
                 }
 
                 Button {
-                    if scale.isConnected {
+                    if model.currentScaleSnapshot().hasFresh {
                         Task { _ = await model.tareCurrentScale() }
                     } else {
-                        model.showToast("请先连接电子秤再执行去皮")
+                        model.showToast("请先连接电子秤（或机身桥接秤上线）再执行去皮")
                     }
                 } label: {
                     Text("去皮")
                         .font(.system(size: compact ? 9.5 : 10, weight: .semibold))
-                        .foregroundColor(scale.isConnected ? Theme.studioInk(scheme) : Theme.studioMuted(scheme))
+                            .foregroundColor(model.currentScaleSnapshot().hasFresh ? Theme.studioInk(scheme) : Theme.studioMuted(scheme))
                         .padding(.horizontal, 7).frame(height: 20)
                         .background(Theme.actionIdleBg(scheme)).clipShape(Capsule())
                 }

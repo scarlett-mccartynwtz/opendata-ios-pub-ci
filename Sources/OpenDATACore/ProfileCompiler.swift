@@ -57,6 +57,9 @@ public enum ProfileCompiler {
     public static func validationErrors(_ profile: BrewProfile, maxPressure: Double = 12.0, maxFlow: Double = ProfileCompiler.defaultMaxFlowMlS) -> [String] {
         let maxPressureSafe = maxPressure.isFinite ? min(max(maxPressure, 0), 1000) : 12.0
         let maxFlowSafe = maxFlow.isFinite ? min(max(maxFlow, 0), 1000) : ProfileCompiler.defaultMaxFlowMlS
+        if let wm = profile.totalWaterMl, (!wm.isFinite || wm < 20.0 || wm > 300.0) {
+            return ["曲线总注水量目标需在 20–300 mL 之间"]
+        }
         if profile.usesRecordingCurve, let rec = profile.recording {
             return recordingValidationErrors(rec: rec, brewTempC: profile.brewTempC, finishKind: profile.finishKind, finishValue: profile.finishValue)
         }

@@ -294,7 +294,11 @@ struct SettingsView: View {
 
                     Toggle("机身桥接电子秤", isOn: Binding(
                         get: { scaleBridgeOn },
-                        set: { v in scaleBridgeOn = v; model.runAsyncAction("桥接开关") { try await machine.setScaleBridgeEnabled(v) } }
+                        set: { v in
+                            scaleBridgeOn = v
+                            if v { model.connectBridgeScaleFlow() }
+                            else { model.runAsyncAction("桥接开关") { try await machine.setScaleBridgeEnabled(false) } }
+                        }
                     ))
                     Toggle("机身桥接磨豆机（仅 BGM_/Milo）", isOn: Binding(
                         get: { grinderBridgeOn },
@@ -659,7 +663,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本").font(.subheadline)
                         Spacer()
-                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.12.8") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "76")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
+                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.12.9") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "77")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
                     }
                     Text("本 App 基于 OpenHOYI（GPL-2.0-only）的界面、图标、表盘、提示词与工具/权限架构移植并适配温豆季 DATA-S，非 OpenHOYI 或温豆季官方出品。协议实现参考公开开源社区资料，尚未经你的真机全面回归，请先使用演示模式和小粉量测试。")
                         .font(.caption2).foregroundStyle(Theme.muted)

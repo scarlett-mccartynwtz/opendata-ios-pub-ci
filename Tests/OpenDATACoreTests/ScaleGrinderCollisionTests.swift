@@ -42,4 +42,32 @@ final class ScaleGrinderCollisionTests: XCTestCase {
         }
         XCTAssertEqual(n, "BOOKOO_SC 1234")
     }
+
+
+    func testBridgeScaleExpandedWhitelistAndExplicitQueryFrames() {
+        XCTAssertTrue(FF55Codec.isScaleName("Acaia Lunar 2025"))
+        XCTAssertTrue(FF55Codec.isScaleName("Lunar-1234"))
+        XCTAssertTrue(FF55Codec.isScaleName("Timemore-Scale-01"))
+        XCTAssertFalse(FF55Codec.isScaleName("BOOKOO MT80 1A2B3C4D"))
+        XCTAssertFalse(FF55Codec.isScaleName("BGM_01"))
+        XCTAssertFalse(FF55Codec.isScaleName("Milo-Pro"))
+
+        let s1 = [UInt8](FF55Codec.scaleOnlyStatusRequest)
+        XCTAssertEqual(s1[4], 0x8B)
+        XCTAssertEqual(s1[7], 2)
+        let s2 = [UInt8](FF55Codec.scaleOnlyListRequest)
+        XCTAssertEqual(s2[4], 0x8C)
+        XCTAssertEqual(s2[7], 1)
+        // 原 [0] 查询帧字节保持不变
+        XCTAssertEqual(FF55Codec.scaleStatusRequest.hexString, "ff55ffff8b000100df")
+        XCTAssertEqual(FF55Codec.scaleListRequest.hexString, "ff55ffff8c000100e0")
+
+        // 0x8B [type, connected, name] 解析：type=2 且名字不在旧白名单但属于扩充白名单也能识别
+        let nameBytes = Array("Acaia Lunar".utf8)
+        let frame = FF55Codec.build(cmd: 0x8B, payload: [2, 1] + nameBytes)
+        guard case .scaleStatus(let nm)? = FF55Codec.parseEvent(frame) else {
+            return XCTFail("Expected scaleStatus for Acaia Lunar")
+        }
+        XCTAssertEqual(nm, "Acaia Lunar")
+    }
 }

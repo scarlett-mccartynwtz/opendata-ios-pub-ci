@@ -75,7 +75,7 @@ struct RootView: View {
                         Text("手冲 SEQ 进行中 · \(Int(max(0, model.pourOverRunner.totalDeliveredMl).rounded())) ml · 点按查看")
                             .font(.caption.weight(.semibold)).foregroundColor(Theme.studioInk(scheme))
                     } else {
-                        Text("萃取进行中 · \(String(format: "%.1f", machine.telemetry.pressureBar)) bar · \(Int(max(0, machine.telemetry.weightG).rounded()))g · 点按返回大屏")
+                        Text("萃取进行中 · \(String(format: "%.1f", machine.telemetry.pressureBar)) bar · \(Int(max(0, model.currentBrewDisplayWeight().weight).rounded()))g · 点按返回大屏")
                             .font(.caption.weight(.semibold)).foregroundColor(Theme.studioInk(scheme))
                     }
                 }

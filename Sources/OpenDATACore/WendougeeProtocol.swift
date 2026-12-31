@@ -417,6 +417,10 @@ public enum FF55Codec {
     public static var scaleScan: Data { build(cmd: 0x82, payload: [1]) }
     public static var scaleStatusRequest: Data { build(cmd: 0x8B, payload: [0]) }
     public static var scaleListRequest: Data { build(cmd: 0x8C, payload: [0]) }
+    /// 显式请求电子秤状态（type=2，与回包解析 type==2 对应；原 [0] 参数机身只回磨豆机状态）
+    public static var scaleOnlyStatusRequest: Data { build(cmd: 0x8B, payload: [2]) }
+    /// 显式请求电子秤配对/历史列表（type=1，与 0x8C 回包 type==1 秤历史对应）
+    public static var scaleOnlyListRequest: Data { build(cmd: 0x8C, payload: [1]) }
 
     public static func integrationConnectivity(flags: Int, mask: Int, enabled: Bool) -> Data {
         let updated = enabled ? (flags | mask) : (flags & ~mask)
@@ -449,8 +453,9 @@ public enum FF55Codec {
     public static func isScaleName(_ name: String) -> Bool {
         if isMotto80GrinderName(name) || isGrinderName(name) || name.lowercased().contains("mt80") { return false }
         let lower = name.lowercased()
-        let prefixes = ["bookoo", "tfy_", "ailink_", "eclair", "wiseda", "wendougee"]
-        return prefixes.contains { lower.hasPrefix($0) }
+        let prefixes = ["bookoo", "tfy_", "ailink_", "eclair", "wiseda", "wendougee", "acaia", "lunar", "pearl", "pyxis", "timemore", "blackmirror", "black mirror", "bk_", "scale_"]
+        if prefixes.contains(where: { lower.hasPrefix($0) }) { return true }
+        return lower.contains("acaia") || lower.contains("lunar") || lower.contains("pearl") || lower.contains("pyxis") || lower.contains("timemore") || lower.contains("eclair")
     }
 
     public static func isGrinderName(_ name: String) -> Bool {

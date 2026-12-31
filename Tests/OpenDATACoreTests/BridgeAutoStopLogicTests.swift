@@ -104,4 +104,31 @@ final class BridgeAutoStopLogicTests: XCTestCase {
         XCTAssertFalse(LITAStopSelector.isPumpPhysicallyPushing(volumeDeltaMl: nil, pressureBar: 1.0))
         XCTAssertTrue(LITAStopSelector.isPumpPhysicallyPushing(volumeDeltaMl: nil, pressureBar: 8.0))
     }
+
+
+    func testCurveLevelTotalWaterMlCodableCompatibilityAndValidation() throws {
+        let base = BrewProfile(name: "W", brewTempC: 93, finishKind: .weight, finishValue: 36,
+                               stages: [BrewStage(label: "萃", duration: 28, priority: .pressure, pressure: 9.0, flow: 0, waitAfter: 0)])
+        XCTAssertNil(base.totalWaterMl)
+        XCTAssertTrue(ProfileCompiler.validationErrors(base).isEmpty)
+
+        var onCurve = base
+        onCurve.totalWaterMl = 65
+        XCTAssertTrue(ProfileCompiler.validationErrors(onCurve).isEmpty)
+        let data = try JSONEncoder().encode(onCurve)
+        let decoded = try JSONDecoder().decode(BrewProfile.self, from: data)
+        XCTAssertEqual(decoded.totalWaterMl ?? 0, 65, accuracy: 1e-6)
+
+        // 老版本 JSON 不含 totalWaterMl 字段，必须向后兼容解出 nil
+        let legacy = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        var legacyMut = legacy
+        legacyMut.removeValue(forKey: "totalWaterMl")
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyMut)
+        let legacyDecoded = try JSONDecoder().decode(BrewProfile.self, from: legacyData)
+        XCTAssertNil(legacyDecoded.totalWaterMl)
+
+        var bad = base
+        bad.totalWaterMl = 5
+        XCTAssertFalse(ProfileCompiler.validationErrors(bad).isEmpty)
+    }
 }

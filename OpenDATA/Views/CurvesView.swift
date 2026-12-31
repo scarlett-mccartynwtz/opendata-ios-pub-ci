@@ -896,6 +896,20 @@ struct ProfileEditorView: View, Equatable {
                         Text("目标值：\(Int(draft.finishValue)) \(draft.finishKind == .weight ? "g" : "mL")").font(.subheadline.bold())
                         Slider(value: $draft.finishValue, in: draft.finishKind == .weight ? 10...120 : 20...220, step: 1).tint(Theme.studioPrimary(scheme))
                     }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle("总注水量 (mL)（需要时打开）", isOn: Binding(
+                            get: { (draft.totalWaterMl ?? 0) > 0 },
+                            set: { on in draft.totalWaterMl = on ? min(300, max(20, draft.totalWaterMl ?? 60)) : nil }
+                        ))
+                        .font(.subheadline.bold())
+                        if let wm = draft.totalWaterMl, wm > 0 {
+                            Text("目标总注水量：\(Int(wm)) mL").font(.subheadline.bold())
+                            Slider(value: Binding(get: { draft.totalWaterMl ?? 60 }, set: { draft.totalWaterMl = $0 }), in: 20...300, step: 2)
+                                .tint(Theme.studioPrimary(scheme))
+                        }
+                        Text("跟随本条曲线保存：打开后本条曲线净注水量达到目标自动停泵（与按液重搭配可作双保险）；关闭则不按它停。若同时选了「按泵水量」终点，两者较小者先到先停。")
+                            .font(.caption2).foregroundColor(Theme.adaptiveMuted)
+                    }
                     HStack(alignment: .top) {
                         Text("备注").frame(width: 64, alignment: .leading).foregroundColor(Theme.adaptiveMuted)
                         TextField("风味思路或调参说明", text: $draft.notes, axis: .vertical).textFieldStyle(.roundedBorder)
@@ -1076,6 +1090,7 @@ struct ProfileEditorView: View, Equatable {
         draft.brewTempC = tpl.brewTempC
         draft.finishKind = tpl.finishKind
         draft.finishValue = tpl.finishValue
+        draft.totalWaterMl = tpl.totalWaterMl
         draft.roastTag = tpl.roastTag
         draft.notes = tpl.notes
         draft.autoLink = false
@@ -1433,7 +1448,7 @@ struct ProfileTargetTimelineCard: View, Equatable {
             HStack {
                 Text("时间轴目标曲线").font(.system(size: 14, weight: .semibold)).foregroundColor(Theme.studioInk(scheme))
                 Spacer()
-                Text("总时长 ~\(profile.plannedWallDuration)s").font(.caption2.monospacedDigit()).foregroundColor(Theme.studioMuted(scheme))
+                Text("总时长 ~\(String(format: "%.1f", profile.plannedWallDuration))s").font(.caption2.monospacedDigit()).foregroundColor(Theme.studioMuted(scheme))
             }
             HStack(spacing: 12) {
                 if hasPressure {

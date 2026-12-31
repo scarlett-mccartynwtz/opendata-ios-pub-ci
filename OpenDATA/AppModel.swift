@@ -393,6 +393,18 @@ final class AppModel: ObservableObject {
         isExtractionVisible = true
     }
 
+    @Published private(set) var isConnectingBridgeScale = false
+    func connectBridgeScaleFlow() {
+        guard !isConnectingBridgeScale else { return }
+        isConnectingBridgeScale = true
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isConnectingBridgeScale = false }
+            let msg = await self.machine.connectBridgeScaleNow()
+            self.showToast(msg)
+        }
+    }
+
     func showToast(_ text: String) {
         toastGeneration += 1
         let gen = toastGeneration
@@ -567,11 +579,11 @@ final class AppModel: ObservableObject {
         )
         // 机身桥接开关已开启（integrationFlags bit2 = 0x04）且遥测新鲜时，直接认定桥接秤通道可读：
         // 旧版要求「秤重 >5g 或有秤名/速率才承认桥接存在」，导致开杯前 5g 真实出液被当基准吞掉、自停永远慢 5g 甚至不触发。
-        return tracked || (fresh && (m.integrationFlags & 0x04) != 0)
+        return tracked || (fresh && ((m.integrationFlags & 0x04) != 0 || m.connectedScaleName?.isEmpty == false))
     }
 
     /// 机身桥接秤原始净重寄存器值（1415 优先，1412 次优），不依赖任何秤名开关门控。
-    private func rawBridgeWeightG() -> Double {
+    func rawBridgeWeightG() -> Double {
         let t = machine.telemetry
         return bridgeWeightResolver.resolve(modeRaw: settings.weightSource.rawValue, w1412: t.weight1412G, w1415: t.weight1415G, nowS: Date().timeIntervalSince1970)
     }
@@ -592,7 +604,7 @@ final class AppModel: ObservableObject {
             let m = machine
             let age = m.telemetryAgeSeconds
             let fresh = m.isConnected && age.isFinite && age >= 0 && age <= 3.0
-            return (fresh, age, rawBridgeWeightG(), false)
+            return (fresh, age, rawBridgeWeightG(), fresh)
         }
         return (false, 999, 0, false)
     }
@@ -903,9 +915,9 @@ final class AppModel: ObservableObject {
             }
         }
 
+        bridgeScaleLinkActive = hasBridge || (machine.isConnected && (machine.connectedScaleName?.isEmpty == false))
         guard (machine.isConnected || machine.isMockMode), machine.isReady || machine.isMockMode else { return }
         let mStatus = machine.runStatus
-        bridgeScaleLinkActive = hasBridge || (machine.isConnected && (machine.connectedScaleName?.isEmpty == false))
         let inPumpNow = mStatus == .freeVariable || mStatus == .profile || mStatus == .manual || machine.isFreeModeTransitioning || machine.litaFreeSessionLive || machine.isHostCurveActive
         autoStopGuardIdleTicks = inPumpNow ? 0 : (autoStopGuardIdleTicks + 1)
 
@@ -969,14 +981,17 @@ final class AppModel: ObservableObject {
         }
         let netPumpedMl = max(0.0, rawV - (volStopBaseRawMl ?? rawV) + volStopOffsetMl)
 
-        // ① 总注水量自动停：独立 latch（与液重锁存互不锁死），触发后绝不重置注水量基线，开关保持勾选
-        if settings.volumeAutoStopEnabled, !volumeAutoStopLatched {
-            let targetMl = min(300.0, max(20.0, settings.volumeAutoStopTargetMl))
+        // ① 总注水量自动停：曲线内 totalWaterMl 开关开启时优先按本条曲线目标停；未设置则回退全局总注水开关
+        let curveForVolStop = machine.activeHostProfile ?? (liveTrackerStartDate != nil ? (trackerProfile ?? selectedProfile) : selectedProfile)
+        let curveWaterTarget: Double? = curveForVolStop.totalWaterMl.flatMap { ($0.isFinite && $0 >= 20.0 && $0 <= 300.0) ? $0 : nil }
+        if (curveWaterTarget != nil || settings.volumeAutoStopEnabled), !volumeAutoStopLatched {
+            let targetMl = min(300.0, max(20.0, curveWaterTarget ?? settings.volumeAutoStopTargetMl))
             let flowEst = max(0.0, machine.estimatedFlowMlS)
             let leadMl = min(4.0, flowEst * 0.45)
             if netPumpedMl >= max(10.0, targetMl - leadMl) {
                 volumeAutoStopLatched = true
-                requestSafetyAutoStop(reason: String(format: "已达总注水量 %dmL（本杯净注水 %.1fmL），已自动停泵（总注水量开关保持开启）", Int(targetMl.rounded()), netPumpedMl))
+                let labelPrefix = curveWaterTarget != nil ? "曲线总注水量" : "总注水量"
+                requestSafetyAutoStop(reason: String(format: "已达%@目标 %dmL（本杯净注水 %.1fmL），已自动停泵（开关保持开启）", labelPrefix, Int(targetMl.rounded()), netPumpedMl))
                 return
             }
         }
