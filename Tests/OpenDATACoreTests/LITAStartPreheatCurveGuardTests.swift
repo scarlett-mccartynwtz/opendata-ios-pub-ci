@@ -70,6 +70,6 @@ final class LITAStartPreheatCurveGuardTests: XCTestCase {
         XCTAssertEqual(LITAControlPolicy.litaFirstPulseHoldMs, 0)
         XCTAssertEqual(LITAControlPolicy.litaRetryPulseHoldMs, 15)
         XCTAssertEqual(LITAControlPolicy.litaThirdPulseHoldMs, 30)
-        XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: false), 100)
+        XCTAssertEqual(LITAControlPolicy.coilHoldMs(isLita: false, overrideMs: 0), 100)
     }
 }
