@@ -78,7 +78,22 @@ public enum NoBrewTriage {
             }
         }
         if let f = i.firmware {
-            out.append("【固件信息】机身固件 fw = \(f)，当前曲线格式 = \(i.effectiveFormatDesc.isEmpty ? "未知" : i.effectiveFormatDesc)。若为固件 >=18706 的 LITA 而格式选成经典旧格式（或反之），段表写进去固件可能不解析执行（需核对下方表头/段表回读）。")
+            let fmtDesc = i.effectiveFormatDesc.isEmpty ? "未知" : i.effectiveFormatDesc
+            if i.isLitaModel {
+                var litaNote = "【固件与曲线格式确认】LITA 固件 fw = \(f)，生效格式 = \(fmtDesc)。LITA 全系（含 22419）固定使用经典 Legacy 段表格式，显示「经典格式」是正常的（名称里的 <18706 只是历史命名，LITA 不走 Packed 格式）。"
+                if f == 22419 {
+                    litaNote += " 该机为已实测固件 fw22419：重点看诊断中 ①reg15 是否残留 ≥4；②150 脉冲后钟是否只走约 0.2s 就冻结（长按去抖特征）；③启动瞬间是否触发缺水/故障报警清除而不出水。"
+                }
+                out.append(litaNote)
+            } else {
+                if f >= 18706 && fmtDesc.contains("经典") {
+                    out.append("【中概率·DATA-S 曲线格式被手动改错】DATA-S 固件 fw = \(f)（>=18706 应走新版压缩 Packed 格式），当前生效格式为「\(fmtDesc)」。请在设置里把「曲线协议格式覆盖」改回「自动」。")
+                } else if f < 18706 && fmtDesc.contains("压缩") {
+                    out.append("【中概率·DATA-S 曲线格式被手动改错】DATA-S 旧固件 fw = \(f)（<18706 应走经典 Legacy 格式），当前生效格式为「\(fmtDesc)」。请在设置里把「曲线协议格式覆盖」改回「自动」。")
+                } else {
+                    out.append("【固件信息】机身固件 fw = \(f)，当前曲线格式 = \(fmtDesc)（与 DATA-S 固件段匹配）。")
+                }
+            }
         }
         // 5. 脉冲已发出但未起泵 / 收到回执但钟不走
         let last = i.lastStartSummary

@@ -79,4 +79,15 @@ final class NoBrewTriageTests: XCTestCase {
         XCTAssertEqual(out.count, 20)
         XCTAssertTrue(out.last?.contains("line-99") == true)
     }
+
+    func testLITA22419LegacyFormatIsNotMisreportedAsMismatch() {
+        var i = NoBrewTriageInput()
+        i.isConnected = true
+        i.isLitaModel = true
+        i.firmware = 22419
+        i.effectiveFormatDesc = "经典格式（<18706 / 未知）"
+        let r = NoBrewTriage.evaluate(i).joined(separator: "\n")
+        XCTAssertTrue(r.contains("LITA 全系") && r.contains("22419"), "LITA 22419 should be told Legacy is correct, got: \(r)")
+        XCTAssertFalse(r.contains("格式选成经典旧格式"), "Must NOT tell LITA 22419 that Legacy is wrong")
+    }
 }

@@ -123,7 +123,7 @@ public enum MCPProtocolCodec {
         return MCPRequest(id: obj["id"], method: method, params: obj["params"] ?? .object([:]))
     }
 
-    public static func initializeResult(serverVersion: String = "0.11.4") -> JSONValue {
+    public static func initializeResult(serverVersion: String = "0.11.5") -> JSONValue {
         .object([
             "protocolVersion": .string(protocolVersion),
             "capabilities": .object(["tools": .object([:])]),

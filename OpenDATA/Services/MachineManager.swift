@@ -3075,7 +3075,16 @@ final class MachineManager: ObservableObject {
                 litaPreUploadBaselineAt = Date()
             }
             if let cur15 = try? await readSingleRegister(WDG.regFreeVarPrepare, timeout: 0.35, allowRetry: false), cur15 >= 4 {
-                _ = await setLITAReg15Verified(0)
+                var rb15 = await setLITAReg15Verified(0)
+                if rb15 != 0 {
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    rb15 = await setLITAReg15Verified(0)
+                }
+                log("LITA 启动前清理残留 reg15：原值 \(cur15)，两次清理后回读 \(rb15)")
+                if rb15 != 0 {
+                    lastLITAStartDiagnostics = "启动前 reg15 卡自由模式且清理未成功：清理前 r15=\(cur15)，两次 FC06+FC10 写 0 后回读 rb15=\(rb15)（\(litaLastReg15WriteNote)）"
+                    throw ModbusProtocolError.deviceNotReady("机身自由模式状态未复位（reg15：\(cur15)→\(rb15)）。该状态下 LITA 启动不出水、机身物理 M 键也可能失灵，已停止下发。请将咖啡机彻底断电关机 30 秒后重新开机再试（不要连续点按启动）。")
+                }
             }
         }
 
