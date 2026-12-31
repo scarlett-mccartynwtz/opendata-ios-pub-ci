@@ -110,21 +110,19 @@ public struct DualLimitController: Equatable {
 
     // 定压限流外环参数（平滑 PI + 死区 + 抗积分饱和 + 防停泵地板）
     public var flowDeadband: Double = 0.15
-    public var kpPressurePerFlow: Double = 0.35
-    public var kiFlowBelowUp: Double = 1.4     // 实测流量低于上限时向主目标恢复的速率系数
-    public var kiFlowOverDown: Double = 2.4    // 实测流量超上限时下调允许压力的速率系数
+    public var kpPressurePerFlow: Double = 0.15
+    public var kiFlowBelowUp: Double = 0.6     // 实测流量低于上限时向主目标恢复的速率系数
+    public var kiFlowOverDown: Double = 0.8    // 实测流量超上限时下调允许压力的速率系数
 
     // 定流限压外环参数（压力为 0.1bar 高精度模拟量，轻 EMA 滤波防尖刺又不拖慢保护）
     public var pressureDeadband: Double = 0.15
     public var pressureEmaAlpha: Double = 0.45
-    public var kpFlowPerPressure: Double = 0.85
-    public var kiPressBelowUp: Double = 1.8
-    public var kiPressOverDown: Double = 4.2
+    public var kpFlowPerPressure: Double = 0.9
+    public var kiPressBelowUp: Double = 1.5
+    public var kiPressOverDown: Double = 5.5
 
     public private(set) var capValue: Double = 0
     public private(set) var pressureEma: Double? = nil
-    private var flowEma: Double = 0
-    private var flowEmaInit: Bool = false
     private var prevCmd: Double = 0
     private var startedOnce: Bool = false
     private var lastTickAt: TimeInterval? = nil
@@ -140,8 +138,6 @@ public struct DualLimitController: Equatable {
         capValue = min(max(0, initialCap), hi)
         prevCmd = capValue
         pressureEma = nil
-        flowEma = 0
-        flowEmaInit = false
         startedOnce = false
         lastTickAt = nil
     }
@@ -192,10 +188,9 @@ public struct DualLimitController: Equatable {
         }
 
         if mode == .pressure {
-            let rawFlow = max(0, measuredFlowMlS.isFinite ? measuredFlowMlS : 0)
-            flowEma = flowEmaInit ? (0.55 * rawFlow + 0.45 * flowEma) : rawFlow
-            flowEmaInit = true
-            let e = lim - flowEma
+            // PumpFlowEstimator 已含 OLS 最小二乘平滑与自适应 EMA，此处直接消费估计流速，不再叠加二次 EMA（防相位滞后翻倍引发极限环振荡）
+            let fSig = max(0, measuredFlowMlS.isFinite ? measuredFlowMlS : 0)
+            let e = lim - fSig
             let eEff: Double = abs(e) <= flowDeadband ? 0 : (e - (e > 0 ? flowDeadband : -flowDeadband))
             let floorP = min(mt, max(1.2, mt * 0.25))
             if eEff < 0 {
