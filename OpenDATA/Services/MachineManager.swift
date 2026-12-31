@@ -2632,6 +2632,7 @@ final class MachineManager: ObservableObject {
         let f1 = await readTelemetryFastForStop()
         try? await Task.sleep(nanoseconds: 380_000_000)
         let f2 = await readTelemetryFastForStop()
+        let fcd: Double? = (f1 != nil && f2 != nil) ? (f2!.elapsedSeconds - f1!.elapsedSeconds) : nil
         let fvd: Double? = (f1 != nil && f2 != nil) ? max(0, f2!.volumeMl - f1!.volumeMl) : nil
         let finalStill = !LITAStopSelector.isPumpPhysicallyPushing(volumeDeltaMl: fvd, pressureBar: f2?.pressureBar ?? 0)
         if finalStill || (f1 == nil && f2 == nil) {
