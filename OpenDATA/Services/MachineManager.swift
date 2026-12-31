@@ -34,6 +34,70 @@ final class MachineManager: ObservableObject {
 
     @Published var integrationFlags = 0
     @Published var connectedScaleName: String?
+
+    // ==================== 机身桥接秤自动重连 ====================
+    var bridgeScaleAutoReconnectEnabled: Bool = true
+    private(set) var rememberedBridgeScaleName: String = ""
+    private var bridgeScaleManualStopped = false
+    private var lastBridgeAutoConnectAt: Date = .distantPast
+    private var bridgeScaleOfflineSince: Date? = nil
+    private var bridgeAutoConnectRunning = false
+    var onBridgeScaleRemembered: ((String) -> Void)? = nil
+    var isDirectScaleActiveForBridgeMutex: (@MainActor () -> Bool)? = nil
+
+    func restoreRememberedBridgeScale(_ name: String) {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !clean.isEmpty, FF55Codec.isScaleName(clean) {
+            rememberedBridgeScaleName = clean
+        }
+    }
+
+    private func noteBridgeScaleRemembered(_ name: String, notifyAlways: Bool = false) {
+        guard FF55Codec.isScaleName(name) else { return }
+        let changed = rememberedBridgeScaleName != name
+        rememberedBridgeScaleName = name
+        bridgeScaleOfflineSince = nil
+        if changed || notifyAlways { onBridgeScaleRemembered?(name) }
+    }
+
+    /// 桥接秤掉线后自动向机身发 0x80 连接记忆的秤（不发 0x82 全局扫描，避免射频扫描抢占/干扰）
+    func tickBridgeScaleAutoReconnect(now: Date = Date()) {
+        guard bridgeScaleAutoReconnectEnabled, !bridgeScaleManualStopped, !isMockMode, isConnected, !bridgeAutoConnectRunning else { return }
+        if let cur = connectedScaleName, !cur.isEmpty, FF55Codec.isScaleName(cur) {
+            bridgeScaleOfflineSince = nil
+            return
+        }
+        let offlineStart: Date
+        if let s = bridgeScaleOfflineSince {
+            offlineStart = s
+        } else {
+            bridgeScaleOfflineSince = now
+            offlineStart = now
+        }
+        guard now.timeIntervalSince(offlineStart) >= 4.0 else { return }
+        guard now.timeIntervalSince(lastBridgeAutoConnectAt) >= 12.0 else { return }
+        let target = rememberedBridgeScaleName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty, FF55Codec.isScaleName(target) else { return }
+        if isDirectScaleActiveForBridgeMutex?() == true { return }
+
+        bridgeAutoConnectRunning = true
+        lastBridgeAutoConnectAt = now
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.bridgeAutoConnectRunning = false }
+            if self.integrationFlags == 0 {
+                try? await self.sendControlFrame(FF55Codec.scaleSearchQuery)
+                return
+            }
+            if self.integrationFlags & 0x04 == 0 {
+                try? await self.setScaleBridgeEnabled(true)
+                try? await Task.sleep(nanoseconds: 400_000_000)
+            }
+            if let cur = self.connectedScaleName, !cur.isEmpty, FF55Codec.isScaleName(cur) { return }
+            try? await self.sendControlFrame(FF55Codec.connectAccessory(name: target))
+            self.log("桥接秤自动重连：已向机身发送连接 \(target)")
+        }
+    }
     @Published var foundScaleNames: [String] = []
     @Published var connectedGrinderName: String?
     @Published var foundGrinderNames: [String] = []
@@ -1493,6 +1557,7 @@ final class MachineManager: ObservableObject {
                     self.lastScaleStatusQueryAt = now
                     try? await self.sendControlFrame(FF55Codec.scaleStatusRequest)
                 }
+                self.tickBridgeScaleAutoReconnect(now: now)
                 if self.runStatus == .idle {
                     if self.usesLITAStageProtocol {
                         // LITA 机身物理 M 键 / 面板会改变设定温度（如约 94°C）：待机且队列空闲时每 3s 同步一次参数区，既不抢占泵控与 1419，又能及时反映机身设定
@@ -3698,6 +3763,7 @@ final class MachineManager: ObservableObject {
                 }
             case .scaleConnected(let name):
                 if !isGrinderOnly(name) {
+                    noteBridgeScaleRemembered(name)
                     connectedScaleName = name
                     if !foundScaleNames.contains(name) { foundScaleNames.append(name) }
                 }
@@ -3705,6 +3771,7 @@ final class MachineManager: ObservableObject {
                 if connectedScaleName == name || connectedScaleName == nil { connectedScaleName = nil }
             case .scaleStatus(let name):
                 connectedScaleName = name
+                if let name { noteBridgeScaleRemembered(name) }
                 if let name, !foundScaleNames.contains(name) { foundScaleNames.append(name) }
             case .grinderFound(let name):
                 if !foundGrinderNames.contains(name) { foundGrinderNames.append(name) }
@@ -3775,6 +3842,7 @@ final class MachineManager: ObservableObject {
     }
 
     func setScaleBridgeEnabled(_ enabled: Bool) async throws {
+        bridgeScaleManualStopped = !enabled
         if isMockMode {
             integrationFlags = enabled ? (integrationFlags | 0x04) : (integrationFlags & ~0x04)
             return
@@ -3799,6 +3867,13 @@ final class MachineManager: ObservableObject {
     }
 
     func connectMachineScale(named name: String) async throws {
+        if !isGrinderOnly(name) {
+            bridgeScaleManualStopped = false
+            if FF55Codec.isScaleName(name) {
+                noteBridgeScaleRemembered(name, notifyAlways: true)
+            }
+            lastBridgeAutoConnectAt = Date()
+        }
         if isMockMode {
             if FF55Codec.isGrinderName(name) { connectedGrinderName = name; grinderOperationStatus = 0 }
             else { connectedScaleName = name }
@@ -3816,6 +3891,7 @@ final class MachineManager: ObservableObject {
     }
 
     func disconnectMachineScale() async throws {
+        bridgeScaleManualStopped = true
         if isMockMode { connectedScaleName = nil; return }
         guard let name = connectedScaleName else { return }
         try await sendControlFrame(FF55Codec.disconnectAccessory(name: name))

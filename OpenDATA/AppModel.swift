@@ -166,6 +166,16 @@ final class AppModel: ObservableObject {
         closedLoop.autonomy = AutonomyLevel(rawValue: loadedSettings.defaultAutonomyRaw) ?? .l2SemiAuto
 
         wireCallbacks()
+        // 秤自动重连初始恢复（仅在 init 执行一次，避免 SwiftUI onAppear 多次触发重置）
+        scale.autoReconnectEnabled = loadedSettings.scaleAutoReconnect
+        machine.bridgeScaleAutoReconnectEnabled = loadedSettings.scaleAutoReconnect
+        machine.restoreRememberedBridgeScale(loadedSettings.lastBridgeScaleName)
+        if loadedSettings.scaleAutoReconnect,
+           let uid = UUID(uuidString: loadedSettings.lastDirectScaleUUID),
+           let kind = DirectScaleKind(rawValue: loadedSettings.lastDirectScaleKindRaw) {
+            let nm = loadedSettings.lastDirectScaleName.isEmpty ? kind.title : loadedSettings.lastDirectScaleName
+            scale.restoreRememberedCandidate(id: uid, name: nm, kind: kind)
+        }
         applySettingsToChildren()
         wireUnionModelCallbacks()
         pourOverRunner.onStopFailure = { [weak self] msg in
@@ -176,6 +186,28 @@ final class AppModel: ObservableObject {
     }
 
     private func wireCallbacks() {
+        scale.onDirectScaleRemembered = { [weak self] c in
+            guard let self else { return }
+            if self.settings.lastDirectScaleUUID != c.id.uuidString || self.settings.lastDirectScaleName != c.name || self.settings.lastDirectScaleKindRaw != c.kind.rawValue {
+                self.settings.lastDirectScaleUUID = c.id.uuidString
+                self.settings.lastDirectScaleName = c.name
+                self.settings.lastDirectScaleKindRaw = c.kind.rawValue
+            }
+        }
+        machine.onBridgeScaleRemembered = { [weak self] name in
+            guard let self else { return }
+            if self.settings.lastBridgeScaleName != name {
+                self.settings.lastBridgeScaleName = name
+            }
+        }
+        scale.shouldYieldToBridgeScale = { [weak self] in
+            guard let self, let name = self.machine.connectedScaleName, !name.isEmpty else { return false }
+            return true
+        }
+        machine.isDirectScaleActiveForBridgeMutex = { [weak self] in
+            guard let self else { return false }
+            return self.scale.isConnected && !self.scale.isDemoScale
+        }
         machine.onLastPeripheral = { [weak self] id in
             guard let self else { return }
             self.settings.lastPeripheralID = id?.uuidString ?? ""
@@ -258,6 +290,8 @@ final class AppModel: ObservableObject {
         machine.weightSource = settings.weightSource
         machine.formatOverride = settings.profileFormatOverride
         machine.autoReconnect = settings.autoReconnect
+        scale.autoReconnectEnabled = settings.scaleAutoReconnect
+        machine.bridgeScaleAutoReconnectEnabled = settings.scaleAutoReconnect
         machine.waterSupplyMode = settings.waterSupplyMode
         closedLoop.bean = settings.beanInput
     }

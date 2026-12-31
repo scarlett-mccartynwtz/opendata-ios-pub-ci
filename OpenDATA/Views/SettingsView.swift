@@ -201,6 +201,7 @@ struct SettingsView: View {
                         set: { v in model.settings.isMockMode = v; machine.setMockMode(v) }
                     ))
                     Toggle("自动重连上次咖啡机", isOn: $model.settings.autoReconnect)
+                    Toggle("电子秤断开后自动重连", isOn: $model.settings.scaleAutoReconnect)
                     Picker("曲线协议格式覆盖", selection: $model.settings.profileFormatOverride) {
                         Text("自动（按固件判断）").tag("auto")
                         Text("经典格式").tag("legacy")
@@ -656,7 +657,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本").font(.subheadline)
                         Spacer()
-                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.12.4") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "72")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
+                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.12.5") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "73")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
                     }
                     Text("本 App 基于 OpenHOYI（GPL-2.0-only）的界面、图标、表盘、提示词与工具/权限架构移植并适配温豆季 DATA-S，非 OpenHOYI 或温豆季官方出品。协议实现参考公开开源社区资料，尚未经你的真机全面回归，请先使用演示模式和小粉量测试。")
                         .font(.caption2).foregroundStyle(Theme.muted)

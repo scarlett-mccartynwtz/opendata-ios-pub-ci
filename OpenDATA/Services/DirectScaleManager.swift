@@ -37,6 +37,8 @@ private final class ScaleBLETransport: NSObject, CBCentralManagerDelegate, CBPer
     private var manualDisconnect = false
     private var connectInProgress = false
     private var diagnosticUUIDs: [String] = []
+    private var autoConnectSearchTarget: DirectScaleCandidate?
+    private var autoConnectSearchTimeoutTask: Task<Void, Never>?
 
     override init() {
         super.init()
@@ -74,7 +76,8 @@ private final class ScaleBLETransport: NSObject, CBCentralManagerDelegate, CBPer
     func connect(candidate: DirectScaleCandidate) {
         guard central.state == .poweredOn else { onError?("蓝牙未开启或权限受限"); return }
         guard let p = peripherals[candidate.id] ?? central.retrievePeripherals(withIdentifiers: [candidate.id]).first else {
-            onError?("找不到该电子秤，请点右上角「扫描」后重试")
+            // retrievePeripherals 找不到（App 冷启动系统未缓存 / Acaia 未缓存服务）：自动开启定向扫描按 UUID 找回并连接，不再直接报错放弃
+            beginTargetedSearchForConnect(candidate)
             return
         }
         // 同一台秤处于已连接/连接中时，不能边 cancelPeripheralConnection 边立刻 connect（Acaia 单连接模块会拒绝或刚连上即被拆断）。
@@ -101,7 +104,33 @@ private final class ScaleBLETransport: NSObject, CBCentralManagerDelegate, CBPer
         startFreshConnect(candidate, peripheral: p)
     }
 
+    private func beginTargetedSearchForConnect(_ candidate: DirectScaleCandidate) {
+        autoConnectSearchTarget = candidate
+        autoConnectSearchTimeoutTask?.cancel()
+        central.stopScan()
+        if central.state == .poweredOn {
+            central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        }
+        onError?("正在自动搜索 \(candidate.name) 并等待连接…")
+        autoConnectSearchTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            guard self.autoConnectSearchTarget?.id == candidate.id else { return }
+            self.autoConnectSearchTarget = nil
+            self.autoConnectSearchTimeoutTask = nil
+            self.stopScan()
+            // 触发外层 onDisconnected 以推进下一轮退避重连
+            if let active = self.active, active.identifier == candidate.id {
+                return
+            }
+            self.onDisconnected?("暂未搜到目标电子秤广播")
+        }
+    }
+
     private func startFreshConnect(_ candidate: DirectScaleCandidate, peripheral p: CBPeripheral) {
+        autoConnectSearchTarget = nil
+        autoConnectSearchTimeoutTask?.cancel()
+        autoConnectSearchTimeoutTask = nil
         reconnectKickoffWork?.cancel()
         reconnectKickoffWork = nil
         pendingReconnectCandidate = nil
@@ -121,6 +150,9 @@ private final class ScaleBLETransport: NSObject, CBCentralManagerDelegate, CBPer
 
     func disconnect() {
         manualDisconnect = true
+        autoConnectSearchTarget = nil
+        autoConnectSearchTimeoutTask?.cancel()
+        autoConnectSearchTimeoutTask = nil
         pendingReconnectCandidate = nil
         reconnectKickoffWork?.cancel()
         reconnectKickoffWork = nil
@@ -217,8 +249,19 @@ private final class ScaleBLETransport: NSObject, CBCentralManagerDelegate, CBPer
         let name = (localName?.isEmpty == false ? localName! : (peripheral.name ?? ""))
         let uuids = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID])?.map { $0.uuidString } ?? []
         let mfg = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
-        guard let k = DirectScaleClassifier.classify(name: name, serviceUUIDs: uuids, manufacturerData: mfg) else { return }
+        // 先缓存 peripheral 对象：即使广播名被用户自定义导致 classify 不识别，定向 UUID 重连仍能找到并连上
         peripherals[peripheral.identifier] = peripheral
+        if let target = autoConnectSearchTarget, peripheral.identifier == target.id {
+            autoConnectSearchTarget = nil
+            autoConnectSearchTimeoutTask?.cancel()
+            autoConnectSearchTimeoutTask = nil
+            stopScan()
+            let liveName = (name.isEmpty ? target.name : name)
+            let updated = DirectScaleCandidate(id: target.id, name: liveName, kind: target.kind, rssi: RSSI.intValue)
+            startFreshConnect(updated, peripheral: peripheral)
+            return
+        }
+        guard let k = DirectScaleClassifier.classify(name: name, serviceUUIDs: uuids, manufacturerData: mfg) else { return }
         let displayName = name.isEmpty ? k.title : name
         onDiscover?(DirectScaleCandidate(id: peripheral.identifier, name: displayName, kind: k, rssi: RSSI.intValue))
     }
@@ -488,6 +531,16 @@ final class DirectScaleManager: ObservableObject {
     private var connectAttempt = 0
     var machineWeightProvider: (() -> (weight: Double, flow: Double))? = nil
 
+    // ==================== 直连秤自动重连（秤关机再开机自动连回） ====================
+    var autoReconnectEnabled: Bool = true
+    private(set) var rememberedCandidate: DirectScaleCandidate?
+    private var userManualDisconnect = false
+    private var nextReconnectAt: Date = .distantFuture
+    private var reconnectFailureCount = 0
+    private var reconnectSupervisorTask: Task<Void, Never>?
+    var onDirectScaleRemembered: ((DirectScaleCandidate) -> Void)? = nil
+    var shouldYieldToBridgeScale: (@MainActor () -> Bool)? = nil
+
     init() {
         transport.onDiscover = { [weak self] c in
             Task { @MainActor in
@@ -526,6 +579,7 @@ final class DirectScaleManager: ObservableObject {
                 } else {
                     self.statusText = "未连接直连电子秤"
                 }
+                self.scheduleReconnectAfterDrop()
             }
         }
         transport.onReady = { [weak self] k in
@@ -541,6 +595,50 @@ final class DirectScaleManager: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 150_000_000)
                 self?.stepDemoScale()
+            }
+        }
+        startReconnectSupervisor()
+    }
+
+    func restoreRememberedCandidate(id: UUID, name: String, kind: DirectScaleKind) {
+        rememberedCandidate = DirectScaleCandidate(id: id, name: name, kind: kind, rssi: -70)
+        userManualDisconnect = false
+        reconnectFailureCount = 0
+        nextReconnectAt = Date().addingTimeInterval(2.0)
+    }
+
+    private func scheduleReconnectAfterDrop() {
+        guard !userManualDisconnect, autoReconnectEnabled, !isDemoScale, let target = rememberedCandidate else { return }
+        reconnectFailureCount = min(8, reconnectFailureCount + 1)
+        let backoff: Double
+        switch reconnectFailureCount {
+        case 1: backoff = 2.0
+        case 2: backoff = 4.0
+        case 3: backoff = 6.0
+        default: backoff = 10.0
+        }
+        nextReconnectAt = Date().addingTimeInterval(backoff)
+        statusText = "秤已断开，\(Int(backoff)) 秒后自动重连 \(target.name)…"
+    }
+
+    private func startReconnectSupervisor() {
+        if reconnectSupervisorTask != nil { return }
+        reconnectSupervisorTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !Task.isCancelled else { return }
+                guard self.autoReconnectEnabled, !self.userManualDisconnect, !self.isConnected, !self.isDemoScale,
+                      let target = self.rememberedCandidate else { continue }
+                let now = Date()
+                guard now >= self.nextReconnectAt else { continue }
+                if self.shouldYieldToBridgeScale?() == true {
+                    self.nextReconnectAt = now.addingTimeInterval(6.0)
+                    continue
+                }
+                // 40s 兜底（自动重连的 pending connect 超时为 35s，正常超时回调会更早触发 scheduleReconnectAfterDrop）
+                self.nextReconnectAt = now.addingTimeInterval(40.0)
+                self.statusText = "正在自动重连 \(target.name)…"
+                self.connectInternal(candidate: target, isAuto: true)
             }
         }
     }
@@ -572,6 +670,15 @@ final class DirectScaleManager: ObservableObject {
     }
 
     func connect(candidate: DirectScaleCandidate) {
+        userManualDisconnect = false
+        rememberedCandidate = candidate
+        reconnectFailureCount = 0
+        nextReconnectAt = .distantFuture
+        onDirectScaleRemembered?(candidate)
+        connectInternal(candidate: candidate, isAuto: false)
+    }
+
+    private func connectInternal(candidate: DirectScaleCandidate, isAuto: Bool) {
         disconnectDemoOnly()
         stopAcaiaSession()
         acaiaLivenessNotice = nil
@@ -587,23 +694,32 @@ final class DirectScaleManager: ObservableObject {
         statusText = "正在连接 \(candidate.name)（信号 \(candidate.rssi) dBm）…"
         transport.connect(candidate: candidate)
 
-        // 18 秒连接+订阅超时保护，避免无限卡在“正在连接/未连接”
+        // 手动连接：18 秒超时保护；自动重连：给 iOS pending connect 35 秒挂起等待窗口（秤开机广播时系统会立即连上），到期未上线再退避重试
+        let timeoutNs: UInt64 = isAuto ? 35_000_000_000 : 18_000_000_000
         Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 18_000_000_000)
-            guard let self else { return }
+            try? await Task.sleep(nanoseconds: timeoutNs)
+            guard let self, !Task.isCancelled else { return }
             guard self.connectAttempt == myAttempt, !self.isConnected else { return }
             self.transport.disconnect()
             self.connectingCandidateID = nil
-            let brand = candidate.kind == .acaia ? "Acaia" : (candidate.kind == .bookoo ? "BOOKOO" : "泰摩")
-            if candidate.rssi <= -85 {
-                self.statusText = "连接超时：信号偏弱（\(candidate.rssi) dBm）。请把手机靠近电子秤 1 米内、关闭 \(brand) 官方 App 后重试"
+            if isAuto {
+                // transport.disconnect() 会同步触发 onDisconnected，外层异步调度 scheduleReconnectAfterDrop
+                self.statusText = "秤尚未上线，继续自动搜索 \(candidate.name)…"
             } else {
-                self.statusText = "连接超时：请确认电子秤已开机、未连接 \(brand) 官方 App 或其他手机（若弹出蓝牙配对框请点允许）"
+                let brand = candidate.kind == .acaia ? "Acaia" : (candidate.kind == .bookoo ? "BOOKOO" : "泰摩")
+                if candidate.rssi <= -85 {
+                    self.statusText = "连接超时：信号偏弱（\(candidate.rssi) dBm）。请把手机靠近电子秤 1 米内、关闭 \(brand) 官方 App 后重试"
+                } else {
+                    self.statusText = "连接超时：请确认电子秤已开机、未连接 \(brand) 官方 App 或其他手机（若弹出蓝牙配对框请点允许）"
+                }
             }
         }
     }
 
     func connectDemoScale(kind: DirectScaleKind = .bookoo) {
+        userManualDisconnect = true
+        rememberedCandidate = nil
+        nextReconnectAt = .distantFuture
         connectAttempt += 1
         connectingCandidateID = nil
         stopAcaiaSession()
@@ -630,6 +746,9 @@ final class DirectScaleManager: ObservableObject {
     }
 
     func disconnect() {
+        userManualDisconnect = true
+        rememberedCandidate = nil
+        nextReconnectAt = .distantFuture
         connectAttempt += 1
         connectingCandidateID = nil
         stopAcaiaSession()
@@ -660,6 +779,8 @@ final class DirectScaleManager: ObservableObject {
 
     private func didBecomeReady(kind: DirectScaleKind) {
         self.kind = kind
+        reconnectFailureCount = 0
+        nextReconnectAt = .distantFuture
         isConnected = true
         isDemoScale = false
         isScanning = false

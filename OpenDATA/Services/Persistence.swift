@@ -220,6 +220,11 @@ struct AppSettings: Codable {
     var beanInput: BeanProfileInput = BeanProfileInput()
     var favorites: [String] = []
     var waterSupplyMode: String = "tank"
+    var scaleAutoReconnect: Bool = true
+    var lastDirectScaleUUID: String = ""
+    var lastDirectScaleName: String = ""
+    var lastDirectScaleKindRaw: String = ""
+    var lastBridgeScaleName: String = ""
 
     // 保养提醒与上次保养时间（纯本地提醒，与机身清洁参数读写分离）
     var lastDailyCleanAt: Date? = nil
@@ -293,6 +298,7 @@ struct AppSettings: Codable {
         case mcpAllowPropose, mcpAllowWriteCurves, mcpAllowWriteBeans, mcpAllowWriteNotes, mcpAllowDisconnect
         case defaultBeanIDString, skipDefaultBeanNextShot, curveSmoothingEnabled
         case waterSupplyMode
+        case scaleAutoReconnect, lastDirectScaleUUID, lastDirectScaleName, lastDirectScaleKindRaw, lastBridgeScaleName
         case lastDailyCleanAt, lastDeepCleanAt, dailyCleanReminderOn, deepCleanReminderOn
         case dailyCleanIntervalDays, deepCleanIntervalDays
     }
@@ -349,6 +355,11 @@ struct AppSettings: Codable {
         mcpAllowWriteNotes = try c.decodeIfPresent(Bool.self, forKey: .mcpAllowWriteNotes) ?? d.mcpAllowWriteNotes
         mcpAllowDisconnect = try c.decodeIfPresent(Bool.self, forKey: .mcpAllowDisconnect) ?? d.mcpAllowDisconnect
         waterSupplyMode = try c.decodeIfPresent(String.self, forKey: .waterSupplyMode) ?? d.waterSupplyMode
+        scaleAutoReconnect = try c.decodeIfPresent(Bool.self, forKey: .scaleAutoReconnect) ?? d.scaleAutoReconnect
+        lastDirectScaleUUID = try c.decodeIfPresent(String.self, forKey: .lastDirectScaleUUID) ?? d.lastDirectScaleUUID
+        lastDirectScaleName = try c.decodeIfPresent(String.self, forKey: .lastDirectScaleName) ?? d.lastDirectScaleName
+        lastDirectScaleKindRaw = try c.decodeIfPresent(String.self, forKey: .lastDirectScaleKindRaw) ?? d.lastDirectScaleKindRaw
+        lastBridgeScaleName = try c.decodeIfPresent(String.self, forKey: .lastBridgeScaleName) ?? d.lastBridgeScaleName
         lastDailyCleanAt = try c.decodeIfPresent(Date.self, forKey: .lastDailyCleanAt)
         lastDeepCleanAt = try c.decodeIfPresent(Date.self, forKey: .lastDeepCleanAt)
         dailyCleanReminderOn = try c.decodeIfPresent(Bool.self, forKey: .dailyCleanReminderOn) ?? d.dailyCleanReminderOn
