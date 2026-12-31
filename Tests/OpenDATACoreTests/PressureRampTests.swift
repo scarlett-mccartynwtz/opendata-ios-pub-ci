@@ -133,7 +133,7 @@ final class PressureRampTests: XCTestCase {
     }
 
     func testStageWeightStepperUsesRampPressure() {
-        let s = BrewStage(label: "斜坡", duration: 10, priority: .pressure, pressure: 9, pressureRampEnabled: true, pressureRampStartBar: 1, stageWeightG: 36)
+        let s = BrewStage(label: "斜坡", duration: 10, priority: .pressure, pressure: 9, stageWeightG: 36, pressureRampEnabled: true, pressureRampStartBar: 1)
         var stepper = StageWeightStepper(stages: [s], primaryMode: .pressure)
         let d0 = stepper.step(dt: 0.05, netWeightG: 0, scaleFresh: true, netPumpedMl: 0,
                               finishKind: .weight, finishValue: 60, preDripG: 0, wallElapsedS: 0.05)
