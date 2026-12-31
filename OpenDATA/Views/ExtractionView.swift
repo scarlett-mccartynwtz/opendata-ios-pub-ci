@@ -199,7 +199,6 @@ struct ExtractionRunningView: View {
     @State private var autoSetTemp = true
     @State private var showBeanSheet = false
     @State private var showManualSheet = false
-    @State private var showPressureRampSheet = false
     @State private var showToolsMenu = false
     @State private var showSeriesSheet = false
     @State private var showDoseSheet = false
@@ -413,12 +412,6 @@ struct ExtractionRunningView: View {
             if overrideProfile == nil { resetPreviewAfterSwitch(clearSamples: false) }
         }
         .sheet(isPresented: $showManualSheet) { ManualControlSheet() }
-        .sheet(isPresented: $showPressureRampSheet) {
-            PressureRampEditorSheet(
-                machine: machine, model: model, maxPressureBar: model.settings.maxAutoPressure,
-                onSaveAndStart: { startPressureRampFromCard() }
-            )
-        }
         .sheet(isPresented: $showToolsMenu) {
             ExtractionToolsMenuSheet(
                 fixedAxes: $fixedAxes, showTargets: $showTargets, showStageLabels: $showStageLabels,
@@ -1134,48 +1127,46 @@ struct ExtractionRunningView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
-                ScrollView(showsIndicators: false) {
-                    VStack(spacing: 8) {
-                        if machine.isFreeSessionInteractive || machine.isFreeModeTransitioning {
-                            benchSideSummaryCard
-                            freehandLiveDeck(compact: true)
-                            actionButtonsRow
-                        } else if benchRunStatus == .profile || benchRunStatus == .manual {
-                            benchSideSummaryCard
-                            freehandTakeoverCard(compact: true)
-                            actionButtonsRow
+                VStack(spacing: 8) {
+                    if machine.isFreeSessionInteractive || machine.isFreeModeTransitioning {
+                        benchSideSummaryCard
+                        freehandLiveDeck(compact: true)
+                        actionButtonsRow
+                    } else if benchRunStatus == .profile || benchRunStatus == .manual {
+                        benchSideSummaryCard
+                        freehandTakeoverCard(compact: true)
+                        actionButtonsRow
+                    } else {
+                        extractionModePickerBar(compact: true)
+                        if freehandModePref {
+                            freehandUnifiedCard(compact: true)
                         } else {
-                            extractionModePickerBar(compact: true)
-                            if freehandModePref {
-                                freehandUnifiedCard(compact: true)
-                            } else {
-                                benchSideSummaryCard
+                            benchSideSummaryCard
+                        }
+                        actionButtonsRow
+                        HStack(spacing: 8) {
+                            Button { showBeanSheet = true } label: {
+                                Text("选豆").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.studioInk(scheme))
+                                    .frame(maxWidth: .infinity).frame(height: 32)
+                                    .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 8))
+                                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.studioBorder(scheme)))
                             }
-                            actionButtonsRow
-                            HStack(spacing: 8) {
-                                Button { showBeanSheet = true } label: {
-                                    Text("选豆").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.studioInk(scheme))
-                                        .frame(maxWidth: .infinity).frame(height: 32)
-                                        .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 8))
-                                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.studioBorder(scheme)))
-                                }
-                                Button { showManualSheet = true } label: {
-                                    Text("手动控制").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.studioInk(scheme))
-                                        .frame(maxWidth: .infinity).frame(height: 32)
-                                        .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 8))
-                                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.studioBorder(scheme)))
-                                }
-                            }
-                            if effectiveFreehandPref, let blocker = freeHandStartBlocker {
-                                Text(blocker).font(.system(size: 10)).foregroundColor(Theme.studioMuted(scheme)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                            } else if !effectiveFreehandPref, !canStartNow, !isLiveRunning {
-                                Text(startBlockerReason).font(.system(size: 10)).foregroundColor(Theme.studioMuted(scheme)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                            Button { showManualSheet = true } label: {
+                                Text("手动控制").font(.system(size: 12, weight: .medium)).foregroundColor(Theme.studioInk(scheme))
+                                    .frame(maxWidth: .infinity).frame(height: 32)
+                                    .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 8))
+                                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.studioBorder(scheme)))
                             }
                         }
+                        if effectiveFreehandPref, let blocker = freeHandStartBlocker {
+                            Text(blocker).font(.system(size: 10)).foregroundColor(Theme.studioMuted(scheme)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                        } else if !effectiveFreehandPref, !canStartNow, !isLiveRunning {
+                            Text(startBlockerReason).font(.system(size: 10)).foregroundColor(Theme.studioMuted(scheme)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                        }
                     }
+                    Spacer(minLength: 0)
                 }
                 .frame(width: 248)
-                .frame(maxHeight: .infinity, alignment: .top)
             }
             .frame(maxHeight: .infinity)
 
@@ -1786,9 +1777,6 @@ struct ExtractionRunningView: View {
             if isHostSess {
                 return machine.hostCurveStatusNote.isEmpty ? "托管曲线运行中：滑动手动可平滑接管，图内点线为限幅上限。" : machine.hostCurveStatusNote
             }
-            if !machine.pressureRampStatusNote.isEmpty && (machine.pressureRampEnabled || machine.pressureRampActive) {
-                return machine.pressureRampStatusNote
-            }
             if let fh = fhInfoText { return fh }
             if isHandActive && machine.freeLimitEnabled {
                 if machine.limitEngagedNow {
@@ -1976,9 +1964,6 @@ struct ExtractionRunningView: View {
             .allowsHitTesting(machine.capabilities.supportsFlowControl)
             .accessibilityIdentifier("handLimitRowFixed")
 
-            // 5.6 压力斜坡行（常驻固定高度：开关 + 参数摘要 + 执行/停止，所有状态行数与行高完全一致）
-            pressureRampRow(compact: compact, isTrans: isTrans, isHandActive: isHandActive, mode: mode)
-
             // 6. 自动停萃与去皮行（控件占位恒定，不随开关伸缩）
             HStack(spacing: 8) {
                 Button {
@@ -2053,125 +2038,6 @@ struct ExtractionRunningView: View {
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.pressureBlue.opacity(isHandActive ? 0.45 : 0.3), lineWidth: 1.2))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("freehandUnifiedCard")
-    }
-
-    private func pressureRampRow(compact: Bool, isTrans: Bool, isHandActive: Bool, mode: StagePriority) -> some View {
-        let cfg = machine.pressureRampConfigSnapshot(maxPressureBar: model.settings.maxAutoPressure)
-        let isRamping = machine.pressureRampPhase == .ramping
-        let btnText = isRamping ? "停斜坡" : ((isHandActive && mode == .pressure) ? "执行斜坡" : "斜坡开萃")
-        return HStack(spacing: compact ? 5 : 8) {
-            Button {
-                machine.pressureRampEnabled.toggle()
-            } label: {
-                HStack(spacing: 2) {
-                    Circle().fill(machine.pressureRampEnabled ? Color.white : Theme.studioMuted(scheme)).frame(width: 5, height: 5)
-                    Text("斜坡")
-                        .font(.system(size: compact ? 10 : 11.5, weight: .bold))
-                }
-                .foregroundColor(machine.pressureRampEnabled ? Color.white : Theme.studioMuted(scheme))
-                .frame(width: compact ? 42 : 50, height: 24)
-                .background(machine.pressureRampEnabled ? Theme.pressureBlue : Theme.actionIdleBg(scheme))
-                .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("pressureRampToggleBtn")
-
-            Button {
-                showPressureRampSheet = true
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: "arrow.up.right.and.arrow.down.left")
-                        .font(.system(size: compact ? 8.5 : 9.5))
-                    Text(cfg.shortSummaryText)
-                        .font(.system(size: compact ? 10.5 : 11.5, weight: .semibold).monospacedDigit())
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                }
-                .foregroundColor(Theme.studioInk(scheme))
-                .padding(.horizontal, compact ? 6 : 9)
-                .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24)
-                .background(Theme.actionIdleBg(scheme))
-                .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("pressureRampParamsBtn")
-
-            Button {
-                if isRamping {
-                    machine.stopPressureRampKeepTarget()
-                } else {
-                    startPressureRampFromCard()
-                }
-            } label: {
-                Text(btnText)
-                    .font(.system(size: compact ? 10 : 11, weight: .bold))
-                    .foregroundColor(isRamping ? Color.white : Theme.studioInk(scheme))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .frame(width: compact ? 56 : 66, height: 24)
-                    .background(isRamping ? Theme.stopRed : Theme.actionIdleBg(scheme))
-                    .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(isTrans && !isRamping)
-            .opacity((isTrans && !isRamping) ? 0.6 : 1.0)
-            .accessibilityIdentifier("pressureRampRunBtn")
-        }
-        .frame(height: compact ? 30 : 34)
-    }
-
-    private func startPressureRampFromCard() {
-        if !machine.supportsFreehandSlider { notifyLITALiveUnsupported(); return }
-        guard !fhActionBusy, !takeoverInFlight else { return }
-        let inPressFree = machine.isFreeSessionInteractive && machine.freeSessionMode == .pressure
-        if !inPressFree {
-            if let blocker = freeHandStartBlocker {
-                model.showToast(blocker)
-                return
-            }
-            if finished { resetForNextCup() }
-            startAbortedNoBrew = false
-            startError = nil
-            bodyIdleTicks = 0
-            userStopRequested = false
-            stopUnconfirmed = false
-            freeSessionLocked = true
-            sessionWasFreeHand = true
-            fhSwitchMode = .pressure
-            fhAutoStop = model.freeAutoStopEnabled
-            fhTargetWeight = model.freeAutoStopWeightG
-            isStarting = true
-            startAbortedNoBrew = false
-            startStageText = ""
-            fhInfoText = nil
-        } else {
-            fhSwitchMode = .pressure
-        }
-        Task { @MainActor in
-            do {
-                if !inPressFree {
-                    model.freeAutoStopEnabled = fhAutoStop
-                    model.freeAutoStopWeightG = fhTargetWeight
-                    await model.prepareScaleZeroBeforeBrew()
-                    model.prepareFreshLiveCurveForNextBrew()
-                }
-                try await machine.startPressureRampFromUI(userMaxPressureBar: model.settings.maxAutoPressure)
-                sawRunning = true
-                finished = false
-                completedShot = nil
-                isStarting = false
-                startStageText = ""
-            } catch {
-                isStarting = false
-                startStageText = ""
-                if !inPressFree { clearFailedStartSessionFlagsIfIdle() }
-                if case ModbusProtocolError.cancelled = error {
-                    // 用户主动停止打断，静默复位
-                } else {
-                    model.showToast("压力斜坡启动未完成：\(error.localizedDescription)")
-                }
-            }
-        }
     }
 
     private func fixedPresetBtn(label: String, action: @escaping () -> Void) -> some View {
@@ -3557,180 +3423,3 @@ struct ManualControlSheet: View {
     }
 }
 
-private struct PressureRampEditorSheet: View {
-    @ObservedObject var machine: MachineManager
-    @ObservedObject var model: AppModel
-    let maxPressureBar: Double
-    var onSaveAndStart: () -> Void
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var startBar: Double = 1.0
-    @State private var targetBar: Double = 9.0
-    @State private var durationSec: Double = 5.0
-
-    private var ceilingBar: Double { min(12.0, max(4.0, maxPressureBar)) }
-    private var previewConfig: PressureRampConfig {
-        PressureRampConfig(startBar: startBar, targetBar: targetBar, durationSec: durationSec).normalized(maxPressureBar: ceilingBar)
-    }
-
-    var body: some View {
-        NavigationView {
-            Form {
-                Section {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("\(previewConfig.directionLabel)：\(String(format: "%.1f", previewConfig.startBar)) → \(String(format: "%.1f", previewConfig.targetBar)) bar")
-                            .font(.title3.bold())
-                        Text("在 \(previewConfig.durationText) 秒内线性\(previewConfig.directionLabel)，完成后保持目标压力直到手动停萃")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    .padding(.vertical, 2)
-                }
-
-                Section(header: Text("起始压力（bar）")) {
-                    HStack {
-                        Button { startBar = max(0, startBar - 0.5) } label: { Image(systemName: "minus.circle.fill") }
-                            .buttonStyle(.borderless)
-                        Slider(value: $startBar, in: 0...ceilingBar, step: 0.1)
-                        Button { startBar = min(ceilingBar, startBar + 0.5) } label: { Image(systemName: "plus.circle.fill") }
-                            .buttonStyle(.borderless)
-                        Text(String(format: "%.1f", startBar))
-                            .font(.body.monospacedDigit().bold())
-                            .frame(width: 40, alignment: .trailing)
-                    }
-                    Button {
-                        let live = machine.telemetry.pressureBar
-                        startBar = (min(ceilingBar, max(0, live)) * 10).rounded() / 10
-                    } label: {
-                        Text("以当前实测压力为起点（\(String(format: "%.1f", machine.telemetry.pressureBar)) bar）")
-                            .font(.subheadline)
-                    }
-                }
-
-                Section(header: Text("目标压力（bar）")) {
-                    HStack {
-                        Button { targetBar = max(0, targetBar - 0.5) } label: { Image(systemName: "minus.circle.fill") }
-                            .buttonStyle(.borderless)
-                        Slider(value: $targetBar, in: 0...ceilingBar, step: 0.1)
-                        Button { targetBar = min(ceilingBar, targetBar + 0.5) } label: { Image(systemName: "plus.circle.fill") }
-                            .buttonStyle(.borderless)
-                        Text(String(format: "%.1f", targetBar))
-                            .font(.body.monospacedDigit().bold())
-                            .frame(width: 40, alignment: .trailing)
-                    }
-                    HStack(spacing: 8) {
-                        ForEach([3.0, 6.0, 9.0], id: \.self) { p in
-                            Button {
-                                targetBar = min(ceilingBar, p)
-                            } label: {
-                                Text("\(Int(p)) bar")
-                                    .font(.caption.bold())
-                                    .frame(maxWidth: .infinity).frame(height: 28)
-                                    .background(Color.secondary.opacity(0.15))
-                                    .clipShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-
-                Section(header: Text("渐变时长（秒）")) {
-                    HStack {
-                        Button { durationSec = max(1, durationSec - 1) } label: { Image(systemName: "minus.circle.fill") }
-                            .buttonStyle(.borderless)
-                        Slider(value: $durationSec, in: 1...PressureRampConfig.maxDurationSec, step: 0.5)
-                        Button { durationSec = min(PressureRampConfig.maxDurationSec, durationSec + 1) } label: { Image(systemName: "plus.circle.fill") }
-                            .buttonStyle(.borderless)
-                        Text("\(previewConfig.durationText)s")
-                            .font(.body.monospacedDigit().bold())
-                            .frame(width: 44, alignment: .trailing)
-                    }
-                    HStack(spacing: 8) {
-                        ForEach([5.0, 10.0, 15.0, 20.0], id: \.self) { s in
-                            Button {
-                                durationSec = s
-                            } label: {
-                                Text("\(Int(s)) 秒")
-                                    .font(.caption.bold())
-                                    .frame(maxWidth: .infinity).frame(height: 28)
-                                    .background(Color.secondary.opacity(0.15))
-                                    .clipShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-
-                Section(header: Text("一键预设")) {
-                    presetRow(title: "低压起步 1 → 9 bar（5 秒升压）", cfg: .preset5s)
-                    presetRow(title: "更平缓 1 → 9 bar（10 秒升压）", cfg: .preset10s)
-                    presetRow(title: "后段缓降 9 → 4 bar（8 秒降压）", cfg: .presetDown8s)
-                    presetRow(title: "预浸渐升 0 → 6 bar（10 秒升压）", cfg: .presetPreinfusion10s)
-                }
-
-                Section {
-                    Button {
-                        saveParams()
-                        dismiss()
-                    } label: {
-                        Text("仅保存参数")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                    }
-                    Button {
-                        saveParams()
-                        dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                            onSaveAndStart()
-                        }
-                    } label: {
-                        Text("保存并立即执行斜坡")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                    }
-                }
-
-                Section(header: Text("不冲突与使用说明")) {
-                    Text("1. 开关默认关闭；关闭状态下曲线配方、手动定压和普通手滑完全按原逻辑运行。\n2. 开关打开后：若正在压力手滑会立即按设定渐变；若未在压力手滑，点手滑卡上的「斜坡开萃」按钮执行。\n3. 斜坡过程中手推滑杆、按 ±0.5 或点 3/6/9 bar 快捷档，斜坡立即让位给手动，不停泵。\n4. 渐变结束后保持目标压力；关闭斜坡开关或点「停斜坡」即可保持当前压力交还手滑。\n5. LITA 自由模式机身 60 秒会自动结束，因此斜坡时长上限设为 50 秒。")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            }
-            .navigationTitle("压力斜坡设置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") {
-                        saveParams()
-                        dismiss()
-                    }
-                }
-            }
-        }
-        .onAppear {
-            let c = machine.pressureRampConfigSnapshot(maxPressureBar: maxPressureBar)
-            startBar = c.startBar
-            targetBar = c.targetBar
-            durationSec = c.durationSec
-        }
-    }
-
-    @ViewBuilder
-    private func presetRow(title: String, cfg: PressureRampConfig) -> some View {
-        Button {
-            startBar = min(ceilingBar, cfg.startBar)
-            targetBar = min(ceilingBar, cfg.targetBar)
-            durationSec = cfg.durationSec
-        } label: {
-            HStack {
-                Text(title).foregroundColor(.primary)
-                Spacer()
-                Image(systemName: "chevron.right").font(.caption).foregroundColor(.secondary)
-            }
-        }
-    }
-
-    private func saveParams() {
-        machine.updatePressureRampParams(startBar: startBar, targetBar: targetBar, durationSec: durationSec, maxPressureBar: maxPressureBar)
-    }
-}

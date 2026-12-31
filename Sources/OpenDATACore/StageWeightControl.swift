@@ -97,7 +97,7 @@ public struct StageWeightStepper: Equatable, Sendable {
 
     private func targets(for s: BrewStage) -> (main: Double, limit: Double) {
         guard s.priority == primaryMode else { return (0, 0) }
-        let main = primaryMode == .pressure ? max(0, s.pressure) : max(0, s.flow)
+        let main = primaryMode == .pressure ? max(0, s.pressureAt(elapsedS: pumpElapsedS)) : max(0, s.flow)
         let rawLim = primaryMode == .pressure ? max(0, s.flow) : max(0, s.pressure)
         let lim = rawLim >= DualCurveRouter.minimumLimitValue ? rawLim : 0
         return (main, lim)

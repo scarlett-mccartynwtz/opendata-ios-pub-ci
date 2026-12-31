@@ -85,6 +85,9 @@ public enum ProfileCompiler {
             if !s.flow.isFinite || s.flow < 0 || s.flow > maxFlowSafe { issues.append("\(label)流量超出 0–\(Int(maxFlowSafe)) ml/s") }
             if s.priority == .pressure && (s.pressure * 10).rounded() > 255 { issues.append("\(label)压力编码超界") }
             if s.priority == .flow && (s.flow * 10).rounded() > 255 { issues.append("\(label)流量编码超界") }
+            if let rs = s.pressureRampStartBar, (!rs.isFinite || rs < 0 || rs > maxPressureSafe) {
+                issues.append("\(label)压力斜坡起始压力需在 0–\(Int(maxPressureSafe)) bar")
+            }
             if let sw = s.stageWeightG, sw != 0, (!sw.isFinite || sw < 1 || sw > 200) {
                 issues.append("\(label)本段液重目标需为 0（不限）或 1–200 g")
             }
@@ -271,8 +274,9 @@ public enum ProfileCompiler {
         var writes: [RegisterWrite] = [RegisterWrite(address: base, values: header, usesSingleFunction: false)]
         var readback: [ReadbackBlock] = [ReadbackBlock(address: base, expected: header)]
 
-        for (i, s) in profile.stages.enumerated() {
-            let isLast = i == profile.stages.count - 1
+        let nativeStages = expandedNativeProfileStages(for: profile)
+        for (i, s) in nativeStages.enumerated() {
+            let isLast = i == nativeStages.count - 1
             let isFlow = s.priority == .flow
             let p10 = isFlow ? 0 : Int((s.pressure * 10.0).rounded())
             let f10 = isFlow ? Int((s.flow * 10.0).rounded()) : 0

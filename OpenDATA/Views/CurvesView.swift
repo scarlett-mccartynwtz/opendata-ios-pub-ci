@@ -1121,6 +1121,13 @@ private struct StageEditorCard: View, Equatable {
 
     private var isLast: Bool { index == total - 1 }
 
+    private func applyRampPreset(startBar: Double, targetBar: Double, seconds: Int) {
+        stage.pressureRampEnabled = true
+        stage.pressureRampStartBar = startBar
+        stage.pressure = targetBar
+        stage.duration = seconds
+    }
+
     private var limValueOnly: Double { stage.priority == .pressure ? stage.flow : stage.pressure }
 
     private var stageSummaryLine: String {
@@ -1235,6 +1242,74 @@ private struct StageEditorCard: View, Equatable {
                     Text(stage.duration <= 0 ? "时间上限已关闭（0 = 纯按液重）" : "运行 \(stage.duration)s（时间上限）")
                 }
                 .font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            // 压力斜坡（缓升 / 缓降）：仅压力主控阶段显示；开关默认关闭，不影响原曲线
+            if stage.priority == .pressure {
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle(isOn: Binding(
+                        get: { stage.pressureRampEnabled ?? false },
+                        set: { on in
+                            stage.pressureRampEnabled = on
+                            if on {
+                                if stage.pressureRampStartBar == nil { stage.pressureRampStartBar = 1.0 }
+                                if stage.duration < 2 { stage.duration = 5 }
+                                if stage.pressure < 0.1 { stage.pressure = 9.0 }
+                            }
+                        }
+                    )) {
+                        HStack(spacing: 6) {
+                            Text("压力斜坡（缓升 / 缓降）").font(.caption.bold())
+                            if stage.effectivePressureRampEnabled {
+                                Text(stage.pressureRampSummaryText)
+                                    .font(.caption2).foregroundStyle(Theme.adaptiveMuted)
+                            }
+                        }
+                    }
+                    .tint(accent.accent)
+
+                    if stage.pressureRampEnabled ?? false {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text("起始压力")
+                                Spacer()
+                                Text(String(format: "%.1f bar", stage.effectivePressureRampStartBar))
+                                    .font(.subheadline.bold()).foregroundStyle(accent.accent)
+                            }.font(.caption)
+                            Slider(value: Binding(
+                                get: { stage.effectivePressureRampStartBar },
+                                set: { stage.pressureRampStartBar = ($0 * 10).rounded() / 10 }
+                            ), in: 0...min(maxPressure, 12.0), step: 0.1)
+                                .tint(accent.accent)
+                            HStack {
+                                Text("终点压力 = 上方主目标压力")
+                                Spacer()
+                                Text("渐变用时 = 上方运行秒数")
+                            }
+                            .font(.caption2).foregroundStyle(Theme.adaptiveMuted)
+                        }
+
+                        HStack(spacing: 6) {
+                            Button("1→9 · 5秒") { applyRampPreset(startBar: 1.0, targetBar: 9.0, seconds: 5) }
+                            Button("1→9 · 10秒") { applyRampPreset(startBar: 1.0, targetBar: 9.0, seconds: 10) }
+                            Button("9→4 · 8秒") { applyRampPreset(startBar: 9.0, targetBar: 4.0, seconds: 8) }
+                        }
+                        .font(.caption2.bold())
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .tint(accent.accent)
+
+                        if stage.duration > 0 {
+                            Text("在 \(stage.duration) 秒内，压力从 \(String(format: "%.1f", stage.effectivePressureRampStartBar)) bar \(stage.pressureRampDirectionText)到 \(String(format: "%.1f", stage.pressure)) bar。机身原生曲线按每秒微段下发执行；DATA-S 托管限幅运行时连续平滑输出。")
+                                .font(.caption2).foregroundStyle(Theme.adaptiveMuted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text("请把上方运行秒数设为大于 0 秒，斜坡按该秒数推进。")
+                                .font(.caption2).foregroundStyle(Color.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
             }
 
             // 本段液重限制（除时间外的第二个限制：本段秤液重增量达到设定克重即提前跳段，0 为不限）

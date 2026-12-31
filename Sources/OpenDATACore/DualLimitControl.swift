@@ -324,7 +324,7 @@ public enum HostedCurveTimeline {
             let pumpEnd = cursor + dur
             if t < pumpEnd {
                 let isPrimary = s.priority == primaryMode
-                let main = isPrimary ? primaryTargetLocal(s, primaryMode: primaryMode) : 0
+                let main = isPrimary ? max(0, (primaryMode == .pressure ? s.pressureAt(elapsedS: t - cursor) : s.flow)) : 0
                 let lim = isPrimary ? limitTargetLocal(s, primaryMode: primaryMode) : 0
                 return Point(mainTarget: main, limitTarget: lim, isSoak: false, stageIndex: index,
                              stageElapsed: max(0, t - cursor), stageDuration: dur, pastLastStage: false)

@@ -77,10 +77,16 @@ public struct BrewStage: Codable, Hashable, Identifiable, Sendable {
     /// 本阶段液重限制（g，按本段泵水开始后电子秤净增液重计算）。
     /// nil 或 0 表示不设液重限制（仅按本段运行秒数推进）；设置后由 App 托管按「时间到或本段液重到，先到为准」跳段。
     public var stageWeightG: Double?
+    /// 段内压力斜坡开关（可选 Bool? 保证旧曲线 JSON 缺键解码为 nil，完全向后兼容）。
+    /// 开启后本段在运行秒数 duration 内，压力从 pressureRampStartBar 线性缓慢升/降到本段主目标 pressure。
+    public var pressureRampEnabled: Bool?
+    /// 段内压力斜坡起始压力（bar，nil 默认 1.0）。终点为本段 pressure，用时为本段 duration。
+    public var pressureRampStartBar: Double?
 
     public init(id: UUID = UUID(), label: String, duration: Int, priority: StagePriority,
                 pressure: Double = 0, flow: Double = 0, waitAfter: Int = 0,
-                tempC: Double? = nil, targetWaterMl: Double? = nil, stageWeightG: Double? = nil) {
+                tempC: Double? = nil, targetWaterMl: Double? = nil, stageWeightG: Double? = nil,
+                pressureRampEnabled: Bool? = nil, pressureRampStartBar: Double? = nil) {
         self.id = id
         self.label = label
         self.duration = duration
@@ -91,6 +97,8 @@ public struct BrewStage: Codable, Hashable, Identifiable, Sendable {
         self.tempC = tempC
         self.targetWaterMl = targetWaterMl
         self.stageWeightG = stageWeightG
+        self.pressureRampEnabled = pressureRampEnabled
+        self.pressureRampStartBar = pressureRampStartBar
     }
 
     /// 生效的本段液重目标（nil 表示未设本段液重限制）
@@ -205,7 +213,7 @@ public struct BrewProfile: Codable, Hashable, Identifiable, Sendable {
         for (index, s) in stages.enumerated() {
             let pumpEnd = cursor + s.timelineDurationS
             if t < pumpEnd {
-                return (s.priority == .pressure ? s.pressure : 0,
+                return (s.priority == .pressure ? s.pressureAt(elapsedS: t - cursor) : 0,
                         s.priority == .flow ? s.flow : 0, true)
             }
             let isLast = index == stages.count - 1

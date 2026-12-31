@@ -191,22 +191,6 @@ final class MachineManager: ObservableObject {
 
     // 自由手控实时会话状态（萃取中滑动变压/变流）
     @Published var freeSessionMode: StagePriority = .pressure
-    // MARK: 压力斜坡（开关默认关闭；底层跑在标准压力自由手滑会话上，手推滑杆/微调/快捷档立即接管）
-    @Published var pressureRampEnabled: Bool = UserDefaults.standard.bool(forKey: "opendata.pressureRamp.enabled") {
-        didSet {
-            guard pressureRampEnabled != oldValue else { return }
-            UserDefaults.standard.set(pressureRampEnabled, forKey: "opendata.pressureRamp.enabled")
-            handlePressureRampToggleChanged()
-        }
-    }
-    @Published var pressureRampStartBar: Double = UserDefaults.standard.object(forKey: "opendata.pressureRamp.startBar") != nil ? UserDefaults.standard.double(forKey: "opendata.pressureRamp.startBar") : 1.0
-    @Published var pressureRampTargetBar: Double = UserDefaults.standard.object(forKey: "opendata.pressureRamp.targetBar") != nil ? UserDefaults.standard.double(forKey: "opendata.pressureRamp.targetBar") : 9.0
-    @Published var pressureRampDurationSec: Double = UserDefaults.standard.object(forKey: "opendata.pressureRamp.durationSec") != nil ? UserDefaults.standard.double(forKey: "opendata.pressureRamp.durationSec") : 5.0
-    @Published private(set) var pressureRampPhase: PressureRampPhase = .off
-    @Published private(set) var pressureRampStatusNote: String = ""
-    var pressureRampActive: Bool { pressureRampPhase.isActive }
-    private var pressureRampTask: Task<Void, Never>? = nil
-    private var pressureRampGeneration: Int = 0
     @Published var freeTargetPressure: Double = 0.0
     @Published var freeTargetFlow: Double = 0.0
 
@@ -655,7 +639,6 @@ final class MachineManager: ObservableObject {
     }
 
     func disconnect() {
-        resetPressureRampOnStopOrDisconnect()
         cancelLinkSelfRecovery()
         userInitiatedDisconnect = true
         freeTransitionToken = UUID()
@@ -1431,7 +1414,7 @@ final class MachineManager: ObservableObject {
                 let now = Date()
                 // 防饿死：连续写 1419 时限幅外环也必须持续拿到新遥测；托管曲线还需定期读状态线圈以感知机身实体键停机
                 let hostActive = self.isHostCurveActive
-                let manualLimActive = (self.freeLimitEnabled && self.runStatus == .freeVariable) || self.pressureRampActive
+                let manualLimActive = self.freeLimitEnabled && self.runStatus == .freeVariable
                 let telemetryDueEvenIfBusy: TimeInterval = hostActive ? 0.16 : (manualLimActive ? 0.22 : (self.isBrewingLikeState ? 0.45 : 1.5))
                 let forceReadForBusyQueue = now.timeIntervalSince(self.lastBackgroundTelemetryAt) >= telemetryDueEvenIfBusy
                 if idleQueue || forceReadForBusyQueue {
@@ -1961,15 +1944,6 @@ final class MachineManager: ObservableObject {
 
     /// 非阻塞、可高频调用的实时滑杆入口（latest-wins 合并不积压 BLE 队列）
     func setFreeTargetLive(mode: StagePriority, target: Double, userMaxPressureBar: Double = 12.0, immediate: Bool = false) {
-        if pressureRampActive {
-            // 手动推滑/微调/快捷压力档优先：立即终止斜坡，原位移交手动控制权（不停泵、不泄压、不重启会话）
-            pressureRampGeneration &+= 1
-            pressureRampTask?.cancel()
-            pressureRampTask = nil
-            pressureRampPhase = pressureRampEnabled ? .armed : .off
-            pressureRampStatusNote = "已手动接管压力（推滑与按键优先于斜坡）"
-            pendingLiveFreeTarget = nil
-        }
         if mode == .flow && !capabilities.supportsFlowControl {
             return
         }
@@ -2067,7 +2041,6 @@ final class MachineManager: ObservableObject {
 
     /// 一键平滑进入/接管/切换自由手滑会话（支持 idle 新启、freeVariable 换维度、profile/manual 曲线运行中手滑接管）
     func switchOrTakeOverToFreeSession(mode: StagePriority, target: Double, userMaxPressureBar: Double = 12.0) async throws {
-        resetPressureRampOnStopOrDisconnect()
         // 必须在改状态或停泵之前拦截：单泵机型（如 LITA BR）任何变流接管请求直接拒绝，绝不停现有泵或发流量写帧
         if mode == .flow && !capabilities.supportsFlowControl {
             throw ModbusProtocolError.invalidArgument("\(machineModel.displayName) 为单泵机型，不支持切换/接管到变流")
@@ -2245,207 +2218,6 @@ final class MachineManager: ObservableObject {
         switchDidSucceed = true
     }
 
-    // MARK: - 压力斜坡目标发生器（复用压力自由手滑会话，与手动推滑严格互斥）
-
-    private var isInPressureFreeSessionNow: Bool {
-        (runStatus == .freeVariable || (usesLITAStageProtocol && litaFreeSessionLive)) && freeSessionMode == .pressure && !isFreeModeTransitioning
-    }
-
-    func pressureRampConfigSnapshot(maxPressureBar: Double = 12.0) -> PressureRampConfig {
-        PressureRampConfig(startBar: pressureRampStartBar, targetBar: pressureRampTargetBar, durationSec: pressureRampDurationSec)
-            .normalized(maxPressureBar: maxPressureBar)
-    }
-
-    func updatePressureRampParams(startBar: Double, targetBar: Double, durationSec: Double, maxPressureBar: Double = 12.0) {
-        let c = PressureRampConfig(startBar: startBar, targetBar: targetBar, durationSec: durationSec).normalized(maxPressureBar: maxPressureBar)
-        pressureRampStartBar = c.startBar
-        pressureRampTargetBar = c.targetBar
-        pressureRampDurationSec = c.durationSec
-        UserDefaults.standard.set(c.startBar, forKey: "opendata.pressureRamp.startBar")
-        UserDefaults.standard.set(c.targetBar, forKey: "opendata.pressureRamp.targetBar")
-        UserDefaults.standard.set(c.durationSec, forKey: "opendata.pressureRamp.durationSec")
-    }
-
-    private func handlePressureRampToggleChanged() {
-        if !pressureRampEnabled {
-            cancelPressureRampKeepTarget(note: "斜坡开关已关闭，保持当前压力交还手滑")
-            return
-        }
-        if isInPressureFreeSessionNow {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                do {
-                    try await self.startPressureRampFromUI(userMaxPressureBar: 12.0)
-                } catch {
-                    if !Task.isCancelled {
-                        self.pressureRampStatusNote = "斜坡启动未完成：\(error.localizedDescription)"
-                    }
-                }
-            }
-        } else {
-            pressureRampPhase = .armed
-            pressureRampStatusNote = "斜坡已就绪（\(pressureRampConfigSnapshot().summaryText)）：点「斜坡开萃」执行，或正常手推滑杆"
-        }
-    }
-
-    /// 从 UI 触发斜坡：若已在压力自由手滑中则不停泵直接渐变；否则走标准自由手滑切换进入压力模式（起始压力起步）再渐变。
-    func startPressureRampFromUI(userMaxPressureBar: Double = 12.0) async throws {
-        if !pressureRampEnabled { pressureRampEnabled = true }
-        let cfg = pressureRampConfigSnapshot(maxPressureBar: userMaxPressureBar)
-        updatePressureRampParams(startBar: cfg.startBar, targetBar: cfg.targetBar, durationSec: cfg.durationSec, maxPressureBar: userMaxPressureBar)
-
-        if isInPressureFreeSessionNow || (isMockMode && runStatus == .freeVariable && freeSessionMode == .pressure) {
-            beginPressureRampLoop(config: cfg, userMaxPressureBar: userMaxPressureBar)
-            return
-        }
-        pressureRampStatusNote = String(format: "正在进入压力自由模式，起始 %.1f bar…", cfg.startBar)
-        try await switchOrTakeOverToFreeSession(mode: .pressure, target: cfg.startBar, userMaxPressureBar: userMaxPressureBar)
-        guard (isConnected || isMockMode) && (runStatus == .freeVariable || litaFreeSessionLive || isMockMode) else {
-            pressureRampPhase = .armed
-            pressureRampStatusNote = "未确认进入压力自由模式，斜坡未执行"
-            throw ModbusProtocolError.deviceNotReady("未确认进入压力自由模式，斜坡未执行，请确认机身状态后重试")
-        }
-        beginPressureRampLoop(config: cfg, userMaxPressureBar: userMaxPressureBar)
-    }
-
-    func stopPressureRampKeepTarget() {
-        cancelPressureRampKeepTarget(note: "斜坡已停止，保持当前目标压力，可继续手推滑杆")
-    }
-
-    private func cancelPressureRampKeepTarget(note: String) {
-        pressureRampGeneration &+= 1
-        pressureRampTask?.cancel()
-        pressureRampTask = nil
-        pressureRampPhase = pressureRampEnabled ? .armed : .off
-        pressureRampStatusNote = note
-        pendingLiveFreeTarget = nil
-    }
-
-    private func resetPressureRampOnStopOrDisconnect() {
-        pressureRampGeneration &+= 1
-        pressureRampTask?.cancel()
-        pressureRampTask = nil
-        pressureRampPhase = pressureRampEnabled ? .armed : .off
-        pressureRampStatusNote = ""
-    }
-
-    private func beginPressureRampLoop(config cfg: PressureRampConfig, userMaxPressureBar: Double) {
-        pressureRampGeneration &+= 1
-        pressureRampTask?.cancel()
-        let gen = pressureRampGeneration
-        pendingLiveFreeTarget = nil
-        liveFreeTimerTask?.cancel()
-        liveFreeTimerTask = nil
-        freeSessionMode = .pressure
-        pressureRampPhase = .ramping
-        pressureRampStatusNote = String(format: "斜坡%@中：%.1f → %.1f bar（共 %@ 秒）", cfg.directionLabel, cfg.startBar, cfg.targetBar, cfg.durationText)
-        log("压力斜坡启动：\(cfg.summaryText)（\(cfg.directionLabel)），单一下发口接管手滑目标")
-        pressureRampTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.runPressureRampLoop(config: cfg, userMaxPressureBar: userMaxPressureBar, generation: gen)
-        }
-    }
-
-    private func finishRampLoopOnSessionEnd(_ reason: String, generation gen: Int) {
-        guard pressureRampGeneration == gen else { return }
-        pressureRampTask = nil
-        pressureRampPhase = pressureRampEnabled ? .armed : .off
-        pressureRampStatusNote = reason
-        log("压力斜坡结束：\(reason)")
-    }
-
-    private func runPressureRampLoop(config cfg: PressureRampConfig, userMaxPressureBar: Double, generation gen: Int) async {
-        let startAt = Date()
-        var lastWriteAt = Date.distantPast
-        var writeFails = 0
-        let userCeiling = FreehandLiveLogic.maxPressureLimit(userMaxPressureBar: userMaxPressureBar)
-
-        while !Task.isCancelled && pressureRampGeneration == gen {
-            let now = Date()
-            let t = now.timeIntervalSince(startAt)
-
-            if isMockMode {
-                if runStatus == .idle && t > 0.3 {
-                    finishRampLoopOnSessionEnd("机身已停止，斜坡结束", generation: gen)
-                    return
-                }
-            } else {
-                if !isConnected {
-                    finishRampLoopOnSessionEnd("蓝牙已断开，斜坡终止", generation: gen)
-                    return
-                }
-                if isFreeModeTransitioning {
-                    try? await Task.sleep(nanoseconds: 50_000_000)
-                    continue
-                }
-                if freeSessionMode != .pressure {
-                    cancelPressureRampKeepTarget(note: "已切为非压力维度，斜坡退出")
-                    return
-                }
-                let sessionAlive = (runStatus == .freeVariable) || (usesLITAStageProtocol && litaFreeSessionLive)
-                if !sessionAlive && t > 3.0 {
-                    finishRampLoopOnSessionEnd("机身已退出自由模式，斜坡正常结束", generation: gen)
-                    return
-                }
-            }
-
-            let p = min(userCeiling, max(0.0, cfg.targetBar(at: t)))
-            let holding = t >= cfg.durationSec
-            freeTargetPressure = p
-
-            if isMockMode {
-                mockActiveProfile = BrewProfile(name: "压力斜坡", brewTempC: config.brewTempTarget, finishKind: .volume, finishValue: 300,
-                                                stages: [BrewStage(label: "斜坡", duration: 600, priority: .pressure, pressure: p, flow: 0)])
-            }
-
-            if !holding {
-                if pressureRampPhase != .ramping { pressureRampPhase = .ramping }
-                pressureRampStatusNote = String(format: "斜坡%@中：%.1f → %.1f bar · 进度 %.1fs / %@s（推滑杆可随时接管）", cfg.directionLabel, cfg.startBar, cfg.targetBar, min(t, cfg.durationSec), cfg.durationText)
-            } else {
-                if pressureRampPhase != .holding {
-                    pressureRampPhase = .holding
-                    log(String(format: "压力斜坡完成，保持目标 %.1f bar（手推滑杆或关闭开关即接管）", cfg.targetBar))
-                }
-                pressureRampStatusNote = String(format: "斜坡完成 · 保持 %.1f bar（推滑杆或关闭斜坡开关即接管）", cfg.targetBar)
-            }
-
-            if !isMockMode {
-                if freeLimitEnabled && activeHostProfile == nil && !usesLITAStageProtocol {
-                    // DATA-S 手滑限幅开启时由限幅外环统一写 1419（防双写冲突），此处只更新主目标 freeTargetPressure
-                    kickManualLimitWorker()
-                } else {
-                    let vals = FreehandLiveLogic.registerValues(mode: .pressure, target: p)
-                    let elapsedWrite = now.timeIntervalSince(lastWriteAt)
-                    let needWrite = holding ? (vals != liveFreeLastSentValues || elapsedWrite >= 0.9) : (elapsedWrite >= 0.12)
-                    if needWrite {
-                        lastWriteAt = Date()
-                        do {
-                            let req = try ModbusCodec.writeRegisters(address: WDG.regFreeVarTargetBase, values: vals)
-                            _ = try await runModbus(req, expectedFC: 0x10, timeout: 0.32, allowRetry: false, label: "压力斜坡目标", priorityFirst: true)
-                            liveFreeLastSentValues = vals
-                            lastFreeTargetSentAt = Date()
-                            writeFails = 0
-                        } catch {
-                            if Task.isCancelled || pressureRampGeneration != gen { return }
-                            writeFails += 1
-                            if writeFails >= 15 {
-                                resetPressureRampOnStopOrDisconnect()
-                                log("压力斜坡连续写 1419 未收到回执，已退出斜坡并触发停泵保护")
-                                Task { @MainActor [weak self] in
-                                    guard let self else { return }
-                                    self.requestLimitSafetyStop("压力斜坡蓝牙连续写目标失败，正在自动停泵保护")
-                                }
-                                return
-                            }
-                        }
-                    }
-                }
-            }
-
-            try? await Task.sleep(nanoseconds: 40_000_000)
-        }
-    }
-
     private func ensureIdleForAction() throws {
         guard runStatus == .idle || runStatus == .unknown else {
             throw ModbusProtocolError.deviceNotReady("机器当前为 \(runStatus.label)，请先停止当前流程")
@@ -2472,7 +2244,6 @@ final class MachineManager: ObservableObject {
     }
 
     func stopBrewing() async throws {
-        resetPressureRampOnStopOrDisconnect()
         cancelLITAManualTimerSupervision()
         hostCurveGeneration &+= 1
         hostCurveTask?.cancel()
@@ -3033,7 +2804,6 @@ final class MachineManager: ObservableObject {
     }
 
     private func stopBrewingInternal() async throws {
-        resetPressureRampOnStopOrDisconnect()
         if isMockMode {
             if mockBrewStart != nil { finishMockBrew() }
             else if runStatus == .cleaning { runStatus = .idle }

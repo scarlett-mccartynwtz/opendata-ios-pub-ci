@@ -159,6 +159,7 @@ struct StageTargetSegment {
     var label: String
     var limitPressure: Double? = nil // 定流限压时的压力上限目标
     var limitFlow: Double? = nil     // 定压限流时的流量上限目标
+    var startPressure: Double? = nil // 非 nil 时本段压力从 startPressure 线性变化到 pressure（压力斜坡）
 }
 
 struct LiveCurveChartView: View {
@@ -217,6 +218,8 @@ struct LiveCurveChartView: View {
             if isFlow {
                 let w = targetWaterEstimate(for: st)
                 baseLabel = String(format: "#%d %.1f mL/s · %dmL", idx + 1, st.flow, Int(w.rounded()))
+            } else if st.effectivePressureRampEnabled {
+                baseLabel = String(format: "#%d %.1f→%.1f bar", idx + 1, st.effectivePressureRampStartBar, st.pressure)
             } else {
                 baseLabel = String(format: "#%d %.1f bar", idx + 1, st.pressure)
             }
@@ -233,7 +236,8 @@ struct LiveCurveChartView: View {
                 isWait: false,
                 label: mainLabel,
                 limitPressure: (isFlow && st.pressure >= DualCurveRouter.minimumLimitValue) ? st.pressure : nil,
-                limitFlow: (!isFlow && st.flow >= DualCurveRouter.minimumLimitValue) ? st.flow : nil
+                limitFlow: (!isFlow && st.flow >= DualCurveRouter.minimumLimitValue) ? st.flow : nil,
+                startPressure: st.effectivePressureRampEnabled ? st.effectivePressureRampStartBar : nil
             ))
             cursor += d
             if idx < p.stages.count - 1 && st.waitAfter > 0 {
@@ -251,7 +255,7 @@ struct LiveCurveChartView: View {
         if showTargets, let p = profile {
             switch metric {
             case .pressure:
-                let mp1 = p.stages.map { $0.pressure }.max() ?? 0
+                let mp1 = max(p.stages.map { $0.pressure }.max() ?? 0, p.stages.map { $0.effectivePressureRampEnabled ? $0.effectivePressureRampStartBar : 0 }.max() ?? 0)
                 let mp2 = p.recording?.points.map { $0.pressure }.max() ?? 0
                 obs.append(max(mp1, mp2))
             case .flow, .pumpFlow:
@@ -438,11 +442,12 @@ struct LiveCurveChartView: View {
                 let x0 = xOf(seg.start)
                 let x1 = xOf(seg.end)
                 if let pv = seg.pressure {
+                    let y0 = valueY(seg.startPressure ?? pv, axis: pAxis, top: topPad, ph: ph)
                     let y = valueY(pv, axis: pAxis, top: topPad, ph: ph)
                     if let px = lastPX, abs(px - x0) < 0.5 {
-                        pPath.addLine(to: CGPoint(x: x0, y: y))
+                        pPath.addLine(to: CGPoint(x: x0, y: y0))
                     } else {
-                        pPath.move(to: CGPoint(x: x0, y: y))
+                        pPath.move(to: CGPoint(x: x0, y: y0))
                     }
                     pPath.addLine(to: CGPoint(x: x1, y: y))
                     lastPX = x1
