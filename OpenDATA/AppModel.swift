@@ -190,7 +190,22 @@ final class AppModel: ObservableObject {
             self?.notifyStopFailure(msg)
             self?.requestSafetyAutoStop(reason: msg)
         }
+        migrateLegacyGlobalVolumeAutoStop()
         startGlobalShotTracker()
+    }
+
+    /// 设置页「总注水量」已统一到曲线编辑器（曲线级 totalWaterMl）。此处仅做一次老配置迁移：
+    /// 升级前若开启过全局 volumeAutoStopEnabled，尽量迁移到当前选中的自定义曲线，再关闭全局开关，杜绝后台残留看不见的暗自停。
+    private func migrateLegacyGlobalVolumeAutoStop() {
+        guard settings.volumeAutoStopEnabled else { return }
+        let legacyMl = min(300.0, max(20.0, settings.volumeAutoStopTargetMl))
+        if let idx = userProfiles.firstIndex(where: { $0.id == selectedProfileID }),
+           userProfiles[idx].totalWaterMl == nil {
+            userProfiles[idx].totalWaterMl = legacyMl
+            LocalStore.save(userProfiles, file: "user_profiles.json")
+        }
+        settings.volumeAutoStopEnabled = false
+        LocalStore.save(settings, file: "settings.json")
     }
 
     private func wireCallbacks() {
@@ -981,17 +996,17 @@ final class AppModel: ObservableObject {
         }
         let netPumpedMl = max(0.0, rawV - (volStopBaseRawMl ?? rawV) + volStopOffsetMl)
 
-        // ① 总注水量自动停：曲线内 totalWaterMl 开关开启时优先按本条曲线目标停；未设置则回退全局总注水开关
+        // ① 总注水量自动停：统一按当前曲线「总注水量 (mL)」开关（曲线级 totalWaterMl）执行，不再使用设置页全局回退
         let curveForVolStop = machine.activeHostProfile ?? (liveTrackerStartDate != nil ? (trackerProfile ?? selectedProfile) : selectedProfile)
-        let curveWaterTarget: Double? = curveForVolStop.totalWaterMl.flatMap { ($0.isFinite && $0 >= 20.0 && $0 <= 300.0) ? $0 : nil }
-        if (curveWaterTarget != nil || settings.volumeAutoStopEnabled), !volumeAutoStopLatched {
-            let targetMl = min(300.0, max(20.0, curveWaterTarget ?? settings.volumeAutoStopTargetMl))
+        if let curveWaterTarget = curveForVolStop.totalWaterMl,
+           curveWaterTarget.isFinite, curveWaterTarget >= 20.0, curveWaterTarget <= 300.0,
+           !volumeAutoStopLatched {
+            let targetMl = curveWaterTarget
             let flowEst = max(0.0, machine.estimatedFlowMlS)
             let leadMl = min(4.0, flowEst * 0.45)
             if netPumpedMl >= max(10.0, targetMl - leadMl) {
                 volumeAutoStopLatched = true
-                let labelPrefix = curveWaterTarget != nil ? "曲线总注水量" : "总注水量"
-                requestSafetyAutoStop(reason: String(format: "已达%@目标 %dmL（本杯净注水 %.1fmL），已自动停泵（开关保持开启）", labelPrefix, Int(targetMl.rounded()), netPumpedMl))
+                requestSafetyAutoStop(reason: String(format: "已达曲线总注水量目标 %dmL（本杯净注水 %.1fmL），已自动停泵（开关保持开启）", Int(targetMl.rounded()), netPumpedMl))
                 return
             }
         }

@@ -109,7 +109,6 @@ struct SettingsView: View {
         return machine.capabilities.supportsHotWater ? base + " · 带热水" : base
     }
     @State private var mcpEnabled = UserDefaults.standard.bool(forKey: "mcpEnabled")
-    @State private var scaleBridgeOn = false
     @State private var grinderBridgeOn = false
     @State private var diagURL: URL? = nil
     @State private var isExportingDiag = false
@@ -157,8 +156,12 @@ struct SettingsView: View {
                         }
                     }
                     .foregroundStyle(Color.primary)
-                    Toggle("曲线画线 1€ 自适应平滑", isOn: $model.settings.curveSmoothingEnabled)
-                    Text("仅平滑屏幕连线与毛刺，数字读数与导出的历史原始采样不受影响。")
+                    Picker("新闭环默认自主等级", selection: $model.settings.defaultAutonomyRaw) {
+                        Text("L1 仅建议").tag(1)
+                        Text("L2 半自动（默认）").tag(2)
+                        Text("L3 全自动（需秤）").tag(3)
+                    }
+                    Text("曲线画线平滑开关在「萃取工作台 → 显示曲线 → OpenHOYI 显示增强」中，此处不再重复。")
                         .font(.caption2).foregroundStyle(Theme.muted)
                 } header: {
                     Label("萃取进阶与闭环", systemImage: "slider.horizontal.below.rectangle").font(.subheadline.bold())
@@ -181,21 +184,6 @@ struct SettingsView: View {
                         Text("广播名未明确区分 DATA / LITA，当前机型为推测值；若识别不对请手动选一次，会自动按机器 MAC/UUID 记忆。")
                             .font(.caption2).foregroundStyle(.orange)
                     }
-                    if machine.capabilities.supportsHotWater {
-                        HStack {
-                            Text("电控热水出水（reg 1631）").font(.subheadline)
-                            Spacer()
-                            Button(machine.hotWaterDispensing ? "停止热水" : "开启热水") {
-                                model.runAsyncAction(machine.hotWaterDispensing ? "关闭热水" : "开启热水") {
-                                    try await machine.setHotWaterDispensing(!machine.hotWaterDispensing)
-                                }
-                            }
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(machine.hotWaterDispensing ? Theme.dangerRed : Theme.readyGreen)
-                        }
-                        Text("仅 LITA LA / LR 配置热水阀（0x065F）；萃取或手滑进行中禁止开启，开泵前会自动关闭热水。")
-                            .font(.caption2).foregroundStyle(Theme.muted)
-                    }
                     Toggle("演示模式（模拟当前机型运行）", isOn: Binding(
                         get: { model.settings.isMockMode },
                         set: { v in model.settings.isMockMode = v; machine.setMockMode(v) }
@@ -212,19 +200,12 @@ struct SettingsView: View {
                         Text("LITA 固定使用经典 Legacy 曲线格式（GeeFlow 协议一致），自动锁定。")
                             .font(.caption2).foregroundStyle(Theme.muted)
                     }
-                    Picker("默认闭环自主等级", selection: $model.settings.defaultAutonomyRaw) {
-                        Text("L1 仅建议").tag(1)
-                        Text("L2 半自动（默认）").tag(2)
-                        Text("L3 全自动（需秤）").tag(3)
-                    }
                     VStack(alignment: .leading) {
                         Text("自动压力硬上限：\(String(format: "%.1f", model.settings.maxAutoPressure)) bar").font(.subheadline)
                         Slider(value: $model.settings.maxAutoPressure, in: 5...10.5, step: 0.5)
                     }
                     HStack { Text("水温容差（±°C）"); Spacer(); Stepper("\(String(format: "%.1f", model.settings.brewTempTolerance))", value: $model.settings.brewTempTolerance, in: 0.1...5, step: 0.1) }
                     HStack { Text("无秤液重曲线泵水量上限（mL）"); Spacer(); Stepper("\(Int(model.settings.volumeCeilingMl))", value: $model.settings.volumeCeilingMl, in: 60...200, step: 5) }
-                    Toggle("总注水量自动停（按机身注水量 mL，跟官方一致）", isOn: $model.settings.volumeAutoStopEnabled)
-                    HStack { Text("总注水量目标"); Spacer(); Stepper("\(Int(model.settings.volumeAutoStopTargetMl)) mL", value: $model.settings.volumeAutoStopTargetMl, in: 20...300, step: 1) }
                     Toggle("定重自动提前补偿（按流速预估停泵延迟）", isOn: $model.settings.autoWeightLeadEnabled)
                     HStack {
                         Text("定重额外提前量")
@@ -233,7 +214,7 @@ struct SettingsView: View {
                             .foregroundStyle(Theme.muted)
                     }
                     Slider(value: $model.settings.weightAdvanceG, in: -5...10, step: 0.5)
-                    Text("液重自停已改为与秤屏/大字完全同一锁定零点（根除原积分器非泵态吞约 3g 导致 36g 落 40g 的问题）。自动前馈默认按 0.48s 补偿停泵链路与余液滴落（3g/s 时约提前 1.44g，落杯误差目标 1g 左右）；仍有偏差可用上方额外提前量微调。「总注水量自动停」按机身累计泵水量 mL 触发，无需电子秤，与到液重自动停可同时开启、先到先停，触发后开关保持勾选。")
+                    Text("液重自停与秤屏/大字使用同一锁定零点；自动前馈补偿停泵链路与余液滴落，偏差可用上方额外提前量微调。按总注水量（mL）停泵请在「曲线编辑器 → 总注水量 (mL)」按曲线开启，无需电子秤，跟随曲线保存，此处不再重复。")
                         .font(.caption2).foregroundStyle(Theme.muted)
                     Toggle("萃取与手滑时屏幕常亮", isOn: $model.settings.keepScreenOnDuringBrew)
                     if !machine.machineModel.isLita {
@@ -276,12 +257,6 @@ struct SettingsView: View {
                         Label("清洁程序与反冲洗保养（官方清洁参数/提醒/记录）", systemImage: "sparkles")
                             .font(.subheadline)
                     }
-                    Button {
-                        model.isManualControlPresented = true
-                    } label: {
-                        Label("手动定压（可存 M 键）与自由变压轨迹录制", systemImage: "slider.horizontal.below.square.filled.and.square")
-                            .font(.subheadline)
-                    }
 
                     NavigationLink {
                         BrewSafetyCheckSettingsView()
@@ -292,14 +267,6 @@ struct SettingsView: View {
                             .font(.subheadline)
                     }
 
-                    Toggle("机身桥接电子秤", isOn: Binding(
-                        get: { scaleBridgeOn },
-                        set: { v in
-                            scaleBridgeOn = v
-                            if v { model.connectBridgeScaleFlow() }
-                            else { model.runAsyncAction("桥接开关") { try await machine.setScaleBridgeEnabled(false) } }
-                        }
-                    ))
                     Toggle("机身桥接磨豆机（仅 BGM_/Milo）", isOn: Binding(
                         get: { grinderBridgeOn },
                         set: { v in grinderBridgeOn = v; model.runAsyncAction("桥接开关") { try await machine.setGrinderBridgeEnabled(v) } }
@@ -320,46 +287,23 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    HStack {
-                        Text("Motto80 磨豆机").font(.subheadline)
-                        Spacer()
-                        Text(grinder.isDemoMode ? "演示中" : (grinder.isConnected ? "已连接" : "未连接"))
-                            .font(.caption)
-                            .foregroundStyle(grinder.isConnected || grinder.isDemoMode ? Theme.readyGreen : Theme.muted)
-                    }
-                    if grinder.isConnected || grinder.isDemoMode {
-                        HStack {
-                            Text(grinder.connectedName).font(.caption).foregroundStyle(Theme.muted)
-                            Spacer()
-                            Button("断开") { grinder.disconnect() }.font(.caption)
-                        }
-                    } else if !grinder.candidates.isEmpty {
-                        ForEach(grinder.candidates.prefix(3)) { c in
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(c.name).font(.caption.weight(.medium))
-                                    Text("信号 \(c.rssi) dBm").font(.caption2).foregroundStyle(Theme.muted)
-                                }
-                                Spacer()
-                                Button("连接") { grinder.connect(candidate: c) }.font(.caption).buttonStyle(.bordered)
-                            }
-                        }
-                    }
-                    Button(grinder.isScanning ? "正在扫描附近磨豆机…（点此停止）" : "扫描附近的 BOOKOO Motto80") {
-                        if grinder.isScanning { grinder.stopScan() } else { grinder.startScan() }
-                    }
-                    .font(.caption)
                     NavigationLink {
                         GrinderView(pushedInNavigation: true)
                             .environmentObject(model)
                             .environmentObject(grinder)
                     } label: {
-                        Label("打开磨豆机控制台", systemImage: "slider.horizontal.3")
+                        HStack {
+                            Label("磨豆机控制台与连接（BOOKOO Motto80）", systemImage: "gearshape.2").font(.subheadline)
+                            Spacer()
+                            Text(grinder.isDemoMode ? "演示中" : (grinder.isConnected ? "已连接" : "未连接"))
+                                .font(.caption)
+                                .foregroundStyle(grinder.isConnected || grinder.isDemoMode ? Theme.readyGreen : Theme.muted)
+                        }
                     }
-                    Text("Motto80 用手机蓝牙直连（不在 DATA-S 机身桥接白名单内），可与 BOOKOO 电子秤和咖啡机同时连接。官方当前固件未开放 BLE 远程启停研磨。")
+                    Text("扫描、连接、断开与研磨参数统一在磨豆机控制台内操作，此处不再重复。Motto80 用手机蓝牙直连，可与 BOOKOO 秤和咖啡机同时连接。")
                         .font(.caption2).foregroundStyle(Theme.muted)
                 } header: {
-                    Label("磨豆机连接（BOOKOO Motto80）", systemImage: "gearshape.2").font(.subheadline.bold())
+                    Label("磨豆机", systemImage: "gearshape.2").font(.subheadline.bold())
                 }
 
                 Section {
@@ -663,7 +607,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本").font(.subheadline)
                         Spacer()
-                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.12.9") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "77")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
+                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.12.10") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "78")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
                     }
                     Text("本 App 基于 OpenHOYI（GPL-2.0-only）的界面、图标、表盘、提示词与工具/权限架构移植并适配温豆季 DATA-S，非 OpenHOYI 或温豆季官方出品。协议实现参考公开开源社区资料，尚未经你的真机全面回归，请先使用演示模式和小粉量测试。")
                         .font(.caption2).foregroundStyle(Theme.muted)
@@ -690,7 +634,6 @@ struct SettingsView: View {
             }))
             .onAppear {
                 mcpEnabled = UserDefaults.standard.bool(forKey: "mcpEnabled")
-                scaleBridgeOn = (machine.integrationFlags & 0x04) != 0
                 grinderBridgeOn = (machine.integrationFlags & 0x01) != 0
                 model.ai.app = model
                 model.ai.refreshKeyState()
@@ -699,7 +642,6 @@ struct SettingsView: View {
                 handleAIScrollRequest(proxy: proxy)
             }
             .onChange(of: machine.integrationFlags) { flags in
-                scaleBridgeOn = (flags & 0x04) != 0
                 grinderBridgeOn = (flags & 0x01) != 0
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("opendata.openAISettings"))) { _ in
