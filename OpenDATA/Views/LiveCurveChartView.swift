@@ -141,12 +141,10 @@ enum CurveScaleMath {
     }
 
     static func formatTick(_ v: Double, stepLikeRange: Double) -> String {
-        if stepLikeRange < 6 {
-            let r = (v * 10).rounded() / 10
-            if abs(r - r.rounded()) < 0.01 { return "\(Int(r.rounded()))" }
-            return String(format: "%.1f", r)
-        }
-        return "\(Int(v.rounded()))"
+        // 非整数刻度（如压力 0~10 均分 5 格时的 2.5 / 7.5）始终保留一位小数，避免四舍五入成 3 / 8 误导用户以为刻度线画歪
+        let r = (v * 10).rounded() / 10
+        if abs(r - r.rounded()) < 0.01 { return "\(Int(r.rounded()))" }
+        return String(format: "%.1f", r)
     }
 }
 
@@ -314,14 +312,22 @@ struct LiveCurveChartView: View {
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .contentShape(Rectangle())
         .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { v in
+            // 修复小屏手机「曲线区域滑动滑不动页面、只能拉开曲线区才能下拉到手滑操作面」：
+            // 普通竖向/横向滑动直接交还外层 ScrollView，仅「长按 0.22s 后拖动」激活十字线读数（激活时轻震动提示）。
+            LongPressGesture(minimumDuration: 0.22)
+                .sequenced(before: DragGesture(minimumDistance: 0))
+                .onChanged { value in
+                    guard case .second(true, let drag?) = value else { return }
+                    if !inspectHapticArmed {
+                        inspectHapticArmed = true
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
                     guard !samples.isEmpty else { return }
                     let leftPad: CGFloat = 38
                     let rightPad: CGFloat = rightAxisWidth(visibleCount)
                     let pw = max(10, inspectViewWidth - leftPad - rightPad)
                     let tMax = maxTimeAxis()
-                    let frac = Double(min(1, max(0, (v.location.x - leftPad) / pw)))
+                    let frac = Double(min(1, max(0, (drag.location.x - leftPad) / pw)))
                     let targetT = frac * tMax
                     var best: BrewSample = samples[0]
                     var bestDiff = abs(best.time - targetT)
@@ -332,6 +338,7 @@ struct LiveCurveChartView: View {
                     inspectTime = best.time
                 }
                 .onEnded { _ in
+                    inspectHapticArmed = false
                     inspectTime = nil
                 }
         )
@@ -346,6 +353,7 @@ struct LiveCurveChartView: View {
     }
 
     @State private var inspectViewWidth: CGFloat = 600
+    @State private var inspectHapticArmed: Bool = false
     private var visibleCount: Int { CurveMetric.ordered.filter { visibleMetrics.contains($0) }.count }
 
     private func rightAxisWidth(_ count: Int) -> CGFloat {

@@ -148,10 +148,14 @@ struct BrewPreparationSheet: View {
                 try await machine.ensureBrewTemperatureReady(targetC: profile.brewTempC,
                                                              toleranceC: model.settings.brewTempTolerance,
                                                              allowSetTarget: autoSetTemp) { cur in
-                    if cur > Double(profile.brewTempC) + model.settings.brewTempTolerance {
-                        stageText = String(format: "当前 %.1f°C 高于目标，直接开萃控温…", cur)
-                    } else {
+                    let lowBand = Double(profile.brewTempC) - BrewPreheatGate.lowTolerance(toleranceC: model.settings.brewTempTolerance)
+                    let highBand = Double(profile.brewTempC) + BrewPreheatGate.highBand(toleranceC: model.settings.brewTempTolerance)
+                    if cur < lowBand {
                         stageText = String(format: "升温至 %d°C（当前 %.1f°C）", profile.brewTempC, cur)
+                    } else if cur > highBand {
+                        stageText = String(format: "水温 %.1f°C 高于目标 %d°C，短时回落观察中…", cur, profile.brewTempC)
+                    } else {
+                        stageText = String(format: "温度已就绪（当前 %.1f°C），准备开萃", cur)
                     }
                 }
                 stageText = "准备电子秤并启动萃取"
@@ -327,7 +331,7 @@ struct ExtractionRunningView: View {
                         // Duo 内屏竖屏（含内屏近方窗口）：曲线弹性高 + 全宽非紧凑手滑大卡 + 启停紧跟卡底一屏呈现
                         widePortraitBench(elapsed: elapsed, size: geo.size)
                     case .phonePortrait:
-                        portraitBench(elapsed: elapsed)
+                        portraitBench(elapsed: elapsed, compactNarrow: geo.size.width <= 380)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -1209,7 +1213,7 @@ struct ExtractionRunningView: View {
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.studioBorder(scheme), lineWidth: 1))
     }
 
-    private func portraitBench(elapsed: Double) -> some View {
+    private func portraitBench(elapsed: Double, compactNarrow: Bool = false) -> some View {
         // 固定骨架：待机、曲线萃取中、手滑接管后共用同一布局与同一高度，接管时框不放大、不移位。
         let modeLocked = benchRunStatus != .idle || machine.isFreeModeTransitioning
         return ScrollView {
@@ -1217,7 +1221,7 @@ struct ExtractionRunningView: View {
                 telemetryBar
                 HStack { Spacer(); chartControlButtons.fixedSize(horizontal: true, vertical: false) }
                 curveTitleBlock
-                liveCurveChart(height: 250)
+                liveCurveChart(height: compactNarrow ? 195 : 250)
                 readoutsRow
                 extractionModePickerBar(compact: true)
                     .disabled(modeLocked)
@@ -1255,7 +1259,7 @@ struct ExtractionRunningView: View {
                     ForEach(1...4, id: \.self) { s in presetQuickCard(slot: s, compact: false) }
                 }
                 if let shot = completedShot { reviewSection(shot) }
-                Color.clear.frame(height: 24)
+                Color.clear.frame(height: 96)
             }
             .padding(14)
         }
@@ -1372,7 +1376,7 @@ struct ExtractionRunningView: View {
         let modeLocked = benchRunStatus != .idle || machine.isFreeModeTransitioning
         // 目标：顶行 28 + 间距6 + Row2（约 106~124）+ 间距6 + 手滑大卡 293 ≤ size.height - 8
         // 留出余量反推曲线图高度
-        let chartH = max(56.0, min(104.0, Double(size.height) - 368.0))
+        let chartH = max(124.0, min(168.0, Double(size.height) * 0.38))
         return ScrollView(showsIndicators: false) {
             VStack(spacing: 6) {
                 HStack(spacing: 6) {
@@ -1431,7 +1435,7 @@ struct ExtractionRunningView: View {
                             .disabled(isLiveRunning)
                         }
                     }
-                    .frame(width: 158)
+                    .frame(width: 168)
                 }
 
                 freehandUnifiedCard(compact: true)
@@ -1439,6 +1443,7 @@ struct ExtractionRunningView: View {
                 HStack(spacing: 8) {
                     ForEach(1...4, id: \.self) { slot in compactSlotPill(slot: slot) }
                 }
+                Color.clear.frame(height: 20)
             }
             .padding(.horizontal, 10)
             .padding(.top, 2)
@@ -2573,7 +2578,15 @@ struct ExtractionRunningView: View {
                 try await machine.ensureBrewTemperatureReady(targetC: profile.brewTempC,
                                                              toleranceC: model.settings.brewTempTolerance,
                                                              allowSetTarget: autoSetTemp) { cur in
-                    startStageText = String(format: "升温至 %d°C（当前 %.1f°C）", profile.brewTempC, cur)
+                    let lowBand = Double(profile.brewTempC) - BrewPreheatGate.lowTolerance(toleranceC: model.settings.brewTempTolerance)
+                    let highBand = Double(profile.brewTempC) + BrewPreheatGate.highBand(toleranceC: model.settings.brewTempTolerance)
+                    if cur < lowBand {
+                        startStageText = String(format: "升温至 %d°C（当前 %.1f°C）", profile.brewTempC, cur)
+                    } else if cur > highBand {
+                        startStageText = String(format: "水温 %.1f°C 高于目标 %d°C，短时回落观察中…", cur, profile.brewTempC)
+                    } else {
+                        startStageText = String(format: "温度已就绪（当前 %.1f°C），准备启动", cur)
+                    }
                 }
                 if Task.isCancelled || userStopRequested {
                     isStarting = false

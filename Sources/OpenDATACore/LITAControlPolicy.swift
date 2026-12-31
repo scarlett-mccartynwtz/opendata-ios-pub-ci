@@ -548,4 +548,110 @@ public enum LITAStopProbe {
         return (status == .profile || status == .manual || status == .freeVariable) ? .needPulseSameChannel : .confirmedStopped
     }
 }
+// ============================================================================
+// v0.12.11：预热门控双向温度带 + LITA 曲线 150 启动持续确认状态机（与 Android 1.4.11 逐字对齐）
+// ============================================================================
 
+public enum BrewPreheatAction: String, Equatable, Sendable {
+    case ready          // 温度已在预热带内，允许下发启动
+    case waitLow        // 水温低于预热带下限，继续升温等待
+    case observeHigh    // 水温明显高于目标（如 94°C 跑 90°C），最多观察 12s 自然回落，到点强制放行靠出水换热降温
+}
+
+public enum BrewPreheatGate: Sendable {
+    /// 低温有效容差：不超过 1.5°C（不小于 0.5°C），避免默认容差 2.5°C 时 92°C 被秒放行进入 94°C 曲线导致锅炉加热惯性空烧冲温。
+    public static func lowTolerance(toleranceC: Double) -> Double {
+        let t = toleranceC.isFinite ? max(0.5, toleranceC) : 1.5
+        return min(t, 1.5)
+    }
+
+    /// 高温直放带宽：在此带宽内（含比目标略高）直接放行，靠出水冷流换热回落，不空转等降温。
+    public static func highBand(toleranceC: Double) -> Double {
+        let t = toleranceC.isFinite ? max(0.5, toleranceC) : 2.5
+        return max(2.0, t)
+    }
+
+    /// 超出高温带宽时的最长回落观察窗口（秒）：绝不无限干等降温导致「一直转圈圈」，到点强制放行开泵让冷水把温度带下来。
+    public static let highObserveMaxSec: Double = 12.0
+
+    public static func evaluate(currentC: Double, targetC: Double, toleranceC: Double, highObserveElapsedS: Double) -> BrewPreheatAction {
+        guard currentC.isFinite else { return .waitLow }
+        if currentC > Double(targetC) + highBand(toleranceC: toleranceC) {
+            return highObserveElapsedS >= highObserveMaxSec ? .ready : .observeHigh
+        }
+        if currentC >= Double(targetC) - lowTolerance(toleranceC: toleranceC) {
+            return .ready
+        }
+        return .waitLow
+    }
+}
+
+public enum LITACurveStartVerdict: String, Equatable, Sendable {
+    case confirmed      // 已确认真实建压/出水或持续运行，返回启动成功
+    case keepProbing    // 证据不足，继续本轮探针轮询
+    case retryNextPulse // 识别到本轮点动脉冲「微走后自停」（计时冻结、线圈熄灭），提前结束本轮进入下一档安全补试
+}
+
+/// LITA 曲线 150 启动专属确认器（只用于 triggerUploadedProfileStart 曲线启动循环，不影响手滑 157 的 litaProbeMotionConfirmed）：
+/// - 硬物理出水证据（压力 ≥0.5bar 或泵水量较基准 +3mL）立即确认，正常启动零感知延迟；
+/// - 纯运行线圈/时钟证据必须连续保持 ≥0.85s 才确认，杜绝单次「线圈亮一下 / 1405 走 0.1s（1 tick）」的假启动确认；
+/// - 见过运行迹象后运行线圈熄灭（idle）且 1405 冻结 ≥0.4s，立即返回 retryNextPulse，外层无需空等 3.2s 即可进入 15/30ms 受控补试。
+public struct LITACurveStartConfirmer: Sendable {
+    private var lastClockRaw: Int? = nil
+    private var lastClockChangeAt: Double? = nil
+    private var clockTicksSeen: Int = 0
+    private var continuousActiveSince: Double? = nil
+    private var sawMotionEvidence: Bool = false
+
+    public init() {}
+
+    public mutating func evaluate(
+        status: MachineRunStatus,
+        nowClockRaw: Int,
+        pressureBar: Double,
+        nowVolumeMl: Double,
+        baseVolumeMl: Double?,
+        now: Double
+    ) -> LITACurveStartVerdict {
+        if pressureBar.isFinite, pressureBar >= 0.5 { return .confirmed }
+        let nonWaterModes = (status != .cleaning && status != .waterFlow)
+        if nonWaterModes, let bv = baseVolumeMl, nowVolumeMl.isFinite, nowVolumeMl - bv >= 3.0 {
+            return .confirmed
+        }
+
+        if let prev = lastClockRaw {
+            if nowClockRaw > prev {
+                clockTicksSeen += 1
+                lastClockChangeAt = now
+                sawMotionEvidence = true
+            } else if nowClockRaw < prev - 2 {
+                lastClockChangeAt = now
+            }
+        } else {
+            lastClockChangeAt = now
+        }
+        lastClockRaw = nowClockRaw
+
+        let runCoil = (status == .profile || status == .freeVariable || status == .manual)
+        if runCoil { sawMotionEvidence = true }
+
+        let clockFreshlyMoving = clockTicksSeen >= 2 && (lastClockChangeAt.map { now - $0 <= 0.5 } ?? false)
+        let activeNow = nonWaterModes && (runCoil || (status != .unknown && clockFreshlyMoving))
+
+        if activeNow {
+            if continuousActiveSince == nil { continuousActiveSince = now }
+            if let since = continuousActiveSince, now - since >= 0.85 {
+                if runCoil || clockTicksSeen >= 5 { return .confirmed }
+            }
+            return .keepProbing
+        }
+
+        continuousActiveSince = nil
+
+        if sawMotionEvidence, status == .idle,
+           let lc = lastClockChangeAt, now - lc >= 0.4 {
+            return .retryNextPulse
+        }
+        return .keepProbing
+    }
+}

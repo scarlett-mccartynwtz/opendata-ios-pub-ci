@@ -414,12 +414,18 @@ struct ShotCompareSheet: View {
                                     .onChange(of: geo.size.width) { plotWidth = $0 }
                             })
                             .contentShape(Rectangle())
-                            .gesture(DragGesture(minimumDistance: 0).onChanged { g in
-                                let maxT = max(a.samples.last?.time ?? 0, b.samples.last?.time ?? 0, 10) * 1.04
-                                let frac = Double((g.location.x - 26) / max(20, plotWidth - 50))
-                                cursorTime = min(maxT, max(0, frac * maxT))
-                            })
-                        Text("蓝线＝杯 A 压力 · 橙实线＝杯 B 压力 · 绿线＝A 液重 · 橙虚线＝B 液重（按住拖动对齐同一秒）")
+                            .gesture(
+                                LongPressGesture(minimumDuration: 0.22)
+                                    .sequenced(before: DragGesture(minimumDistance: 0))
+                                    .onChanged { value in
+                                        guard case .second(true, let drag?) = value else { return }
+                                        let maxT = max(a.samples.last?.time ?? 0, b.samples.last?.time ?? 0, 10) * 1.04
+                                        let frac = Double((drag.location.x - 26) / max(20, plotWidth - 50))
+                                        cursorTime = min(maxT, max(0, frac * maxT))
+                                    }
+                                    .onEnded { _ in cursorTime = nil }
+                            )
+                        Text("蓝线＝杯 A 压力 · 橙实线＝杯 B 压力 · 绿线＝A 液重 · 橙虚线＝B 液重（长按后拖动对齐同一秒，松手清除）")
                             .font(.caption2).foregroundStyle(Theme.adaptiveMuted)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         if let ct = cursorTime {

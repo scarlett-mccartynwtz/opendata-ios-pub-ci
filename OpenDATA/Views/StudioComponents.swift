@@ -907,7 +907,10 @@ enum StudioLayoutPolicy {
         // 普通 iPhone 横屏内容宽最小为 667pt（SE）或 692pt（mini），原本就 >=600 走 rail，结果完全不变。
         size.width > size.height && size.width >= 540
     }
-    static func railWidth(size: CGSize) -> CGFloat { size.height <= 520 ? 108 : 168 }
+    static func railWidth(size: CGSize) -> CGFloat {
+        // 手机横屏（高度 <=520）紧凑 rail 收窄至 64pt 纯图标栏（原 108pt）：给工作台横屏让出 44pt 宽度避免挤压曲线与右栏；iPad 横屏仍为 168pt
+        size.height <= 520 ? 64 : 168
+    }
     static func isPhoneLandscapeHeight(size: CGSize) -> Bool {
         size.width > size.height && size.height <= 520
     }

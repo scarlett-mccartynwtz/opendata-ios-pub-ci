@@ -1690,8 +1690,9 @@ final class MachineManager: ObservableObject {
         if allowSetTarget, config.brewTempTarget != targetC {
             try await setBrewTemperature(targetC)
         }
-        let tol = max(0.8, toleranceC)
+        let lowTol = BrewPreheatGate.lowTolerance(toleranceC: toleranceC)
         let deadline = Date().addingTimeInterval(timeoutSec)
+        var highObserveStart: Date? = nil
         var consecutiveFailures = 0
         while Date() < deadline {
             try Task.checkCancellation()
@@ -1702,11 +1703,29 @@ final class MachineManager: ObservableObject {
                 if t.brewTempC > 105.0 {
                     throw ModbusProtocolError.deviceNotReady(String(format: "冲泡水温传感器读数异常偏高（%.1f°C > 105°C），已拒绝开萃保护", t.brewTempC))
                 }
-                if t.brewTempC > 40, t.brewTempC <= 105.0, t.brewTempC >= Double(targetC) - tol {
-                    if t.brewTempC > Double(targetC) + tol {
-                        log(String(format: "当前水温 %.1f°C 高于目标 %d°C，已写入目标设定并直接开萃控温（出水换热自然回落），不再空转等待降温", t.brewTempC, targetC))
+                guard t.brewTempC > 40, t.brewTempC <= 105.0 else {
+                    try await Task.sleep(nanoseconds: 850_000_000)
+                    continue
+                }
+                if highObserveStart == nil, t.brewTempC > Double(targetC) + BrewPreheatGate.highBand(toleranceC: toleranceC) {
+                    highObserveStart = Date()
+                }
+                let highElapsed = highObserveStart.map { Date().timeIntervalSince($0) } ?? 0
+                let action = BrewPreheatGate.evaluate(currentC: t.brewTempC, targetC: Double(targetC), toleranceC: toleranceC, highObserveElapsedS: highElapsed)
+                switch action {
+                case .ready:
+                    if highElapsed >= BrewPreheatGate.highObserveMaxSec && t.brewTempC > Double(targetC) + BrewPreheatGate.highBand(toleranceC: toleranceC) {
+                        log(String(format: "水温 %.1f°C 高于目标 %d°C，回落观察满 %.0fs 到点放行开萃（出水换热自然降温），绝不无限等降温", t.brewTempC, targetC, BrewPreheatGate.highObserveMaxSec))
+                    } else if t.brewTempC > Double(targetC) {
+                        log(String(format: "当前水温 %.1f°C 在目标 %d°C 带宽内，直接开萃控温（出水换热回落）", t.brewTempC, targetC))
+                    } else {
+                        log(String(format: "预热达标：当前 %.1f°C ≥ 下限 %.1f°C（目标 %d°C），允许开萃", t.brewTempC, Double(targetC) - lowTol, targetC))
                     }
                     return
+                case .observeHigh:
+                    break
+                case .waitLow:
+                    highObserveStart = nil
                 }
             } catch is CancellationError {
                 throw CancellationError()
@@ -1718,7 +1737,7 @@ final class MachineManager: ObservableObject {
             }
             try await Task.sleep(nanoseconds: 850_000_000)
         }
-        throw ModbusProtocolError.deviceNotReady("等待水温达标超时（目标 \(targetC)°C ±\(String(format: "%.1f", tol))°C，当前 \(String(format: "%.1f", telemetry.brewTempC))°C），已阻止开泵")
+        throw ModbusProtocolError.deviceNotReady("等待水温达标超时（目标 \(targetC)°C，当前 \(String(format: "%.1f", telemetry.brewTempC))°C），已阻止开泵")
     }
 
     func setSteamTemperature(_ tempC: Int) async throws {
@@ -3776,27 +3795,35 @@ final class MachineManager: ObservableObject {
             }
 
             let roundDeadline = Date().addingTimeInterval(3.2)
+            var startConfirmer = LITACurveStartConfirmer()
             while Date() < roundDeadline {
                 if let pr = await probeLITAStartup(withCoils: true) {
                     lastElapsedSeen = pr.clockS
                     if let pc = prevClockRaw, pr.clockRaw < pc - 2 {
                         log("LITA 曲线探针观察到 1405 从 \(pc) 清零重计到 \(pr.clockRaw)")
                     }
-                    if LITAControlPolicy.litaProbeMotionConfirmed(
+                    // 曲线 150 启动专属持续确认：硬出水证据秒确认；纯线圈/时钟需持续满窗口，杜绝 1405 走 0.1~0.2s 即自停的「假确认」跳过补试
+                    let verdict = startConfirmer.evaluate(
                         status: pr.status ?? .unknown,
-                        prevClockRaw: prevClockRaw,
                         nowClockRaw: pr.clockRaw,
                         pressureBar: pr.pressureBar,
                         nowVolumeMl: pr.volumeMl,
                         baseVolumeMl: baseVolume,
-                        expectedFree: false
-                    ) {
+                        now: Date().timeIntervalSinceReferenceDate
+                    )
+                    switch verdict {
+                    case .confirmed:
                         litaLastPumpChannel = WDG.coilProfileToggle
                         lastLITAStartDiagnostics = ""
-                        log("LITA 配方曲线启动已确认（第 \(attempt + 1) 轮，压力 \(String(format: "%.2f", pr.pressureBar)) bar，1405 原始 \(pr.clockRaw)）")
+                        log("LITA 配方曲线启动已确认（第 \(attempt + 1) 轮，压力 \(String(format: "%.2f", pr.pressureBar)) bar，1405 原始 \(pr.clockRaw)，泵水量 \(String(format: "%.1f", pr.volumeMl))mL）")
                         return true
+                    case .retryNextPulse:
+                        log("LITA 曲线第 \(attempt + 1) 轮探针识别「微走后自停」（运行线圈熄灭且 1405 冻结于 \(pr.clockRaw)），提前进入下一档安全补试")
+                        prevClockRaw = pr.clockRaw
+                    case .keepProbing:
+                        prevClockRaw = pr.clockRaw
                     }
-                    prevClockRaw = pr.clockRaw
+                    if case .retryNextPulse = verdict { break }
                 }
                 try? await Task.sleep(nanoseconds: 90_000_000)
             }

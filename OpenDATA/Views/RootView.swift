@@ -316,16 +316,10 @@ struct RootView: View {
                         } label: {
                             Group {
                                 if compact {
-                                    HStack(spacing: 6) {
-                                        StudioNavIcon(dest: item, color: tint)
-                                            .frame(width: 18, height: 18)
-                                        Text(item.label)
-                                            .font(.system(size: 14, weight: isActive ? .bold : .medium))
-                                            .foregroundColor(tint)
-                                            .lineLimit(1)
-                                            .frame(minWidth: 28, alignment: .center)
-                                    }
-                                    .padding(.horizontal, 12)
+                                    // 64pt 窄图标 RAIL：仅显示图标并居中，触控面积保持 ≥40pt，避免文字挤压横向空间
+                                    StudioNavIcon(dest: item, color: tint)
+                                        .frame(width: 20, height: 20)
+                                        .frame(width: 46, height: 38)
                                 } else {
                                     VStack(spacing: 3) {
                                         StudioNavIcon(dest: item, color: tint)
@@ -354,9 +348,9 @@ struct RootView: View {
             .frame(maxHeight: .infinity)
 
             if compact {
-                // TaskShellStatusView compactRailMode: single compactSummaryCard, tap opens quick device dialog
-                compactSummaryCard
-                    .padding(EdgeInsets(top: 2, leading: 6, bottom: 6, trailing: 6))
+                // 64pt 窄图标 RAIL 底部状态胶囊：点击仍打开设备快捷弹窗
+                compactRailMiniStatusCard
+                    .padding(EdgeInsets(top: 2, leading: 5, bottom: 6, trailing: 5))
             } else {
                 VStack(spacing: 8) {
                     railMachineCard(compact: false)
@@ -404,6 +398,33 @@ struct RootView: View {
             await machine.disconnectGracefullyForUser()
             model.showToast("已断开咖啡机蓝牙，通道已释放，可打开官方 App 连接")
         }
+    }
+
+    private var compactRailMiniStatusCard: some View {
+        let brewOn = machine.config.brewBoilerEnabled
+        let mColor: Color = machine.isConnected && machine.isReady
+            ? ((machine.machineModel.isLita || brewOn) ? Theme.readyGreen : Color.orange)
+            : (machine.isConnected ? Color.orange : Theme.studioMuted(scheme))
+        let scaleBridgeLinked = machine.connectedScaleName != nil || model.bridgeScaleLinkActive
+        let sOn = scale.isConnected || scaleBridgeLinked || scale.isDemoScale
+        return Button { showQuickDeviceSheet = true } label: {
+            VStack(spacing: 6) {
+                HStack(spacing: 3) {
+                    Text("机").font(.system(size: 10, weight: .medium)).foregroundColor(Theme.shellInk(scheme))
+                    Circle().fill(mColor).frame(width: 6, height: 6)
+                }
+                HStack(spacing: 3) {
+                    Text("秤").font(.system(size: 10, weight: .medium)).foregroundColor(Theme.shellInk(scheme))
+                    Circle().fill(sOn ? Theme.readyGreen : Theme.studioMuted(scheme)).frame(width: 6, height: 6)
+                }
+            }
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity)
+            .background(Theme.studioCard(scheme))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("设备连接状态")
     }
 
     private var compactSummaryCard: some View {
