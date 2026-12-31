@@ -82,13 +82,19 @@ public final class AutoStopWeightIntegrator: @unchecked Sendable {
                 nonPumpSinceS = nowS
                 start = nowS
             }
-            if nowS - start >= 2.0 {
-                let rawKeep = (hasFreshScale && rawScaleG.isFinite) ? rawScaleG : (lastRawG ?? baseRawG)
-                baseRawG = rawKeep; baseAccumG = 0; lastRawG = rawKeep
+            // 非泵态短窗口（<8s，覆盖开萃确认窗、手滑切维度停泵重启 2~4s 间隙）绝不清零、绝不吞已萃液重：
+            // 只把 lastRawG 对齐到最新真实秤读数并推进锚点，恢复出水后从当前真实克重继续累加。
+            if nowS - start < 8.0 {
+                if hasFreshScale && rawScaleG.isFinite {
+                    lastRawG = rawScaleG
+                }
                 lastSampleAtS = nowS; pendingJumpRawG = nil; lastCommitAtS = nowS
-                return 0
+                return computeNetUnlocked()
             }
-            return computeNetUnlocked()
+            let rawKeep = (hasFreshScale && rawScaleG.isFinite) ? rawScaleG : (lastRawG ?? baseRawG)
+            baseRawG = rawKeep; baseAccumG = 0; lastRawG = rawKeep
+            lastSampleAtS = nowS; pendingJumpRawG = nil; lastCommitAtS = nowS
+            return 0
         }
 
         nonPumpSinceS = nil
@@ -104,6 +110,15 @@ public final class AutoStopWeightIntegrator: @unchecked Sendable {
         let netAtLast = max(0, baseAccumG + (last - baseRawG))
 
         if dt >= 3.0 {
+            // 长断拍恢复区分「真实出液」与「外部放重物」：断拍期增量在浓缩物理流速上限（5.5g/s，下限 8g 裕量）内如实计入；
+            // 只有一次性暴涨（如放 150g 杯子/壶）才并入基线吸收，杜绝总线短暂繁忙 3 秒就吞掉十几克真实液重。
+            let jump = rawScaleG - last
+            let physicalMax = max(8.0, dt * 5.5)
+            if jump >= -2.5 && jump <= physicalMax {
+                pendingJumpRawG = nil; lastRawG = rawScaleG
+                lastSampleAtS = nowS; lastCommitAtS = nowS
+                return max(0, baseAccumG + (rawScaleG - baseRawG))
+            }
             baseAccumG = netAtLast; baseRawG = rawScaleG; lastRawG = rawScaleG
             lastSampleAtS = nowS; pendingJumpRawG = nil; lastCommitAtS = nowS
             return netAtLast

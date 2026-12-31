@@ -148,7 +148,11 @@ struct BrewPreparationSheet: View {
                 try await machine.ensureBrewTemperatureReady(targetC: profile.brewTempC,
                                                              toleranceC: model.settings.brewTempTolerance,
                                                              allowSetTarget: autoSetTemp) { cur in
-                    stageText = String(format: "升温至 %d°C（当前 %.1f°C）", profile.brewTempC, cur)
+                    if cur > Double(profile.brewTempC) + model.settings.brewTempTolerance {
+                        stageText = String(format: "当前 %.1f°C 高于目标，直接开萃控温…", cur)
+                    } else {
+                        stageText = String(format: "升温至 %d°C（当前 %.1f°C）", profile.brewTempC, cur)
+                    }
                 }
                 stageText = "准备电子秤并启动萃取"
                 await model.prepareScaleZeroBeforeBrew()

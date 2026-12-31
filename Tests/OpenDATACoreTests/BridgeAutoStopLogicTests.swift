@@ -40,15 +40,20 @@ final class BridgeAutoStopLogicTests: XCTestCase {
         XCTAssertLessThanOrEqual(noise.currentNetG(), 0.11)
     }
 
-    func testNonPumpHoldAndResetAfterTwoSeconds() {
+    func testNonPumpHoldKeepsWeightAcrossSwitchGapAndResetsAfter8Seconds() {
         let it = AutoStopWeightIntegrator()
         _ = it.update(nowS: 0.0, inPumpState: true, hasFreshScale: true, rawScaleG: 50.0)
         _ = it.update(nowS: 0.5, inPumpState: true, hasFreshScale: true, rawScaleG: 51.5)
+        // 非泵态 <8s（含切维度停泵重启 3.5s 间隙）保持已萃液重不清零
         XCTAssertEqual(it.update(nowS: 1.0, inPumpState: false, hasFreshScale: true, rawScaleG: 51.5), 1.5, accuracy: 1e-6)
-        XCTAssertEqual(it.update(nowS: 2.2, inPumpState: false, hasFreshScale: true, rawScaleG: 51.5), 1.5, accuracy: 1e-6)
-        XCTAssertEqual(it.update(nowS: 3.5, inPumpState: false, hasFreshScale: true, rawScaleG: 51.5), 0.0, accuracy: 1e-6)
-        XCTAssertEqual(it.update(nowS: 3.7, inPumpState: true, hasFreshScale: true, rawScaleG: 51.5), 0.0, accuracy: 1e-6)
-        XCTAssertEqual(it.update(nowS: 4.2, inPumpState: true, hasFreshScale: true, rawScaleG: 53.0), 1.5, accuracy: 1e-6)
+        XCTAssertEqual(it.update(nowS: 2.2, inPumpState: false, hasFreshScale: true, rawScaleG: 51.8), 1.8, accuracy: 1e-6)
+        XCTAssertEqual(it.update(nowS: 4.0, inPumpState: false, hasFreshScale: true, rawScaleG: 52.0), 2.0, accuracy: 1e-6)
+        // 恢复泵态继续累加，不吞间隙中滴落的液重
+        XCTAssertEqual(it.update(nowS: 4.2, inPumpState: true, hasFreshScale: true, rawScaleG: 52.0), 2.0, accuracy: 1e-6)
+        XCTAssertEqual(it.update(nowS: 4.7, inPumpState: true, hasFreshScale: true, rawScaleG: 53.5), 3.5, accuracy: 1e-6)
+        // 真正停泵超 8s 后才归零准备下一杯
+        _ = it.update(nowS: 5.0, inPumpState: false, hasFreshScale: true, rawScaleG: 53.5)
+        XCTAssertEqual(it.update(nowS: 13.2, inPumpState: false, hasFreshScale: true, rawScaleG: 53.5), 0.0, accuracy: 1e-6)
     }
 
     func testGapFreezeAndChannelResolver() {

@@ -1685,10 +1685,12 @@ final class MachineManager: ObservableObject {
                 let t = try await readTelemetryNow()
                 consecutiveFailures = 0
                 onProgress?(t.brewTempC)
-                if t.brewTempC > 40, abs(t.brewTempC - Double(targetC)) <= tol {
+                if t.brewTempC > 40, t.brewTempC >= Double(targetC) - tol {
+                    if t.brewTempC > Double(targetC) + tol {
+                        log(String(format: "当前水温 %.1f°C 高于目标 %d°C，已写入目标设定并直接开萃控温（出水换热自然回落），不再空转等待降温", t.brewTempC, targetC))
+                    }
                     return
                 }
-                // 若水温远高于目标（如从高水温曲线切到低水温曲线，超温 3°C 以上），同样需回落到目标容差带
             } catch is CancellationError {
                 throw CancellationError()
             } catch {

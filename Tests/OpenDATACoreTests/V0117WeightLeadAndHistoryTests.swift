@@ -4,15 +4,15 @@ import XCTest
 final class V0117WeightLeadAndHistoryTests: XCTestCase {
 
     func testWeightLeadAutoFeedForwardAndManualTrim() {
-        // 显式 0.8s 窗口验证计算比例；默认窗口 0.2s 仅补极短动态延迟（3g/s 提前 0.6g）
+        // 显式 0.8s 窗口验证计算比例；默认窗口 0.48s 覆盖停泵判定/传输/余液滴落（3g/s 提前 1.44g）
         let auto = WeightTargetLead.autoLeadG(flowGPerS: 3.0, baseLeadSeconds: 0.8)
         XCTAssertEqual(auto, 2.4, accuracy: 0.001)
         let total = WeightTargetLead.effectiveAdvanceG(flowGPerS: 3.0, autoEnabled: true, manualExtraG: 0)
-        XCTAssertEqual(total, 0.6, accuracy: 0.001)
+        XCTAssertEqual(total, 1.44, accuracy: 0.001)
         let thr = WeightTargetLead.triggerThreshold(targetG: 28, preDripG: 0, advanceG: total)
-        XCTAssertEqual(thr, 28 - 0.6, accuracy: 0.001)
+        XCTAssertEqual(thr, 28 - 1.44, accuracy: 0.001)
         let thr04 = WeightTargetLead.triggerThreshold(targetG: 28, preDripG: 0.4, advanceG: total)
-        XCTAssertEqual(thr04, 28 - 0.4 - 0.6, accuracy: 0.001)
+        XCTAssertEqual(thr04, 28 - 0.4 - 1.44, accuracy: 0.001)
         XCTAssertFalse(WeightTargetLead.isReached(netWeightG: thr04 - 0.2, targetG: 28, preDripG: 0.4, advanceG: total))
         XCTAssertTrue(WeightTargetLead.isReached(netWeightG: thr04 + 0.01, targetG: 28, preDripG: 0.4, advanceG: total))
 
@@ -22,8 +22,8 @@ final class V0117WeightLeadAndHistoryTests: XCTestCase {
         XCTAssertEqual(WeightTargetLead.effectiveAdvanceG(flowGPerS: 3.0, autoEnabled: true, manualExtraG: 99), WeightTargetLead.autoLeadG(flowGPerS: 3.0) + 10.0, accuracy: 0.001)
         XCTAssertEqual(WeightTargetLead.effectiveAdvanceG(flowGPerS: 3.0, autoEnabled: false, manualExtraG: -99), -5.0, accuracy: 0.001)
         // 低流速提前量有下限保护，高流速上限封顶
-        XCTAssertGreaterThanOrEqual(WeightTargetLead.autoLeadG(flowGPerS: 0.2), 0.2)
-        XCTAssertLessThanOrEqual(WeightTargetLead.autoLeadG(flowGPerS: 20), 2.5)
+        XCTAssertGreaterThanOrEqual(WeightTargetLead.autoLeadG(flowGPerS: 0.2), 0.3)
+        XCTAssertLessThanOrEqual(WeightTargetLead.autoLeadG(flowGPerS: 20), 3.6)
     }
 
     func testStageWeightStepperLeadAdvancesStageAndFinish() {

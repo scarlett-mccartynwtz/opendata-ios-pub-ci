@@ -209,6 +209,10 @@ struct AppSettings: Codable {
     var brewTempTolerance: Double = 2.5
     var preDripCompensation: Double = 0.4
     var volumeCeilingMl: Double = 160
+    /// 总注水量自动停开关（按机身累计泵水量 mL 自动停萃，跟官方 APP 一致，无需电子秤；默认关闭以免抢占默认液重自停，手动开启后保持勾选）。
+    var volumeAutoStopEnabled: Bool = false
+    /// 总注水量目标（mL），范围 20~300。
+    var volumeAutoStopTargetMl: Double = 60
     /// 定重自动流速前馈补偿开关（按当前流速提前触发换段/停萃，抵消链路与泵惯性延迟）。
     var autoWeightLeadEnabled: Bool = true
     /// 定重额外提前量(g)：正数更提前触发，负数延后，配合自动补偿微调。
@@ -293,6 +297,7 @@ struct AppSettings: Codable {
         case accentName, appearanceMode, deepseekBaseURL, deepseekModel, aiProviderID, aiEndpoints, autoReviewAfterShot
         case mcpPort, strictReadback, maxAutoPressure, brewTempTolerance, preDripCompensation
         case volumeCeilingMl, defaultAutonomyRaw, beanInput, favorites, autoWeightLeadEnabled, weightAdvanceG
+        case volumeAutoStopEnabled, volumeAutoStopTargetMl
         case autoFlushEnabled, autoFlushDelayS, keepScreenOnDuringBrew
         case showBeansInNav, showScaleInNav, showGrinderInNav, presetSlots, recentProfileIDs, preparedDoseG, activeBeanIDString
         case mcpAllowPropose, mcpAllowWriteCurves, mcpAllowWriteBeans, mcpAllowWriteNotes, mcpAllowDisconnect
@@ -330,6 +335,8 @@ struct AppSettings: Codable {
         brewTempTolerance = try c.decodeIfPresent(Double.self, forKey: .brewTempTolerance) ?? d.brewTempTolerance
         preDripCompensation = try c.decodeIfPresent(Double.self, forKey: .preDripCompensation) ?? d.preDripCompensation
         volumeCeilingMl = try c.decodeIfPresent(Double.self, forKey: .volumeCeilingMl) ?? d.volumeCeilingMl
+        volumeAutoStopEnabled = try c.decodeIfPresent(Bool.self, forKey: .volumeAutoStopEnabled) ?? d.volumeAutoStopEnabled
+        volumeAutoStopTargetMl = try c.decodeIfPresent(Double.self, forKey: .volumeAutoStopTargetMl) ?? d.volumeAutoStopTargetMl
         autoWeightLeadEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoWeightLeadEnabled) ?? d.autoWeightLeadEnabled
         weightAdvanceG = try c.decodeIfPresent(Double.self, forKey: .weightAdvanceG) ?? d.weightAdvanceG
         autoFlushEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoFlushEnabled) ?? d.autoFlushEnabled

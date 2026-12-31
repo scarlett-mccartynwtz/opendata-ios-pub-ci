@@ -223,6 +223,8 @@ struct SettingsView: View {
                     }
                     HStack { Text("水温容差（±°C）"); Spacer(); Stepper("\(String(format: "%.1f", model.settings.brewTempTolerance))", value: $model.settings.brewTempTolerance, in: 0.1...5, step: 0.1) }
                     HStack { Text("无秤液重曲线泵水量上限（mL）"); Spacer(); Stepper("\(Int(model.settings.volumeCeilingMl))", value: $model.settings.volumeCeilingMl, in: 60...200, step: 5) }
+                    Toggle("总注水量自动停（按机身注水量 mL，跟官方一致）", isOn: $model.settings.volumeAutoStopEnabled)
+                    HStack { Text("总注水量目标"); Spacer(); Stepper("\(Int(model.settings.volumeAutoStopTargetMl)) mL", value: $model.settings.volumeAutoStopTargetMl, in: 20...300, step: 1) }
                     Toggle("定重自动提前补偿（按流速预估停泵延迟）", isOn: $model.settings.autoWeightLeadEnabled)
                     HStack {
                         Text("定重额外提前量")
@@ -231,7 +233,7 @@ struct SettingsView: View {
                             .foregroundStyle(Theme.muted)
                     }
                     Slider(value: $model.settings.weightAdvanceG, in: -5...10, step: 0.5)
-                    Text("分段液重换段已与屏幕实时净重对齐（根除开泵确认期约 3g 的零点漏计）。自动前馈仅补极短压力响应延迟（3g/s 时约提前 0.6g）；若仍有细小偏差，用上方额外提前量微调（正数更提前、负数延后），也可关掉自动前馈只用手动值。换段、手滑到重自停与整杯定重均生效。")
+                    Text("液重自停已改为与秤屏/大字完全同一锁定零点（根除原积分器非泵态吞约 3g 导致 36g 落 40g 的问题）。自动前馈默认按 0.48s 补偿停泵链路与余液滴落（3g/s 时约提前 1.44g，落杯误差目标 1g 左右）；仍有偏差可用上方额外提前量微调。「总注水量自动停」按机身累计泵水量 mL 触发，无需电子秤，与到液重自动停可同时开启、先到先停，触发后开关保持勾选。")
                         .font(.caption2).foregroundStyle(Theme.muted)
                     Toggle("萃取与手滑时屏幕常亮", isOn: $model.settings.keepScreenOnDuringBrew)
                     if !machine.machineModel.isLita {
@@ -657,7 +659,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本").font(.subheadline)
                         Spacer()
-                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.12.6") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "74")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
+                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.12.7") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "75")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
                     }
                     Text("本 App 基于 OpenHOYI（GPL-2.0-only）的界面、图标、表盘、提示词与工具/权限架构移植并适配温豆季 DATA-S，非 OpenHOYI 或温豆季官方出品。协议实现参考公开开源社区资料，尚未经你的真机全面回归，请先使用演示模式和小粉量测试。")
                         .font(.caption2).foregroundStyle(Theme.muted)
