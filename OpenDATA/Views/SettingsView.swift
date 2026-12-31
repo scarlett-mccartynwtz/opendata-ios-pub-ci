@@ -3,9 +3,63 @@ import SwiftUI
 import OpenDATACore
 import UIKit
 
-/// 当前机型选择器选项：DATA-S、LITA BA / LA / BR / LR 全部开放（顺序对齐 GeeFlow）
+/// 国内手动可选机型固定三项：DATA-S、LITA BA（双泵）、LITA BR（单泵）；若记忆了历史 LA/LR 则附加显示以免丢当前态
 func machineModelPickerOptions(_ current: WendougeeMachineModel) -> [WendougeeMachineModel] {
-    WendougeeMachineModel.userSelectable
+    let base = WendougeeMachineModel.userSelectable
+    return base.contains(current) ? base : base + [current]
+}
+
+/// 三机型直选按钮（不再用下拉 Picker 藏住 L 系机型）：两个 L 机型与 DATA-S 同屏直接可见可点
+struct ModelDirectSelectButtons: View {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var machine: MachineManager
+    @Environment(\.colorScheme) private var scheme
+
+    private func subLabel(_ m: WendougeeMachineModel) -> String {
+        switch m {
+        case .dataS: return "变压+变流"
+        case .litaBA: return "双泵·变压变流"
+        case .litaBR: return "单泵·仅变压"
+        default: return m.isSinglePump ? "单泵·仅变压" : "双泵·变压变流"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("当前机型").font(.system(size: 13, weight: .semibold)).foregroundColor(Theme.studioInk(scheme))
+                Spacer()
+                Text("点选切换并记忆").font(.system(size: 11)).foregroundColor(Theme.studioMuted(scheme))
+            }
+            HStack(spacing: 8) {
+                ForEach(machineModelPickerOptions(machine.machineModel), id: \.self) { m in
+                    let sel = machine.machineModel == m
+                    Button {
+                        machine.setActiveModelForCurrent(m)
+                        model.showToast("当前机型已设为 \(m.pickerLabel)")
+                    } label: {
+                        VStack(spacing: 3) {
+                            Text(m.displayName)
+                                .font(.system(size: 14, weight: .bold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            Text(subLabel(m))
+                                .font(.system(size: 10))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .foregroundColor(sel ? Theme.studioOnPrimary(scheme) : Theme.studioInk(scheme))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 54)
+                        .background(sel ? Theme.studioPrimary(scheme) : Theme.studioCard(scheme))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(sel ? Color.clear : Theme.studioBorder(scheme), lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
 }
 
 struct SettingsView: View {
@@ -90,14 +144,7 @@ struct SettingsView: View {
                         Spacer()
                         Text(machine.isConnected ? (machine.isMockMode ? "演示模式" : "已连接") : "未连接").font(.caption).foregroundStyle(Theme.muted)
                     }
-                    Picker("当前机型（覆盖记忆）", selection: Binding(
-                        get: { machine.machineModel },
-                        set: { m in machine.setActiveModelForCurrent(m) }
-                    )) {
-                        ForEach(machineModelPickerOptions(machine.machineModel), id: \.self) { m in
-                            Text(m.pickerLabel).tag(m)
-                        }
-                    }
+                    ModelDirectSelectButtons()
                     HStack {
                         Text("当前机型能力").font(.subheadline)
                         Spacer()
@@ -564,7 +611,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本").font(.subheadline)
                         Spacer()
-                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.11.0") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "62")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
+                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.11.2") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "64")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
                     }
                     Text("本 App 基于 OpenHOYI（GPL-2.0-only）的界面、图标、表盘、提示词与工具/权限架构移植并适配温豆季 DATA-S，非 OpenHOYI 或温豆季官方出品。协议实现参考公开开源社区资料，尚未经你的真机全面回归，请先使用演示模式和小粉量测试。")
                         .font(.caption2).foregroundStyle(Theme.muted)

@@ -42,6 +42,7 @@ struct RootView: View {
     @State private var showOnboarding = false
     @State private var showMachineConnect = false
     @State private var showQuickDeviceSheet = false
+    @State private var quickSheetDetent: PresentationDetent = .large
     @AppStorage("opendata.home.viewMode") private var homeViewMode = "machine"
 
     @ViewBuilder
@@ -408,15 +409,17 @@ struct RootView: View {
     private var compactSummaryCard: some View {
         let brewOn = machine.config.brewBoilerEnabled
         let mStatus: String = !machine.isConnected ? "未连接" : (machine.isReady ? ((machine.machineModel.isLita && !machine.isMockMode) ? "已连接" : (brewOn ? "待机" : "已休眠")) : "连接中")
-        let scaleBridgeOn = (machine.integrationFlags & 0x04) != 0
-        let scaleOn = scale.isConnected || scaleBridgeOn || scale.isDemoScale
+        let scaleBridgeLinked = machine.connectedScaleName != nil
+        let scaleBridgeToggle = (machine.integrationFlags & 0x04) != 0
+        let scaleOn = scale.isConnected || scaleBridgeLinked || scale.isDemoScale
         let sStatus: String = {
             if scale.isDemoScale { return "演示秤" }
             if scale.isConnected {
                 if let b = scale.batteryPercent { return "电量 \(b)%" }
                 return "已连接"
             }
-            if scaleBridgeOn { return "机身桥接" }
+            if scaleBridgeLinked { return "机身桥接" }
+            if scaleBridgeToggle { return "桥接未连秤" }
             return "未连接"
         }()
 
@@ -461,132 +464,223 @@ struct RootView: View {
     }
 
     private var quickDeviceSheet: some View {
-        NavigationStack {
-            VStack(spacing: 16) {
-                HStack(alignment: .top, spacing: 12) {
-                    railMachineCard(compact: false)
-                    railScaleCard(compact: false)
-                }
-                HStack(alignment: .top, spacing: 12) {
-                    railGrinderCard(compact: false)
-                    railGrinderStatusCard
-                }
-                HStack(spacing: 10) {
+        let mConn = machine.isConnected
+        let mReady = machine.isReady
+        let mDot: Color = mConn && mReady ? Theme.readyGreen : (mConn ? Color.orange : Theme.studioMuted(scheme))
+        let mStatus: String = !mConn ? "未连接" : (mReady ? "已连接" : "连接中")
+
+        let scaleBridgeLinked = machine.connectedScaleName != nil
+        let scaleBridgeToggle = (machine.integrationFlags & 0x04) != 0
+        let scaleOn = scale.isConnected || scaleBridgeLinked || scale.isDemoScale
+        let scaleDot: Color = scaleOn ? Theme.readyGreen : Theme.studioMuted(scheme)
+        let scaleStatus: String = scale.isDemoScale ? "演示秤" : (scale.isConnected ? "已连接" : (scaleBridgeLinked ? "机身桥接" : (scaleBridgeToggle ? "桥接未连秤" : "未连接")))
+
+        let grinderOn = grinder.isConnected || grinder.isDemoMode
+        let grinderDot: Color = grinderOn ? Theme.readyGreen : Theme.studioMuted(scheme)
+        let grinderStatus = grinder.isDemoMode ? "演示磨豆机" : (grinder.isConnected ? "已连接" : "未连接")
+
+        return NavigationStack {
+            ScrollView {
+                VStack(spacing: 14) {
+                    HStack(alignment: .top, spacing: 10) {
+                        quickDeviceGridCard(title: "咖啡机", dotColor: mDot, status: mStatus, buttonTitle: mConn ? "断开连接" : "连接咖啡机", primaryButton: !mConn) {
+                            if mConn {
+                                tapDisconnectMachine()
+                            } else {
+                                showQuickDeviceSheet = false
+                                Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 380_000_000)
+                                    showMachineConnect = true
+                                }
+                            }
+                        }
+                        quickDeviceGridCard(title: "电子秤", dotColor: scaleDot, status: scaleStatus, buttonTitle: scaleOn ? "断开" : "连接") {
+                            if scaleOn {
+                                if scale.isConnected || scale.isDemoScale { scale.disconnect() }
+                                if scaleBridgeLinked && machine.isConnected {
+                                    model.runAsyncAction("断开桥接秤") { try await machine.disconnectMachineScale() }
+                                }
+                            } else {
+                                showQuickDeviceSheet = false
+                                destination = .scale
+                                Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 200_000_000)
+                                    scale.startScan()
+                                }
+                            }
+                        }
+                    }
+
+                    HStack(alignment: .top, spacing: 10) {
+                        quickDeviceGridCard(title: "磨豆机", dotColor: grinderDot, status: grinderStatus, buttonTitle: grinderOn ? "断开" : "连接") {
+                            if grinderOn {
+                                grinder.disconnect()
+                            } else {
+                                showQuickDeviceSheet = false
+                                destination = .grinder
+                                Task { @MainActor in
+                                    try? await Task.sleep(nanoseconds: 200_000_000)
+                                    grinder.startScan()
+                                }
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("实时刀盘间距")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(Theme.studioInk(scheme))
+                                .lineLimit(1)
+                            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                Text(grinderOn ? "\(grinder.periodInfo?.bladeGap ?? 0)" : "--")
+                                    .font(.system(size: 22, weight: .bold, design: .rounded)).monospacedDigit()
+                                    .foregroundColor(Theme.studioInk(scheme))
+                                Text("µm").font(.system(size: 11, weight: .medium)).foregroundColor(Theme.studioMuted(scheme))
+                                Spacer(minLength: 0)
+                            }
+                            Spacer(minLength: 0)
+                            Button {
+                                showQuickDeviceSheet = false
+                                destination = .grinder
+                            } label: {
+                                Text("打开控制台")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundColor(Theme.studioOnPrimary(scheme))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 34)
+                                    .background(Theme.studioPrimary(scheme))
+                                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, minHeight: 116, alignment: .topLeading)
+                        .background(Theme.studioCard(scheme))
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            showQuickDeviceSheet = false
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 380_000_000)
+                                model.isMaintenancePresented = true
+                            }
+                        } label: {
+                            Text("清洁与保养")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(Theme.studioInk(scheme))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 44)
+                                .background(Theme.actionIdleBg(scheme))
+                                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            showQuickDeviceSheet = false
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 380_000_000)
+                                model.isManualControlPresented = true
+                            }
+                        } label: {
+                            Text("手动定压/录制")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(Theme.studioInk(scheme))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 44)
+                                .background(Theme.actionIdleBg(scheme))
+                                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        ModelDirectSelectButtons()
+                        HStack {
+                            Text("机型能力").font(.caption).foregroundColor(Theme.studioMuted(scheme))
+                            Spacer()
+                            Text("\(machine.capabilities.supportsFlowControl ? "变压 + 变流" : "单泵 · 仅变压") · \(machine.effectiveFormat.label)")
+                                .font(.caption).foregroundColor(Theme.studioInk(scheme))
+                        }
+                        if machine.capabilities.supportsAgileRing {
+                            Toggle("智能拨环（reg 28）", isOn: Binding(
+                                get: { machine.config.agileRingEnabled ?? false },
+                                set: { v in model.runAsyncAction("设置拨环") { try await machine.setAgileRingEnabled(v) } }
+                            ))
+                            .font(.subheadline)
+                            .tint(Theme.studioPrimary(scheme))
+                        }
+                        if machine.capabilities.supportsHotWater {
+                            Toggle("电控热水出水（reg 1631）", isOn: Binding(
+                                get: { machine.hotWaterDispensing },
+                                set: { v in model.runAsyncAction(v ? "开启热水" : "关闭热水") { try await machine.setHotWaterDispensing(v) } }
+                            ))
+                            .font(.subheadline)
+                            .tint(Theme.studioPrimary(scheme))
+                        }
+                    }
+                    .padding(12)
+                    .background(Theme.actionIdleBg(scheme))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
                     Button {
-                        showQuickDeviceSheet = false
-                        Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 380_000_000)
-                            model.isMaintenancePresented = true
+                        let wasConn = machine.isConnected
+                        if wasConn {
+                            showQuickDeviceSheet = false
+                            tapDisconnectMachine()
+                        } else {
+                            showQuickDeviceSheet = false
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 380_000_000)
+                                showMachineConnect = true
+                            }
                         }
                     } label: {
-                        Label("清洁与保养", systemImage: "sparkles")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(Theme.studioInk(scheme))
+                        Text(machine.isConnected ? "断开咖啡机连接（释放给官方 App）" : "连接咖啡机")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(machine.isConnected ? Color.red : Theme.studioInk(scheme))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .frame(maxWidth: .infinity)
-                            .frame(height: 42)
+                            .frame(height: 44)
                             .background(Theme.actionIdleBg(scheme))
                             .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                     }
                     .buttonStyle(.plain)
 
+                    Text(machine.machineModel.isLita
+                         ? "LITA 蓝牙为单主机通道：本 App 连接期间官方 App 无法同时连接。点「断开咖啡机连接」立即释放通道，手动断开后本 App 不会自动重连抢回；LITA 锅炉休眠/唤醒请在机身触控面板操作（DATA-S 机型保留 App 内休眠开关）。"
+                         : "若需切换去官方 App 连接，请先点上方「断开咖啡机连接」释放蓝牙通道，手动断开后不会自动重连。")
+                        .font(.caption)
+                        .foregroundColor(Theme.studioMuted(scheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
                     Button {
                         showQuickDeviceSheet = false
                         Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 380_000_000)
-                            model.isManualControlPresented = true
+                            try? await Task.sleep(nanoseconds: 250_000_000)
+                            destination = .settings
                         }
                     } label: {
-                        Label("手动定压/录制", systemImage: "slider.horizontal.below.square.filled.and.square")
-                            .font(.system(size: 13, weight: .medium))
+                        Text("设备设置")
+                            .font(.system(size: 14, weight: .medium))
                             .foregroundColor(Theme.studioInk(scheme))
                             .frame(maxWidth: .infinity)
-                            .frame(height: 42)
+                            .frame(height: 44)
                             .background(Theme.actionIdleBg(scheme))
-                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                     .buttonStyle(.plain)
                 }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Picker("当前机型", selection: Binding(
-                        get: { machine.machineModel },
-                        set: { m in machine.setActiveModelForCurrent(m) }
-                    )) {
-                        ForEach(machineModelPickerOptions(machine.machineModel), id: \.self) { m in
-                            Text(m.pickerLabel).tag(m)
-                        }
-                    }
-                    .font(.subheadline)
-                    HStack {
-                        Text("机型能力").font(.caption).foregroundColor(Theme.studioMuted(scheme))
-                        Spacer()
-                        Text("\(machine.capabilities.supportsFlowControl ? "变压 + 变流" : "单泵 · 仅变压") · \(machine.effectiveFormat.label)")
-                            .font(.caption).foregroundColor(Theme.studioInk(scheme))
-                    }
-                    if machine.capabilities.supportsAgileRing {
-                        Toggle("智能拨环（reg 28）", isOn: Binding(
-                            get: { machine.config.agileRingEnabled ?? false },
-                            set: { v in model.runAsyncAction("设置拨环") { try await machine.setAgileRingEnabled(v) } }
-                        ))
-                        .font(.subheadline)
-                    }
-                    if machine.capabilities.supportsHotWater {
-                        Toggle("电控热水出水（reg 1631）", isOn: Binding(
-                            get: { machine.hotWaterDispensing },
-                            set: { v in model.runAsyncAction(v ? "开启热水" : "关闭热水") { try await machine.setHotWaterDispensing(v) } }
-                        ))
-                        .font(.subheadline)
-                    }
-                }
-                .padding(12)
-                .background(Theme.actionIdleBg(scheme))
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                Button {
-                    let wasConn = machine.isConnected
-                    showQuickDeviceSheet = false
-                    if wasConn {
-                        tapDisconnectMachine()
-                    } else {
-                        showMachineConnect = true
-                    }
-                } label: {
-                    Label(machine.isConnected ? "断开咖啡机连接（释放给官方 App）" : "连接咖啡机",
-                          systemImage: machine.isConnected ? "xmark.circle" : "link")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(machine.isConnected ? Color.red : Theme.studioInk(scheme))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 42)
-                        .background(Theme.actionIdleBg(scheme))
-                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                }
-                .buttonStyle(.plain)
-
-                Text(machine.machineModel.isLita
-                     ? "LITA 蓝牙为单主机通道：本 App 连接期间官方 App 无法同时连接。点「断开咖啡机连接」立即释放通道，手动断开后本 App 不会自动重连抢回；LITA 锅炉休眠/唤醒请在机身触控面板操作（DATA-S 机型保留 App 内休眠开关）。"
-                     : "若需切换去官方 App 连接，请先点上方「断开咖啡机连接」释放蓝牙通道，手动断开后不会自动重连。")
-                    .font(.caption)
-                    .foregroundColor(Theme.studioMuted(scheme))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                Button {
-                    showQuickDeviceSheet = false
-                    destination = .settings
-                } label: {
-                    Text("设备设置")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(Theme.studioInk(scheme))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 44)
-                        .background(Theme.actionIdleBg(scheme))
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                Spacer(minLength: 0)
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 24)
             }
-            .padding(16)
-            .background(Theme.studioPage(scheme).ignoresSafeArea())
+            .background(Theme.studioPage(scheme))
             .navigationTitle("设备连接")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -595,7 +689,47 @@ struct RootView: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.medium, .large], selection: $quickSheetDetent)
+        .presentationDragIndicator(.visible)
+        .onAppear { quickSheetDetent = .large }
+    }
+
+    // 弹窗专用双列网格卡：比左轨窄卡字号更大、高度对齐、文字不换行重叠
+    private func quickDeviceGridCard(title: String, dotColor: Color, status: String, buttonTitle: String,
+                                     primaryButton: Bool = false, onButton: @escaping () -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Circle().fill(dotColor).frame(width: 7, height: 7)
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(Theme.studioInk(scheme))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            Text(status)
+                .font(.system(size: 12))
+                .foregroundColor(Theme.studioMuted(scheme))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Spacer(minLength: 0)
+            Button(action: onButton) {
+                Text(buttonTitle)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(primaryButton ? Theme.studioOnPrimary(scheme) : Theme.studioInk(scheme))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 34)
+                    .background(primaryButton ? Theme.studioPrimary(scheme) : Theme.actionIdleBg(scheme))
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, minHeight: 116, alignment: .topLeading)
+        .background(Theme.studioCard(scheme))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     // 左轨底部状态卡：标题行（点+名称）→ 独立状态行 → 整宽操作按钮行，杜绝状态字与按钮挤一行
@@ -662,16 +796,17 @@ struct RootView: View {
     }
 
     private func railScaleCard(compact: Bool = false) -> some View {
-        let scaleBridgeOn = (machine.integrationFlags & 0x04) != 0
-        let scaleOn = scale.isConnected || scaleBridgeOn || scale.isDemoScale
-        let statusText: String = scale.isDemoScale ? "演示秤已连" : (scale.isConnected ? "已连接" : (scaleBridgeOn ? "机身桥接" : "未连接"))
+        let scaleBridgeToggle = (machine.integrationFlags & 0x04) != 0
+        let scaleBridgeLinked = machine.connectedScaleName != nil
+        let scaleOn = scale.isConnected || scaleBridgeLinked || scale.isDemoScale
+        let statusText: String = scale.isDemoScale ? "演示秤已连" : (scale.isConnected ? "已连接" : (scaleBridgeLinked ? "机身桥接" : (scaleBridgeToggle ? "桥接未连秤" : "未连接")))
         return railDeviceCard(title: "电子秤", dotColor: scaleOn ? Theme.readyGreen : Theme.studioMuted(scheme), status: statusText,
                               buttonTitle: scaleOn ? "断开" : "连接", compact: compact, onTapTitle: {
             destination = .scale
         }, onAction: {
             if scaleOn {
                 if scale.isConnected || scale.isDemoScale { scale.disconnect() }
-                if scaleBridgeOn && machine.isConnected {
+                if scaleBridgeLinked && machine.isConnected {
                     model.runAsyncAction("断开桥接秤") { try await machine.disconnectMachineScale() }
                 }
             } else {
@@ -736,9 +871,10 @@ struct RootView: View {
         let machineDotColor: Color = machine.isConnected && machine.isReady ? Theme.readyGreen : (machine.isConnected ? Color.orange : Theme.studioMuted(scheme))
         let machineStatus: String = !machine.isConnected ? "未连接" : (machine.isReady ? ((machine.machineModel.isLita && !machine.isMockMode) ? "已连接" : (brewOn ? "待机" : "已休眠")) : "连接中")
 
-        let scaleBridgeOn = (machine.integrationFlags & 0x04) != 0
-        let scaleOn = scale.isConnected || scaleBridgeOn || scale.isDemoScale
-        let scaleStatus: String = scale.isDemoScale ? "演示秤" : (scale.isConnected ? "已连接" : (scaleBridgeOn ? "机身桥接" : "未连接"))
+        let scaleBridgeLinked = machine.connectedScaleName != nil
+        let scaleBridgeToggle = (machine.integrationFlags & 0x04) != 0
+        let scaleOn = scale.isConnected || scaleBridgeLinked || scale.isDemoScale
+        let scaleStatus: String = scale.isDemoScale ? "演示秤" : (scale.isConnected ? "已连接" : (scaleBridgeLinked ? "机身桥接" : (scaleBridgeToggle ? "桥接未连秤" : "未连接")))
 
         return HStack(spacing: 8) {
             // Coffee group
