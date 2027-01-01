@@ -187,7 +187,7 @@ struct HomeView: View {
         return AnyView(
             VStack(spacing: 0) {
                 machineHeroView(compact: false)
-                    .frame(height: stackBoilers ? 232 : 240)
+                    .frame(height: stackBoilers ? 360 : 370)
                     .overlay(alignment: .topTrailing) {
                         todayMenuButton.padding(4)
                     }
@@ -663,6 +663,41 @@ struct HomeView: View {
             model.presentAIChat()
         } label: {
             GeometryReader { geo in
+                Group {
+                    if !compact && !wide {
+                        ZStack {
+                            Image(machine.machineModel.heroImageAssetName)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .padding(EdgeInsets(top: 20, leading: 6, bottom: 36, trailing: 6))
+
+                            VStack {
+                                HStack {
+                                    Text(machine.machineModel.shortBadge)
+                                        .font(.system(size: 11, weight: .bold))
+                                        .tracking(0.44)
+                                        .foregroundColor(Theme.studioMuted(scheme))
+                                        .lineLimit(1)
+                                    Spacer(minLength: 0)
+                                }
+                                Spacer(minLength: 0)
+                            }
+
+                            VStack {
+                                Spacer(minLength: 0)
+                                Text(machine.machineModel.aiCapsuleTitle)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundColor(Theme.studioInk(scheme))
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 30)
+                                    .background(Theme.studioCard(scheme))
+                                    .clipShape(Capsule())
+                                    .overlay(Capsule().stroke(Theme.studioBorder(scheme), lineWidth: 1))
+                            }
+                        }
+                        .padding(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
+                    } else {
                 VStack(spacing: 0) {
                     HStack {
                         Text(machine.machineModel.shortBadge)
@@ -696,6 +731,8 @@ struct HomeView: View {
                     bottom: wide ? 12 : (compact ? 4 : 10),
                     trailing: wide ? 16 : (compact ? 8 : 12)
                 ))
+                    }
+                }
                 .frame(width: geo.size.width, height: geo.size.height)
                 .background(
                     RadialGradient(

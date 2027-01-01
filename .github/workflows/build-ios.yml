@@ -304,6 +304,58 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Capture standard iPhone Pro Max home screenshot (non-blocking)
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          mkdir -p build/iphone-home-shots
+          LOG=build/iphone-home-shots/iphone_log.txt
+          echo "=== iPhone Pro Max home capture $(date) ===" > "$LOG"
+
+          APP_SIM="build/DuoSimDD/Build/Products/Debug-iphonesimulator/OpenDATA.app"
+          if [ ! -d "$APP_SIM" ]; then
+            echo "Simulator app missing: $APP_SIM" >> "$LOG"
+            exit 0
+          fi
+
+          RUNTIME=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys; rs=[r["identifier"] for r in json.load(sys.stdin).get("runtimes",[]) if r.get("identifier","").endswith("iOS-27-1") and r.get("isAvailable",True)]; print(rs[0] if rs else "")' || true)
+          if [ -z "$RUNTIME" ]; then
+            RUNTIME=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys; rs=[r["identifier"] for r in json.load(sys.stdin).get("runtimes",[]) if "iOS" in r.get("name","") and r.get("isAvailable",True)]; print(rs[-1] if rs else "")' || true)
+          fi
+          echo "runtime: $RUNTIME" >> "$LOG"
+
+          DEVTYPE=$(xcrun simctl list devicetypes -j | python3 -c 'import json,sys; dts=json.load(sys.stdin).get("devicetypes",[]); names=[d["name"] for d in dts]; want=["iPhone 17 Pro Max","iPhone 16 Pro Max","iPhone 16 Plus"]; found=next((w for w in want if w in names), next((n for n in names if "iPhone" in n and "Pro Max" in n), "")); print(found)' || true)
+          echo "devicetype: $DEVTYPE" >> "$LOG"
+          if [ -z "$RUNTIME" ] || [ -z "$DEVTYPE" ]; then
+            echo "No runtime or devicetype, skip" >> "$LOG"
+            exit 0
+          fi
+
+          UDID=$(xcrun simctl create ci-iphone-promax "$DEVTYPE" "$RUNTIME" 2>> "$LOG" || true)
+          echo "UDID: $UDID" >> "$LOG"
+          if [ -z "$UDID" ]; then exit 0; fi
+
+          xcrun simctl boot "$UDID" >> "$LOG" 2>&1 || true
+          xcrun simctl bootstatus "$UDID" -b >> "$LOG" 2>&1 || true
+          xcrun simctl install "$UDID" "$APP_SIM" >> "$LOG" 2>&1 || true
+          xcrun simctl launch "$UDID" io.opendata.mobile -DuoDemo >> "$LOG" 2>&1 || true
+          sleep 10
+          xcrun simctl io "$UDID" screenshot "build/iphone-home-shots/iphone_promax_home.png" >> "$LOG" 2>&1 || true
+          xcrun simctl shutdown "$UDID" >> "$LOG" 2>&1 || true
+          ls -la build/iphone-home-shots/ >> "$LOG" || true
+          exit 0
+
+      - name: Upload standard iPhone home screenshot artifact (non-blocking)
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenDATA-iPhone-Home-Screenshot
+          path: build/iphone-home-shots/
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Upload build/test logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
