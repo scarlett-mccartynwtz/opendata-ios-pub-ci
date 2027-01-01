@@ -537,21 +537,21 @@ final class AIAssistant: ObservableObject {
         let built = await buildCurveForRecognizedBean(bean: bean, extraNote: note, app: app)
         let profile = built.profile
 
-        var bean = bean
-        if let g = built.grindAdvice, !g.isEmpty { bean.grindAdvice = g }
-        let batch = bean.toBeanBatch()
+        var adjustedBean = bean
+        if let g = built.grindAdvice, !g.isEmpty { adjustedBean.grindAdvice = g }
+        let batch = adjustedBean.toBeanBatch()
 
         let finishUnit = profile.finishKind == .weight ? "g 液重" : "mL 泵水量"
-        let originPart = bean.origin.isEmpty ? "" : " · \(bean.origin)"
-        let procPart = bean.process.isEmpty ? "" : " · \(bean.process)"
+        let originPart = adjustedBean.origin.isEmpty ? "" : " · \(adjustedBean.origin)"
+        let procPart = adjustedBean.process.isEmpty ? "" : " · \(adjustedBean.process)"
         let summary = """
-        已识别：「\(bean.name)」（\(bean.roastLevel)\(procPart)\(originPart)），风味：\(bean.flavorNotes)。
+        已识别：「\(adjustedBean.name)」（\(adjustedBean.roastLevel)\(procPart)\(originPart)），风味：\(adjustedBean.flavorNotes)。
         已按这颗豆生成专属萃取方案「\(profile.name)」：\(profile.brewTempC)°C · 目标 \(Int(profile.finishValue)) \(finishUnit) · \(profile.stages.count) 段。
 
         你可以点下方「用它冲」直接进萃取工作台确认后手动开泵（不自动保存、不自动开泵），或先「豆子入库」「编辑器改存」。
         """
         append(AIChatEntry(role: "assistant", text: summary, beanDraft: batch, planProfile: profile,
-                           planMeta: built.meta, planGrindAdvice: bean.grindAdvice))
+                           planMeta: built.meta, planGrindAdvice: adjustedBean.grindAdvice))
     }
 
     private func buildCurveForRecognizedBean(bean: RecognizedBeanInfo, extraNote: String,
