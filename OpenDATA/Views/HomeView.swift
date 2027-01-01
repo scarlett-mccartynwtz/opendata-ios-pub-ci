@@ -659,8 +659,7 @@ struct HomeView: View {
         Button {
             model.presentAIChat()
         } label: {
-            GeometryReader { geo in
-                Group {
+            Group {
                     if compact && !wide {
                         ZStack {
                             Image(machine.machineModel.heroImageAssetName)
@@ -763,7 +762,7 @@ struct HomeView: View {
                 ))
                     }
                 }
-                .frame(width: geo.size.width, height: geo.size.height)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(
                     RadialGradient(
                         gradient: Gradient(stops: scheme == .dark
@@ -779,11 +778,10 @@ struct HomeView: View {
                             ]),
                         center: UnitPoint(x: 0.48, y: 0.52),
                         startRadius: 0,
-                        endRadius: max(geo.size.width, geo.size.height) * 0.56
+                        endRadius: 180
                     )
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

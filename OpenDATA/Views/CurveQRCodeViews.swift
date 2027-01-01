@@ -200,12 +200,17 @@ struct CurveQRShareSheet: View {
                             Button {
                                 saveToAlbum()
                             } label: {
-                                Label(savedToast ? "已保存" : "存相册", systemImage: savedToast ? "checkmark" : "photo.down")
-                                    .font(.caption.weight(.semibold))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 11)
-                                    .background(Color(uiColor: .secondarySystemBackground))
-                                    .clipShape(Capsule())
+                                HStack(spacing: 5) {
+                                    Image(systemName: savedToast ? "checkmark.circle.fill" : "arrow.down.to.line.compact")
+                                        .font(.system(size: 13, weight: .semibold))
+                                    Text(savedToast ? "已保存" : "存相册")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .foregroundStyle(Color.primary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(Color(uiColor: .secondarySystemBackground))
+                                .clipShape(Capsule())
                             }
                             .buttonStyle(.plain)
 
@@ -213,12 +218,17 @@ struct CurveQRShareSheet: View {
                                 UIPasteboard.general.string = CurveQRShareCodec.shareMessage(profile: profile)
                                 model.showToast("已复制分享文案与导入链接")
                             } label: {
-                                Label("复制链接", systemImage: "doc.on.doc")
-                                    .font(.caption.weight(.semibold))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 11)
-                                    .background(Color(uiColor: .secondarySystemBackground))
-                                    .clipShape(Capsule())
+                                HStack(spacing: 5) {
+                                    Image(systemName: "doc.on.doc")
+                                        .font(.system(size: 12, weight: .semibold))
+                                    Text("复制链接")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .foregroundStyle(Color.primary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(Color(uiColor: .secondarySystemBackground))
+                                .clipShape(Capsule())
                             }
                             .buttonStyle(.plain)
                         }
