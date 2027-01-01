@@ -1,0 +1,81 @@
+name: Diag Release Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 27.1
+        run: |
+          TARGET=""
+          for cand in /Applications/Xcode_27.1.app /Applications/Xcode-27.1.app /Applications/Xcode_27.1.0.app; do
+            if [ -d "$cand" ]; then TARGET="$cand"; break; fi
+          done
+          if [ -z "$TARGET" ]; then
+            TARGET=$(ls -d /Applications/Xcode_27.1*.app 2>/dev/null | grep -v -i -E "beta|rc" | sort -V | tail -1 || true)
+          fi
+          sudo xcode-select -s "$TARGET/Contents/Developer"
+          xcodebuild -version
+
+      - name: Generate Xcode project
+        run: |
+          mkdir -p build
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen generate
+
+      - name: Compile Release and capture errors
+        run: |
+          mkdir -p build
+          set +e
+          xcodebuild \
+            -project OpenDATA.xcodeproj \
+            -scheme OpenDATA \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath build/DerivedData \
+            build > build/xcodebuild.log 2>&1
+          echo "XCODEBUILD_EXIT=$?" > build/build_exit.txt
+          cat build/build_exit.txt
+          grep -nE "error:|fatal error|Assertion failed" build/xcodebuild.log > build/errors_summary.txt || true
+          echo "=== ERROR SUMMARY ==="
+          cat build/errors_summary.txt
+          ls -la "build/DerivedData/Build/Products/Release-iphoneos/OpenDATA.app" > build/app_check.txt 2>&1 || true
+
+      - name: Package IPA if built
+        if: always()
+        run: |
+          APP="build/DerivedData/Build/Products/Release-iphoneos/OpenDATA.app"
+          if [ -f "$APP/OpenDATA" ]; then
+            mkdir -p build/Payload
+            cp -R "$APP" build/Payload/
+            (cd build && zip -qr OpenDATA-unsigned.ipa Payload)
+            echo "IPA_READY=1" >> build/build_exit.txt
+          fi
+
+      - name: Upload diag artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenDATA-diag-release
+          path: |
+            build/xcodebuild.log
+            build/errors_summary.txt
+            build/build_exit.txt
+            build/app_check.txt
+            build/OpenDATA-unsigned.ipa
+          if-no-files-found: warn
+          retention-days: 7
