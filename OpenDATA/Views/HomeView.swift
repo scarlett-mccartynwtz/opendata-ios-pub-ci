@@ -167,16 +167,16 @@ struct HomeView: View {
         // 窄宽下双锅炉上下全宽叠放绝不挤压目标行，Hero 压缩为横幅，两个锅炉一屏完整可见，预设轻滚即达。
         if StudioAdaptiveLayoutPolicy.homePortraitCompact(width: Double(size.width), height: Double(size.height), rightSafeInset: Double(rightSafeInset)) {
             return AnyView(
-                VStack(spacing: 6) {
+                VStack(spacing: 8) {
                     machineHeroView(compact: true)
-                        .frame(height: 88)
-                        .overlay(alignment: .topTrailing) { todayMenuButton.scaleEffect(0.66).padding(1) }
+                        .frame(height: 136)
+                        .overlay(alignment: .topTrailing) { todayMenuButton.scaleEffect(0.72).padding(1) }
                     brewBoilerPanel(compact: true)
                     steamBoilerPanel(compact: true)
                     if machine.capabilities.supportsHotWater {
                         machineModeFooter
                     }
-                    presetStripLandscape(compact: true)
+                    presetGrid(wide: false)
                         .padding(.top, 2)
                 }
             )
@@ -266,9 +266,9 @@ struct HomeView: View {
 
         if b.stacked {
             return AnyView(
-                VStack(spacing: compact ? 8 : 10) {
+                VStack(spacing: compact ? 6 : 10) {
                     machineHeroView(compact: compact)
-                        .frame(height: 180)
+                        .frame(height: compact ? 124 : 180)
                         .overlay(alignment: .topTrailing) { todayMenuButton.padding(4) }
                     HStack(spacing: b.cardGap) {
                         brewBoilerPanel(compact: true)

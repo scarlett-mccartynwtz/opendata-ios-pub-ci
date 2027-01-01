@@ -152,10 +152,10 @@ struct RootView: View {
             }
             .overlay(alignment: .topLeading) {
                 if useSideNav {
-                    let itemWidth: CGFloat = 52
-                    let itemHeight: CGFloat = 46
-                    let itemSpacing: CGFloat = 4
-                    let hPad: CGFloat = 6
+                    let itemWidth: CGFloat = 56
+                    let itemHeight: CGFloat = 54
+                    let itemSpacing: CGFloat = 5
+                    let hPad: CGFloat = 7
                     let railW = itemWidth + hPad * 2
                     let count = CGFloat(visibleDests.count)
                     let totalH = count * itemHeight + max(0, count - 1) * itemSpacing + hPad * 2
@@ -330,14 +330,14 @@ struct RootView: View {
                                 if compact {
                                     // 64pt 窄图标 RAIL：仅显示图标并居中，触控面积保持 ≥40pt，避免文字挤压横向空间
                                     StudioNavIcon(dest: item, color: tint)
-                                        .frame(width: 20, height: 20)
-                                        .frame(width: 46, height: 38)
+                                        .frame(width: 27, height: 27)
+                                        .frame(width: 48, height: 40)
                                 } else {
                                     VStack(spacing: 3) {
                                         StudioNavIcon(dest: item, color: tint)
-                                            .frame(width: 20, height: 20)
+                                            .frame(width: 26, height: 26)
                                         Text(item.label)
-                                            .font(.system(size: 13, weight: isActive ? .bold : .medium))
+                                            .font(.system(size: 14, weight: isActive ? .bold : .medium))
                                             .foregroundColor(tint)
                                             .lineLimit(1)
                                     }
@@ -1051,9 +1051,9 @@ struct RootView: View {
     private func sideNavItemLabel(item: OHDest, isActive: Bool, itemWidth: CGFloat, itemHeight: CGFloat) -> some View {
         let tint = isActive ? Theme.studioOnPrimary(scheme) : Theme.studioInk(scheme)
         let base = VStack(spacing: 3) {
-            StudioNavIcon(dest: item, color: tint).frame(width: 19, height: 19)
+            StudioNavIcon(dest: item, color: tint).frame(width: 25, height: 25)
             Text(item.label)
-                .font(.system(size: 9.5, weight: isActive ? .bold : .medium))
+                .font(.system(size: 11, weight: isActive ? .bold : .medium))
                 .foregroundColor(tint)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
