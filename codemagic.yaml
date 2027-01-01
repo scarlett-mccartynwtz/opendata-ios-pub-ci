@@ -6,28 +6,38 @@ workflows:
     environment:
       xcode: latest
     scripts:
-      - name: Check toolchain and xcodegen
+      - name: Check toolchain and xcodegen (Duo SDK >= 27)
         script: |
           set -euo pipefail
           mkdir -p ci-logs
           ls -d /Applications/Xcode*.app || true
+          # Explicitly pick newest non-beta Xcode 27+ app
+          TARGET=$(ls -d /Applications/Xcode*27*.app 2>/dev/null | grep -v -i -E "beta|rc" | sort -V | tail -1 || true)
+          if [ -n "$TARGET" ]; then
+            sudo xcode-select -s "$TARGET/Contents/Developer"
+          fi
           xcodebuild -version 2>&1 | tee ci-logs/00-toolchain.log
+          SWIFT_VER=$(xcodebuild -sdk iphoneos -version ProductVersion)
+          echo "iPhoneOS SDK ProductVersion: $SWIFT_VER" | tee -a ci-logs/00-toolchain.log
+          SDK_MAJOR=$(echo "$SWIFT_VER" | cut -d. -f1)
+          if [ "$SDK_MAJOR" -lt 27 ]; then
+            echo "FATAL: iphoneos SDK < 27 breaks Duo native UI, refusing build." | tee -a ci-logs/00-toolchain.log
+            exit 1
+          fi
           swift --version 2>&1 | tee -a ci-logs/00-toolchain.log
           if ! command -v xcodegen >/dev/null 2>&1; then
             brew install xcodegen 2>&1 | tee ci-logs/00-brew-xcodegen.log
           fi
           xcodegen --version 2>&1 | tee -a ci-logs/00-toolchain.log
+      - name: Run Test list and generate project first
+        script: |
+          set -euo pipefail
+          xcodegen generate 2>&1 | tee ci-logs/02-xcodegen.log
+          xcodebuild -list -project OpenDATA.xcodeproj | tee -a ci-logs/02-xcodegen.log
       - name: Run Core unit tests
         script: |
           set -euo pipefail
-          mkdir -p ci-logs
           swift test --parallel 2>&1 | tee ci-logs/01-swift-test.log
-      - name: Generate Xcode project
-        script: |
-          set -euo pipefail
-          mkdir -p ci-logs
-          xcodegen generate 2>&1 | tee ci-logs/02-xcodegen.log
-          xcodebuild -list -project OpenDATA.xcodeproj 2>&1 | tee -a ci-logs/02-xcodegen.log
       - name: Build unsigned Release app
         script: |
           set -euo pipefail
@@ -48,17 +58,34 @@ workflows:
           RC=${PIPESTATUS[0]}
           set -e
           if [ "$RC" -ne 0 ]; then
-            echo "=== XCODEBUILD ERROR SUMMARY (all errors) ==="
-            grep -A 5 -E "error:" ci-logs/03-xcodebuild.log | tail -c 45000 || true
-            echo "=== END XCODEBUILD ERROR SUMMARY ==="
+            echo "=== XCODEBUILD ERROR SUMMARY ==="
+            grep -E "error:|BUILD FAILED" ci-logs/03-xcodebuild.log | head -n 80 || true
             exit "$RC"
           fi
-      - name: Package unsigned IPA
+      - name: Verify Duo SDK & icon and package IPA
         script: |
           set -euo pipefail
           APP="build/DerivedData/Build/Products/Release-iphoneos/OpenDATA.app"
           test -f "$APP/OpenDATA"
-          file "$APP/OpenDATA"
+          python3 - << 'PY'
+          import plistlib, sys
+          pl = plistlib.load(open("build/DerivedData/Build/Products/Release-iphoneos/OpenDATA.app/Info.plist", "rb"))
+          sdk = pl.get("DTSDKName", "")
+          ver = pl.get("CFBundleShortVersionString", "")
+          bld = pl.get("CFBundleVersion", "")
+          print("Info.plist version:", ver, bld, "DTSDKName:", sdk)
+          assert sdk.startswith("iphoneos27") or (sdk.startswith("iphoneos") and float(sdk.replace("iphoneos", "")) >= 27.0), f"Bad SDK {sdk}"
+          assert ver == "0.13.2" and bld == "91", f"Version mismatch {ver} ({bld})"
+          PY
+          ls -la "$APP"/AppIcon*.png
+          python3 - << 'PY'
+          import struct
+          p = "build/DerivedData/Build/Products/Release-iphoneos/OpenDATA.app/AppIcon60x60@3x.png"
+          raw = open(p, "rb").read()
+          w, h = struct.unpack(">II", raw[16:24])
+          print("AppIcon60x60@3x.png size:", w, h)
+          assert (w, h) == (180, 180)
+          PY
           rm -rf build/Payload
           mkdir -p build/Payload
           cp -R "$APP" build/Payload/
@@ -66,7 +93,16 @@ workflows:
           shasum -a 256 OpenDATA-unsigned.ipa > OpenDATA-SHA256.txt
           ls -lh OpenDATA-unsigned.ipa
           cat OpenDATA-SHA256.txt
+      - name: Run curve tap and share XCUITests (non-blocking)
+        script: |
+          set +e
+          python3 scripts/run_curve_uitests.py
+          mkdir -p build/curve-uitest-shots
+          (cd build && /usr/bin/zip -qry ../curve-uitest-shots.zip curve-uitest-shots)
+          ls -la curve-uitest-shots.zip || true
+          exit 0
     artifacts:
       - OpenDATA-unsigned.ipa
       - OpenDATA-SHA256.txt
+      - curve-uitest-shots.zip
       - ci-logs/*.log

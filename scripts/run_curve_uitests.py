@@ -28,7 +28,9 @@ def main():
 
     _, out, _ = run(["xcrun", "simctl", "list", "devicetypes", "-j"])
     all_dts = [d["name"] for d in json.loads(out).get("devicetypes", [])]
-    cand_names = sorted([n for n in all_dts if "iPhone" in n and "Pro Max" in n], reverse=True)
+    cand_names_main = sorted([n for n in all_dts if "iPhone" in n and "Pro Max" in n], reverse=True)
+    cand_others = sorted([n for n in all_dts if "iPhone" in n and "Pro Max" not in n], reverse=True)
+    cand_names = cand_names_main + cand_others
 
     udid = ""
     for rt in rts:
