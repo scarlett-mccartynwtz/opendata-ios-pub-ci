@@ -1,0 +1,53 @@
+name: Preview iPhone Home Shot
+on:
+  workflow_dispatch:
+
+jobs:
+  shot:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode 27.1
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer || true
+          xcodebuild -version
+      - name: Build simulator app
+        run: |
+          set -o pipefail
+          xcodebuild -project OpenDATA.xcodeproj -scheme OpenDATA -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" -derivedDataPath build/ShotDD build 2>&1 | tee build_sim.log
+      - name: Capture Pro Max home screenshot
+        run: |
+          mkdir -p shots
+          LOG=shots/log.txt
+          APP_SIM="build/ShotDD/Build/Products/Debug-iphonesimulator/OpenDATA.app"
+          RT_JSON=$(xcrun simctl list runtimes -j)
+          read RUNTIME DEVTYPE <<< $(echo "$RT_JSON" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+rs = [r for r in d.get("runtimes", []) if "iOS" in r.get("name","") and r.get("isAvailable", True)]
+rs.sort(key=lambda r: r.get("version",""), reverse=True)
+for r in rs:
+    sdt = r.get("supportedDeviceTypes", [])
+    names = [x["name"] for x in sdt]
+    pick = next((n for n in names if "Pro Max" in n), None)
+    if pick:
+        print(r["identifier"], "|", pick)
+        break
+' | sed 's/ | / /')
+          echo "runtime=$RUNTIME devtype=$DEVTYPE" | tee -a "$LOG"
+          UDID=$(xcrun simctl create shot-pro-max "$DEVTYPE" "$RUNTIME" 2>> "$LOG")
+          echo "udid=$UDID" >> "$LOG"
+          xcrun simctl boot "$UDID" >> "$LOG" 2>&1 || true
+          xcrun simctl bootstatus "$UDID" -b >> "$LOG" 2>&1 || true
+          xcrun simctl install "$UDID" "$APP_SIM" >> "$LOG" 2>&1 || true
+          xcrun simctl launch "$UDID" io.opendata.mobile -DuoDemo >> "$LOG" 2>&1 || true
+          sleep 10
+          xcrun simctl io "$UDID" screenshot shots/iphone_home.png >> "$LOG" 2>&1 || true
+          ls -la shots/ >> "$LOG"
+          cat "$LOG"
+      - name: Upload shot
+        uses: actions/upload-artifact@v4
+        with:
+          name: Preview-iPhone-Home
+          path: shots/
