@@ -519,7 +519,7 @@ private struct DeletedBeansSheet: View {
             .navigationTitle("最近删除")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button("完成") { dismiss() }
                 }
             }

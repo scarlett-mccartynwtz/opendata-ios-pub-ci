@@ -249,7 +249,7 @@ struct CurveQRShareSheet: View {
             .navigationTitle("二维码分享曲线")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button("完成") { dismiss() }
                 }
             }
@@ -351,7 +351,7 @@ enum AlbumQRDecoder {
 
 // MARK: - 相机实时扫码底层（UIViewControllerRepresentable）
 
-struct QRCodeCameraPreview: UIViewRepresentable {
+struct QRCodeCameraPreview: UIViewControllerRepresentable {
     @Binding var torchOn: Bool
     let onDetected: (String) -> Void
 
@@ -542,7 +542,8 @@ struct CurveQRScannerSheet: View {
                             Text("图片中识别到 \(multiResults.count) 个二维码，请选择：")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(Theme.muted)
-                            ForEach(Array(multiResults.enumerated()), id: \.offset) { idx, item in
+                            ForEach(0..<multiResults.count, id: \.self) { idx in
+                                let item = multiResults[idx]
                                 Button {
                                     finishAndCallback(item)
                                 } label: {
@@ -611,7 +612,7 @@ struct CurveQRScannerSheet: View {
             .navigationTitle("扫码导入曲线")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .navigationBarLeading) {
                     Button("取消") { dismiss() }
                 }
             }

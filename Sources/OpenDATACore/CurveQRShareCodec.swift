@@ -279,7 +279,7 @@ public enum CurveQRShareCodec {
         guard !text.isEmpty, text.count <= 20000 else { return nil }
 
         // 1) OpenDATA 专属链接（支持整段消息内嵌）
-        if let ownLink = firstLinkMatch(in: text, pattern: #"opendata://curve[^\s"'<>）】\]]*"#) {
+        if let ownLink = firstLinkMatch(in: text, pattern: #"opendata://curve#?[A-Za-z0-9_-]+"#) {
             guard let payload = extractLinkPayload(fromExact: ownLink) else {
                 return fail("OpenDATA 曲线链接缺少有效的分享码")
             }
@@ -287,7 +287,7 @@ public enum CurveQRShareCodec {
         }
 
         // 2) OpenHOYI 官方分享链接 / 深链
-        if let ohLink = firstLinkMatch(in: text, pattern: #"(?:https?://boolean93\.github\.io/openhoyi/curve(?:/index\.html|/)?[^\s"'<>）】\]]*|openhoyi://curve[^\s"'<>）】\]]*)"#) {
+        if let ohLink = firstLinkMatch(in: text, pattern: #"(?:https?://boolean93\.github\.io/openhoyi/curve(?:/index\.html|/)?(?:\?[^#\s（）()\[\]【】「」《》〈〉、，。；：！？&]*&)*#(?:[cd]=)?[A-Za-z0-9_-]+|https?://boolean93\.github\.io/openhoyi/curve(?:/index\.html|/)?\?(?:[^#\s（）()\[\]【】「」《》〈〉、，。；：！？&]+&)*(?:[cd])=[A-Za-z0-9_-]+|openhoyi://curve(?:/|\?[^#\s（）()\[\]【】「」《》〈〉、，。；：！？]*)?#?(?:[cd]=)?[A-Za-z0-9_-]+)"#) {
             guard let payload = extractLinkPayload(fromExact: ohLink) else {
                 return fail("OpenHOYI 曲线链接缺少有效的分享码")
             }
@@ -399,8 +399,10 @@ public enum CurveQRShareCodec {
         let hasRecording = (flags & 0x10) != 0
 
         let tempC = try rd.u8()
-        let finishValue = Double(try rd.u16()) / 10.0
-        let totalWater = Double(try rd.u16()) / 10.0
+        let finishRaw16 = try rd.u16()
+        let finishValue = Double(finishRaw16) / 10.0
+        let totalWater16 = try rd.u16()
+        let totalWater = Double(totalWater16) / 10.0
         let roastLen = try rd.u8()
         let roastTag = try rd.utf8(byteLen: roastLen)
         let nameLen = try rd.u8()
@@ -414,8 +416,10 @@ public enum CurveQRShareCodec {
             let sf = try rd.u8()
             let duration = try rd.u8()
             let waitAfter = try rd.u8()
-            let pressure = Double(try rd.u8()) / 10.0
-            let flow = Double(try rd.u8()) / 10.0
+            let _rdTmp0 = try rd.u8()
+            let pressure = Double(_rdTmp0) / 10.0
+            let _rdTmp1 = try rd.u8()
+            let flow = Double(_rdTmp1) / 10.0
             var dict: [String: Any] = [
                 "duration": duration,
                 "waitAfter": waitAfter,
@@ -424,17 +428,20 @@ public enum CurveQRShareCodec {
                 "priority": (sf & 0x01) != 0 ? "flow" : "pressure"
             ]
             if (sf & 0x02) != 0 {
-                dict["stageWeightG"] = Double(try rd.u16()) / 10.0
+            let _rdTmp2 = try rd.u16()
+                dict["stageWeightG"] = Double(_rdTmp2) / 10.0
             }
             if (sf & 0x04) != 0 {
                 dict["pressureRampEnabled"] = true
-                dict["pressureRampStartBar"] = Double(try rd.u8()) / 10.0
+            let _rdTmp3 = try rd.u8()
+                dict["pressureRampStartBar"] = Double(_rdTmp3) / 10.0
             }
             if (sf & 0x08) != 0 {
                 dict["tempC"] = try rd.u8()
             }
             if (sf & 0x10) != 0 {
-                dict["targetWaterMl"] = Double(try rd.u16()) / 10.0
+            let _rdTmp4 = try rd.u16()
+                dict["targetWaterMl"] = Double(_rdTmp4) / 10.0
             }
             let lblLen = try rd.u8()
             dict["label"] = try rd.utf8(byteLen: lblLen)
@@ -461,8 +468,10 @@ public enum CurveQRShareCodec {
             var pts: [[String: Any]] = []
             for _ in 0..<recCount {
                 let tMs = try rd.u16()
-                let p = Double(try rd.u8()) / 10.0
-                let f = Double(try rd.u8()) / 10.0
+            let _rdTmp5 = try rd.u8()
+                let p = Double(_rdTmp5) / 10.0
+            let _rdTmp6 = try rd.u8()
+                let f = Double(_rdTmp6) / 10.0
                 let v = try rd.u8()
                 let w = try rd.u8()
                 pts.append(["tMs": tMs, "pressure": p, "flow": f, "volumeMl": v, "weightG": w])
@@ -550,8 +559,9 @@ public enum CurveQRShareCodec {
         var totalWaterLimit: Int? = nil
         if hasLimit {
             totalWaterLimit = try rd.u16()
-            if schema != 2 { throw CurveQRShareError.invalidFormat("水量上限与 schema 不符") }
         }
+        if schema == 1 && hasLimit { throw CurveQRShareError.invalidFormat("schema 1 不允许携带总水量上限") }
+        if schema == 2 && !hasLimit { throw CurveQRShareError.invalidFormat("schema 2 必须携带总水量上限") }
         var config: OHV1Config? = nil
         if schema == 3 {
             let cf = try rd.u8()
@@ -759,74 +769,113 @@ public enum CurveQRShareCodec {
 
     private static func decodeOpenHOYIV3Body(_ bytes: [UInt8]) throws -> (dict: [String: Any], warnings: [String]) {
         var rd = Reader(bytes)
-        _ = try rd.u8() // 3
+        let ver = try rd.u8()
+        guard ver == 3 else { throw CurveQRShareError.invalidFormat("内嵌 v3 标识错误") }
         let flags = try rd.u8()
-        if (flags & 0xFC) != 0 { throw CurveQRShareError.invalidFormat("v3 flags 无效") }
+        if (flags & 0xFC) != 0 { throw CurveQRShareError.invalidFormat("v3 flags 含未知位") }
         if (flags & 0x01) != 0 { try rd.skip(16) }
         let tempC = try rd.u8()
         let targetHG = try rd.u16()
         let compensation = try rd.i16()
-        let category: Int? = (flags & 0x02) != 0 ? try rd.u8() : nil
+        var category: Int? = nil
+        if (flags & 0x02) != 0 {
+            let cidx = try rd.u8()
+            guard cidx >= 0, cidx < 4 else { throw CurveQRShareError.invalidFormat("v3 烘焙分类索引无效") }
+            category = cidx
+        }
         let stageCount = try rd.u8()
-        guard (1...4).contains(stageCount) else { throw CurveQRShareError.invalidFormat("v3 段数超出 1..4") }
+        guard stageCount >= 1, stageCount <= 20 else { throw CurveQRShareError.invalidFormat("v3 段数超出 1..20") }
 
-        var stages: [[String: Any]] = []
-        for _ in 0..<stageCount {
+        // 按官方 AdvancedCurveProfile 线格式先完整读取全部段字节，再截取前 12 段映射
+        var decodedStages: [[String: Any]] = []
+        var prevCumWeightG = 0.0
+        for idx in 0..<stageCount {
             let packed = try rd.u8()
-            let actionCode = packed & 0x0F
-            let exitCode = (packed >> 4) & 0x03
-            let targetTenths = try rd.u16()
+            let actionCode = packed & 0x07
+            let exitCode = (packed >> 3) & 0x07
+            let hasTimeout = (packed & 0x40) != 0
+            let hasWater = (packed & 0x80) != 0
+            let targetTenths = try rd.u8()
             let exitValue = try rd.u16()
-            let hasSafetyTimeout = (packed & 0x40) != 0
-            let hasSafetyWater = (packed & 0x80) != 0
-            if hasSafetyTimeout { _ = try rd.u8() }
-            if hasSafetyWater { _ = try rd.u16() }
+            var safetyTimeout: Int? = nil
+            var safetyWater: Int? = nil
+            if hasTimeout { safetyTimeout = try rd.u8() }
+            if hasWater { safetyWater = try rd.u16() }
             let stNameLen = try rd.u8()
+            guard stNameLen <= 120 else { throw CurveQRShareError.invalidFormat("v3 段名称过长") }
             let stName = try rd.utf8(byteLen: stNameLen)
             guard (0...3).contains(actionCode), (0...2).contains(exitCode) else {
                 throw CurveQRShareError.invalidFormat("v3 段动作或结束条件码无效")
             }
+
+            let isFlow = (actionCode == 2)
+            let isBloom = (actionCode == 3)
+            let flowVal = isFlow ? clamp(Double(targetTenths) / 10.0, 0.1, 10.0) : 0.0
+            // 浸泡段官方 targetTenths 为 0（无压浸润），映射为 1bar 低压浸润避免被清洗器保底抬到 3bar
+            let pressVal = isFlow ? 0.0 : (isBloom ? 1.0 : clamp(Double(targetTenths) / 10.0, 0.5, 12.0))
+            let rateForEst = isFlow ? max(1.0, flowVal) : 2.5
+
             var duration = 10
             var weightLimit: Double? = nil
-            if exitCode == 1 { // TIME
+            if exitCode == 1 { // TIME（秒）
                 duration = Int(clamp(Double(exitValue), 1, 120))
-            } else if exitCode == 0 { // WEIGHT (0.01g)
-                weightLimit = clamp(Double(exitValue) / 100.0, 1, 200)
-                let estRate = actionCode == 2 ? max(1.0, Double(targetTenths) / 10.0) : 2.5
-                duration = Int(min(120.0, max(3.0, (weightLimit! / estRate).rounded(.up))))
-            } else { // WATER (0.1mL)
+            } else if exitCode == 0 { // WEIGHT（0.01g 累计出液重 → 差值转本段液重增量）
+                let cumG = clamp(Double(exitValue) / 100.0, 0.5, 200.0)
+                let deltaG = max(1.0, cumG - prevCumWeightG)
+                prevCumWeightG = cumG
+                if idx < stageCount - 1 && idx < 12 {
+                    weightLimit = clamp(deltaG, 1.0, 200.0)
+                }
+                duration = Int(min(120.0, max(1.0, (deltaG / rateForEst).rounded(.up))))
+            } else { // WATER（0.1mL 段水量）
                 let waterMl = Double(exitValue) / 10.0
-                weightLimit = clamp(waterMl, 1, 200)
-                let estRate = actionCode == 2 ? max(1.0, Double(targetTenths) / 10.0) : 2.5
-                duration = Int(min(120.0, max(3.0, (waterMl / estRate).rounded(.up))))
+                if idx < stageCount - 1 && idx < 12 {
+                    weightLimit = clamp(waterMl, 1.0, 200.0)
+                }
+                duration = Int(min(120.0, max(1.0, (waterMl / rateForEst).rounded(.up))))
             }
-            var sd: [String: Any] = [
-                "label": stName.isEmpty ? "段\(stages.count + 1)" : String(stName.prefix(20)),
-                "duration": duration,
-                "priority": actionCode == 2 ? "flow" : "pressure",
-                "pressure": actionCode == 2 ? 0.0 : (actionCode == 3 ? 0.5 : clamp(Double(targetTenths) / 10.0, 0.5, 12.0)),
-                "flow": actionCode == 2 ? clamp(Double(targetTenths) / 10.0, 0.1, 10.0) : 0.0
-            ]
-            if let w = weightLimit { sd["stageWeightG"] = w }
-            stages.append(sd)
+
+            if idx < 12 {
+                var label = stName.isEmpty ? (isBloom ? "浸泡\(idx + 1)" : "段\(idx + 1)") : stName
+                if isBloom && !label.contains("浸") { label = "浸泡·\(label)" }
+                var sd: [String: Any] = [
+                    "label": String(label.prefix(20)),
+                    "duration": duration,
+                    "waitAfter": 0,
+                    "priority": isFlow ? "flow" : "pressure",
+                    "pressure": pressVal,
+                    "flow": flowVal
+                ]
+                if let w = weightLimit { sd["stageWeightG"] = w }
+                decodedStages.append(sd)
+            }
+            _ = (safetyTimeout, safetyWater)
         }
+
         let nameLen = try rd.u16()
-        let name = nameLen > 0 ? try rd.utf8(byteLen: nameLen) : "OpenHOYI 曲线"
+        guard nameLen >= 1, nameLen <= 300 else { throw CurveQRShareError.invalidFormat("v3 名称长度无效") }
+        let name = try rd.utf8(byteLen: nameLen)
         guard rd.pos == rd.limit else { throw CurveQRShareError.invalidFormat("v3 尾部长度不符") }
 
-        let catNames = [1: "浅烘", 2: "中浅烘", 3: "中烘", 4: "中深烘", 5: "深烘"]
-        let roastTag = category.flatMap { catNames[$0] } ?? "通用"
+        let catNames = ["深烘", "中烘", "浅烘", "超萃"]
+        var roastTag = "通用"
+        if let c = category, c >= 0, c < catNames.count { roastTag = catNames[c] }
+
+        var warnList = ["来自 OpenHOYI 液重优先（v3）曲线：累计液重切分已换算为本段液重目标，末段按整机液重目标截停"]
+        if stageCount > 12 { warnList.append("原曲线共 \(stageCount) 段，超过上限已保留前 12 段") }
+        if compensation != 0 { warnList.append("原曲线含重量补偿设定，未直接叠加到出杯目标以免误导") }
+
         let root: [String: Any] = [
             "name": String(name.prefix(30)),
-            "notes": "由 OpenHOYI v3 液重优先二维码转换（重量补偿 \(compensation) × 0.01g 仅作提示未叠加目标）",
+            "notes": "由 OpenHOYI v3 高级曲线二维码导入（原重量补偿参数仅作参考）",
             "roastTag": roastTag,
             "brewTempC": Int(clamp(Double(tempC), 75, 105)),
             "finishKind": "weight",
             "finishValue": clamp(Double(targetHG) / 100.0, 5, 200),
             "isPourOverSeq": false,
-            "stages": stages
+            "stages": decodedStages
         ]
-        return (root, ["来自 OpenHOYI 液重优先（v3）曲线，液重结束条件已映射为本段液重限制"])
+        return (root, warnList)
     }
 }
 
