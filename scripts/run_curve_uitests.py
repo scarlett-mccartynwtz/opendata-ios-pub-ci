@@ -2,6 +2,7 @@
 import json
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 LOG_DIR = Path("build/curve-uitest-shots")
@@ -29,26 +30,30 @@ def main():
     for ln in sdkver_out.splitlines():
         if ln.strip().startswith("ProductVersion:"):
             sdk_ver = ln.split(":", 1)[1].strip()
+
     def _ver_tuple(v):
         try:
             return tuple(int(x) for x in v.split("."))
         except Exception:
             return (0,)
+
     rts.sort(key=lambda r: (0 if r.get("version") == sdk_ver else 1, tuple(-x for x in _ver_tuple(r.get("version", "0")))))
-    log(f"SDK iphonesimulator ProductVersion={sdk_ver}; runtimes={[ (r.get('name'), r.get('version')) for r in rts ]}")
+    log(f"SDK iphonesimulator ProductVersion={sdk_ver}; runtimes={[(r.get('name'), r.get('version')) for r in rts]}")
 
     _, out, _ = run(["xcrun", "simctl", "list", "devicetypes", "-j"])
     all_dts = [d["name"] for d in json.loads(out).get("devicetypes", [])]
-    cand_names_main = sorted([n for n in all_dts if "iPhone" in n and "Pro Max" in n], reverse=True)
-    cand_others = sorted([n for n in all_dts if "iPhone" in n and "Pro Max" not in n], reverse=True)
-    cand_names = cand_names_main + cand_others
+    # Prefer Duo device type so we test Duo layout too, fallback to standard iPhone
+    duo_first = sorted([n for n in all_dts if "Duo" in n], reverse=True)
+    pro_max = sorted([n for n in all_dts if "iPhone" in n and "Pro Max" in n], reverse=True)
+    others = sorted([n for n in all_dts if "iPhone" in n and "Pro Max" not in n and "Duo" not in n], reverse=True)
+    cand_names = duo_first + pro_max + others
 
     udid = ""
     for rt in rts:
         sdt = [x["name"] for x in rt.get("supportedDeviceTypes", [])]
         tried = [n for n in cand_names if not sdt or n in sdt]
-        for name in tried[:5]:
-            rc, out, err = run(["xcrun", "simctl", "create", "ci-uitest-iphone", name, rt["identifier"]])
+        for name in tried:
+            rc, out, err = run(["xcrun", "simctl", "create", "ci-uitest-device", name, rt["identifier"]])
             if rc == 0 and out.strip():
                 udid = out.strip()
                 log(f"Created simulator {name} -> {udid}")
@@ -61,10 +66,9 @@ def main():
         return
 
     run(["xcrun", "simctl", "boot", udid])
-    run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=180)
+    run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=240)
 
-    cmd = [
-        "xcodebuild", "test",
+    common = [
         "-project", "OpenDATA.xcodeproj",
         "-scheme", "OpenDATA",
         "-configuration", "Debug",
@@ -72,79 +76,101 @@ def main():
         "CODE_SIGNING_ALLOWED=NO",
         "CODE_SIGNING_REQUIRED=NO",
         "-derivedDataPath", "build/DuoSimDD",
-        "-only-testing:OpenDATAUITests/CurveLibraryTapUITests",
-        "-test-timeouts-enabled", "YES",
-        "-default-test-execution-time-allowance", "60",
-        "-resultBundlePath", "build/CurveUITest.xcresult",
-        "test",
     ]
-    import threading
+
+    # 1) Build for testing first (separate from test budget)
+    bf_cmd = ["xcodebuild", "build-for-testing"] + common
+    log("Running build-for-testing: " + " ".join(bf_cmd))
+    try:
+        rc_bf, out_bf, _ = run(bf_cmd, timeout=900)
+    except subprocess.TimeoutExpired:
+        rc_bf = -1
+        out_bf = "build-for-testing timed out after 900s"
+    (LOG_DIR / "build-for-testing.log").write_text(out_bf, encoding="utf-8")
+    log(f"build-for-testing exit code: {rc_bf}")
+    if rc_bf != 0:
+        for ln in out_bf.splitlines():
+            if "error:" in ln:
+                log("BF_ERR: " + ln[:250])
+
+    # 2) Start simctl screenshot loop AFTER build, compressed with sips so zip stays small
     stop_snap = threading.Event()
+
     def _snap_loop(u):
+        tmp_dir = LOG_DIR / "_raw_caps"
+        tmp_dir.mkdir(exist_ok=True)
         idx = 0
         while not stop_snap.is_set():
             idx += 1
-            dst_png = LOG_DIR / f"screen_{idx:03d}.png"
+            raw_p = tmp_dir / f"cap_{idx:03d}.png"
             try:
-                subprocess.run(["xcrun", "simctl", "io", u, "screenshot", str(dst_png)], capture_output=True, timeout=20)
+                subprocess.run(["xcrun", "simctl", "io", u, "screenshot", str(raw_p)], capture_output=True, timeout=15)
+                if raw_p.exists():
+                    jpg_p = LOG_DIR / f"screen_{idx:03d}.jpg"
+                    subprocess.run(["sips", "-s", "format", "jpeg", "-s", "formatOptions", "72", "-Z", "1100", str(raw_p), "--out", str(jpg_p)], capture_output=True, timeout=10)
+                    raw_p.unlink(missing_ok=True)
             except Exception:
                 pass
-            stop_snap.wait(5.0)
+            stop_snap.wait(4.0)
+
     snap_thread = threading.Thread(target=_snap_loop, args=(udid,), daemon=True)
     snap_thread.start()
-    log("Started simctl background screenshot loop")
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-    def _reader(stream, lf):
+    log("Started compressed simctl background screenshot loop")
+
+    methods = ["testA_DetailOpensAndShareCardClean", "testB_StageCardOpensQuickEdit"]
+    overall_ok = True
+    for m_name in methods:
+        res_path = f"build/UITest_{m_name}.xcresult"
+        t_cmd = [
+            "xcodebuild", "test-without-building",
+        ] + common + [
+            f"-only-testing:OpenDATAUITests/CurveLibraryTapUITests/{m_name}",
+            "-resultBundlePath", res_path,
+            "-test-timeouts-enabled", "YES",
+            "-default-test-execution-time-allowance", "45",
+        ]
+        log(f"Running test-without-building {m_name}")
+        proc = subprocess.Popen(t_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        tlog_path = LOG_DIR / f"test_{m_name}.log"
+        killed = False
         try:
-            for line in stream:
-                lf.write(line)
-                lf.flush()
-                if "UITEST_" in line or "Test Case" in line or "Test Suite" in line or "error:" in line or "timed out" in line.lower():
-                    print(line.rstrip(), flush=True)
-        except Exception as ex:
-            print("reader exc:", ex, flush=True)
-        finally:
-            lf.close()
-    th = threading.Thread(target=_reader, args=(proc.stdout, LOG_PATH.open("a", encoding="utf-8")), daemon=True)
-    th.start()
-    killed = False
-    try:
-        rc = proc.wait(timeout=360)
-    except subprocess.TimeoutExpired:
-        killed = True
-        log("WATCHDOG_TIMEOUT_KILL: xcodebuild exceeded 360s, killing now")
-        proc.kill()
-        try:
-            proc.wait(timeout=15)
-        except Exception:
-            pass
-        rc = -9
-    th.join(timeout=10)
+            out_t, _ = proc.communicate(timeout=105)
+            rc_t = proc.returncode
+        except subprocess.TimeoutExpired:
+            killed = True
+            proc.kill()
+            try:
+                out_t, _ = proc.communicate(timeout=10)
+            except Exception:
+                out_t = ""
+            rc_t = -9
+        tlog_path.write_text(out_t or "", encoding="utf-8")
+        for ln in (out_t or "").splitlines():
+            if any(k in ln for k in ["UITEST_", "Test Case", "Test Suite", "Executed ", "failed", "passed", "error:"]):
+                log(f"[{m_name}] {ln[:230]}")
+        log(f"{m_name} finished rc={rc_t} killed={killed}")
+
+        # Export attachments from this isolated xcresult if Info.plist exists
+        if Path(res_path, "Info.plist").exists():
+            raw_dir = Path(f"build/raw_att_{m_name}")
+            if raw_dir.exists():
+                shutil.rmtree(raw_dir)
+            rc_exp, out_exp, err_exp = run(["xcrun", "xcresulttool", "export", "attachments", "--path", res_path, "--output-path", str(raw_dir)], timeout=60)
+            log(f"{m_name} export attachments rc={rc_exp}")
+            if raw_dir.is_dir():
+                for idx, png in enumerate(sorted(raw_dir.rglob("*.png")), 1):
+                    dst = LOG_DIR / f"xc_{m_name[:5]}_{idx:02d}.jpg"
+                    subprocess.run(["sips", "-s", "format", "jpeg", "-s", "formatOptions", "80", "-Z", "1400", str(png), "--out", str(dst)], capture_output=True, timeout=10)
+        else:
+            log(f"{m_name} xcresult Info.plist missing (killed early), relying on simctl screen_*.jpg")
+
+        if rc_t != 0:
+            overall_ok = False
+
     stop_snap.set()
-    snap_thread.join(timeout=25)
-    log(f"xcodebuild test exit code: {rc} killed_by_watchdog={killed}")
-    run(["xcrun", "simctl", "io", udid, "screenshot", str(LOG_DIR / "screen_final.png")], timeout=20)
-    log("Saved final screen shot")
-
-    raw_dir = Path("build/curve_uitest_raw_shots")
-    if raw_dir.exists():
-        shutil.rmtree(raw_dir)
-    rc_exp, out_exp, err_exp = run([
-        "xcrun", "xcresulttool", "export", "attachments",
-        "--path", "build/CurveUITest.xcresult",
-        "--output-path", str(raw_dir),
-    ], timeout=120)
-    log(f"xcresulttool export attachments rc={rc_exp} out={out_exp[:300]} err={err_exp[:300]}")
-
-    if raw_dir.is_dir():
-        pngs = sorted([p for p in raw_dir.rglob("*") if p.suffix.lower() == ".png"])
-        for idx, src in enumerate(pngs, 1):
-            dst = LOG_DIR / f"attachment_{idx:02d}_{src.name[:8]}.png"
-            shutil.copy2(src, dst)
-        log(f"Copied {len(pngs)} screenshot attachments to {LOG_DIR}")
-
-    log(f"UITEST_SUITE_PASSED={rc == 0}")
-    run(["xcrun", "simctl", "shutdown", udid], timeout=30)
+    snap_thread.join(timeout=20)
+    subprocess.run(["xcrun", "simctl", "shutdown", udid], capture_output=True, timeout=20)
+    log(f"UITEST_SUITE_PASSED={overall_ok}")
 
 
 if __name__ == "__main__":
