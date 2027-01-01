@@ -8,21 +8,38 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
-    timeout-minutes: 30
+    runs-on: xcode-27
+    timeout-minutes: 70
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Select Xcode
+      - name: Select Xcode 27.1 (required for iPhone Duo SDK)
         run: |
-          TARGET=$(ls -d /Applications/Xcode_26*.app /Applications/Xcode-26*.app 2>/dev/null | sort -V | tail -1 || true)
-          if [ -z "$TARGET" ] && [ -d /Applications/Xcode.app ]; then TARGET=/Applications/Xcode.app; fi
+          ls -d /Applications/Xcode*.app || true
+          TARGET=""
+          for cand in /Applications/Xcode_27.1.app /Applications/Xcode-27.1.app /Applications/Xcode_27.1.0.app; do
+            if [ -d "$cand" ]; then TARGET="$cand"; break; fi
+          done
+          if [ -z "$TARGET" ]; then
+            TARGET=$(ls -d /Applications/Xcode_27.1*.app 2>/dev/null | grep -v -i -E "beta|rc" | sort -V | tail -1 || true)
+          fi
+          if [ -z "$TARGET" ]; then
+            echo "::error::Xcode 27.1 (non-beta) not found on this runner; refusing to build non-Duo SDK package."
+            ls -la /Applications/Xcode* || true
+            exit 1
+          fi
           echo "Using $TARGET"
           sudo xcode-select -s "$TARGET/Contents/Developer"
           xcodebuild -version
           xcodebuild -showsdks | grep -i iphoneos || true
-          swift --version
+          SWIFT_VER=$(xcodebuild -sdk iphoneos -version ProductVersion)
+          echo "iPhoneOS SDK ProductVersion: $SWIFT_VER"
+          SDK_MAJOR=$(echo "$SWIFT_VER" | cut -d. -f1)
+          if [ "$SDK_MAJOR" -lt 27 ]; then
+            echo "::error::Selected Xcode SDK is $SWIFT_VER (< 27), iPhone Duo native compatibility would break!"
+            exit 1
+          fi
 
       - name: Run Core unit tests
         run: |
@@ -72,6 +89,21 @@ jobs:
             -derivedDataPath build/DerivedData \
             clean build 2>&1 | tee build/xcodebuild.log
 
+      - name: Verify built Info.plist DTSDKName >= iphoneos27.1 (Duo guard)
+        run: |
+          python3 - << 'PY'
+          import plistlib, sys
+          p = "build/DerivedData/Build/Products/Release-iphoneos/OpenDATA.app/Info.plist"
+          info = plistlib.load(open(p, "rb"))
+          sdk = info.get("DTSDKName", "")
+          xcode_ver = info.get("DTXcode", "")
+          print("Built IPA DTSDKName:", sdk, "DTXcode:", xcode_ver)
+          assert sdk.startswith("iphoneos"), f"unexpected DTSDKName: {sdk}"
+          ver_part = sdk.replace("iphoneos", "")
+          major = int(ver_part.split(".")[0])
+          assert major >= 27, f"DTSDKName {sdk} < iphoneos27.1, Duo native adaptation lost!"
+          PY
+
       - name: Package IPA
         run: |
           set -euo pipefail
@@ -87,7 +119,6 @@ jobs:
           ls -lh OpenDATA-unsigned.ipa
           cat OpenDATA-SHA256.txt
 
-      # 先把真机 Release IPA artifact 上传好，再跑非阻断的 iPhone Duo 模拟器多姿态截图验证
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
@@ -97,6 +128,157 @@ jobs:
             OpenDATA-SHA256.txt
           if-no-files-found: error
           retention-days: 30
+
+      # iPhone Duo 多姿态模拟器验证（放在 IPA 上传之后，不阻断发版；截图上传供人工核对 UI）
+      - name: Build simulator app for Duo (non-blocking)
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          mkdir -p build
+          set -o pipefail
+          xcodebuild \
+            -project OpenDATA.xcodeproj \
+            -scheme OpenDATA \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            -derivedDataPath build/DuoSimDD \
+            build 2>&1 | tee build/duo-sim-build.log
+
+      - name: Setup iPhone Duo simulator (hinge action, non-blocking)
+        id: hinge
+        continue-on-error: true
+        timeout-minutes: 8
+        uses: artemnovichkov/hinge@v0.4.1
+
+      - name: Capture Duo multi-posture screenshots (non-blocking)
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 25
+        env:
+          HINGE_ACTION_UDID: ${{ steps.hinge.outputs.udid }}
+        run: |
+          mkdir -p build/duo-shots
+          LOG=build/duo-shots/posture_log.txt
+          echo "=== Duo posture capture $(date) ===" > "$LOG"
+
+          HINGE_BIN="$(command -v hinge || true)"
+          if [ -z "$HINGE_BIN" ]; then
+            git clone --depth 1 https://github.com/artemnovichkov/hinge.git /tmp/hinge-src >> "$LOG" 2>&1 || true
+            if [ -f /tmp/hinge-src/bin/hinge ]; then
+              chmod +x /tmp/hinge-src/bin/hinge || true
+              HINGE_BIN=/tmp/hinge-src/bin/hinge
+            fi
+          fi
+          if [ -z "$HINGE_BIN" ]; then
+            brew install artemnovichkov/tap/hinge >> "$LOG" 2>&1 || true
+            HINGE_BIN="$(command -v hinge || true)"
+          fi
+          echo "hinge bin: ${HINGE_BIN:-NOT_FOUND}" >> "$LOG"
+          if [ -z "$HINGE_BIN" ]; then
+            echo "hinge CLI unavailable, skip screenshots" >> "$LOG"
+            exit 0
+          fi
+
+          UDID="${HINGE_ACTION_UDID:-}"
+          if [ -z "$UDID" ] && [ -n "${HINGE_DEVICE:-}" ]; then UDID="$HINGE_DEVICE"; fi
+          if [ -z "$UDID" ]; then
+            UDID=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin).get("devices",{}); u=[dev["udid"] for k,v in d.items() for dev in v if dev.get("name")=="iPhone Duo"]; print(u[0] if u else "")' || true)
+          fi
+          if [ -z "$UDID" ]; then
+            RUNTIME=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys; rs=[r["identifier"] for r in json.load(sys.stdin).get("runtimes",[]) if r.get("identifier","").endswith("iOS-27-1") and r.get("isAvailable",True)]; print(rs[0] if rs else "")' || true)
+            if [ -z "$RUNTIME" ]; then
+              RUNTIME=$(xcrun simctl list runtimes -j | python3 -c 'import json,sys; rs=[r["identifier"] for r in json.load(sys.stdin).get("runtimes",[]) if "iOS" in r.get("name","") and r.get("isAvailable",True)]; print(rs[-1] if rs else "")' || true)
+            fi
+            echo "creating Duo on runtime $RUNTIME" >> "$LOG"
+            UDID=$(xcrun simctl create ci-duo "iPhone Duo" "$RUNTIME" 2>> "$LOG" || true)
+          fi
+          echo "Duo UDID: $UDID" >> "$LOG"
+          if [ -z "$UDID" ]; then
+            echo "No Duo simulator UDID, skip" >> "$LOG"
+            exit 0
+          fi
+
+          export HINGE_DEVICE="$UDID"
+          xcrun simctl boot "$UDID" >> "$LOG" 2>&1 || true
+          xcrun simctl bootstatus "$UDID" -b >> "$LOG" 2>&1 || true
+
+          APP_SIM="build/DuoSimDD/Build/Products/Debug-iphonesimulator/OpenDATA.app"
+          if [ ! -d "$APP_SIM" ]; then
+            echo "Simulator app bundle missing: $APP_SIM" >> "$LOG"
+            exit 0
+          fi
+          xcrun simctl install "$UDID" "$APP_SIM" >> "$LOG" 2>&1 || true
+
+          shoot_pose() {
+            local tag="$1"
+            sleep 3
+            "$HINGE_BIN" posture >> "$LOG" 2>&1 || true
+            "$HINGE_BIN" screenshot "build/duo-shots/${tag}.png" >> "$LOG" 2>&1 || \
+              xcrun simctl io "$UDID" screenshot --display=LCD "build/duo-shots/${tag}_lcd.png" >> "$LOG" 2>&1 || true
+            echo "shot ${tag} -> $(ls -la build/duo-shots/${tag}*.png 2>/dev/null | wc -l)" >> "$LOG"
+          }
+
+          capture_four() {
+            local prefix="$1"
+            "$HINGE_BIN" close --wait >> "$LOG" 2>&1 || true
+            "$HINGE_BIN" orient portrait >> "$LOG" 2>&1 || true
+            shoot_pose "${prefix}_cover_portrait"
+
+            "$HINGE_BIN" orient landscape-left >> "$LOG" 2>&1 || true
+            shoot_pose "${prefix}_cover_landscape"
+
+            "$HINGE_BIN" close --wait >> "$LOG" 2>&1 || true
+            "$HINGE_BIN" open --wait >> "$LOG" 2>&1 || true
+            "$HINGE_BIN" orient portrait >> "$LOG" 2>&1 || true
+            shoot_pose "${prefix}_inner_portrait"
+
+            "$HINGE_BIN" orient landscape-left >> "$LOG" 2>&1 || true
+            shoot_pose "${prefix}_inner_landscape"
+          }
+
+          "$HINGE_BIN" close --wait >> "$LOG" 2>&1 || true
+          "$HINGE_BIN" orient portrait >> "$LOG" 2>&1 || true
+          xcrun simctl launch "$UDID" io.opendata.mobile -DuoDemo >> "$LOG" 2>&1 || true
+          sleep 5
+          capture_four "home"
+
+          xcrun simctl terminate "$UDID" io.opendata.mobile >> "$LOG" 2>&1 || true
+          "$HINGE_BIN" close --wait >> "$LOG" 2>&1 || true
+          "$HINGE_BIN" orient portrait >> "$LOG" 2>&1 || true
+          xcrun simctl launch "$UDID" io.opendata.mobile -DuoDemo -DuoDemoBench >> "$LOG" 2>&1 || true
+          sleep 5
+          capture_four "bench"
+
+          xcrun simctl terminate "$UDID" io.opendata.mobile >> "$LOG" 2>&1 || true
+          "$HINGE_BIN" close --wait >> "$LOG" 2>&1 || true
+          "$HINGE_BIN" orient portrait >> "$LOG" 2>&1 || true
+          xcrun simctl launch "$UDID" io.opendata.mobile -DuoDemo -DuoDemoHomeBench >> "$LOG" 2>&1 || true
+          sleep 5
+          capture_four "homebench"
+
+          xcrun simctl terminate "$UDID" io.opendata.mobile >> "$LOG" 2>&1 || true
+          "$HINGE_BIN" close --wait >> "$LOG" 2>&1 || true
+          "$HINGE_BIN" orient portrait >> "$LOG" 2>&1 || true
+          xcrun simctl launch "$UDID" io.opendata.mobile -DuoDemo -DuoDemoCurves >> "$LOG" 2>&1 || true
+          sleep 5
+          capture_four "curves"
+
+          echo "=== capture done ===" >> "$LOG"
+          exit 0
+
+      - name: Upload Duo screenshots artifact (non-blocking)
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenDATA-Duo-Screenshots
+          path: build/duo-shots/
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Upload build/test logs on failure
         if: failure()
