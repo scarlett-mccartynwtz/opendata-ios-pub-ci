@@ -53,7 +53,11 @@ public struct RecognizedBeanInfo: Equatable, Sendable {
         return "1:\(String(format: "%.1f", r))"
     }
 
-    public func toBeanBatch(id: UUID = UUID(), roastDate: Date? = BeanVisionPolicy.parseISODate(roastDateISO)) -> BeanBatch {
+    public func toBeanBatch(id: UUID = UUID()) -> BeanBatch {
+        toBeanBatch(id: id, roastDate: BeanVisionPolicy.parseISODate(roastDateISO))
+    }
+
+    public func toBeanBatch(id: UUID, roastDate: Date?) -> BeanBatch {
         BeanBatch(id: id, name: name, roaster: roaster, origin: origin, process: process, variety: variety,
                   roastLevel: roastLevel, brewStyle: brewStyle.isEmpty ? "意式" : brewStyle,
                   roastDate: roastDate, purchaseDate: nil, restTargetDays: restTargetDays,
