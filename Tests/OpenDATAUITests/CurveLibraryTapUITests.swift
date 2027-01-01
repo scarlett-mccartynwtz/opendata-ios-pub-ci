@@ -81,7 +81,7 @@ final class CurveLibraryTapUITests: XCTestCase {
     }
 
     @MainActor
-    func test01_ListTapOpensDetail() throws {
+    func test02_ListTapOpensDetail() throws {
         let app = launchFresh()
         tapCurvesTab(app)
         Thread.sleep(forTimeInterval: 2.5)
@@ -113,7 +113,7 @@ final class CurveLibraryTapUITests: XCTestCase {
     }
 
     @MainActor
-    func test02_StageCardOpensQuickEdit() throws {
+    func test03_StageCardOpensQuickEdit() throws {
         let app = launchFresh()
         let opened = openFirstCurve(app: app)
         XCTAssertTrue(opened, "未进入详情页，无法测试阶段快调")
@@ -140,7 +140,7 @@ final class CurveLibraryTapUITests: XCTestCase {
     }
 
     @MainActor
-    func test03_ShareCardAndSecondRow() throws {
+    func test01_ShareCardAndSecondRow() throws {
         let app = launchFresh()
         let opened = openFirstCurve(app: app)
         XCTAssertTrue(opened, "未进入详情页，无法测试分享")

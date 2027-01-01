@@ -78,8 +78,21 @@ def main():
         "-resultBundlePath", "build/CurveUITest.xcresult",
         "test",
     ]
-    log("Running: " + "CMD_SEP".join(cmd))
-    import threading, time
+    import threading
+    stop_snap = threading.Event()
+    def _snap_loop(u):
+        idx = 0
+        while not stop_snap.is_set():
+            idx += 1
+            dst_png = LOG_DIR / f"screen_{idx:03d}.png"
+            try:
+                subprocess.run(["xcrun", "simctl", "io", u, "screenshot", str(dst_png)], capture_output=True, timeout=20)
+            except Exception:
+                pass
+            stop_snap.wait(5.0)
+    snap_thread = threading.Thread(target=_snap_loop, args=(udid,), daemon=True)
+    snap_thread.start()
+    log("Started simctl background screenshot loop")
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
     def _reader(stream, lf):
         try:
@@ -96,10 +109,10 @@ def main():
     th.start()
     killed = False
     try:
-        rc = proc.wait(timeout=540)
+        rc = proc.wait(timeout=360)
     except subprocess.TimeoutExpired:
         killed = True
-        log("WATCHDOG_TIMEOUT_KILL: xcodebuild exceeded 540s, killing now")
+        log("WATCHDOG_TIMEOUT_KILL: xcodebuild exceeded 360s, killing now")
         proc.kill()
         try:
             proc.wait(timeout=15)
@@ -107,7 +120,11 @@ def main():
             pass
         rc = -9
     th.join(timeout=10)
+    stop_snap.set()
+    snap_thread.join(timeout=25)
     log(f"xcodebuild test exit code: {rc} killed_by_watchdog={killed}")
+    run(["xcrun", "simctl", "io", udid, "screenshot", str(LOG_DIR / "screen_final.png")], timeout=20)
+    log("Saved final screen shot")
 
     raw_dir = Path("build/curve_uitest_raw_shots")
     if raw_dir.exists():
