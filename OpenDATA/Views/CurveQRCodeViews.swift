@@ -70,7 +70,7 @@ struct CurveShareCardCanvas: View {
     private let cardWidth: CGFloat = 340
 
     private var modeBadgeText: String {
-        if profile.isPourOverSeq { return "手冲 SEQ" }
+        if profile.isPourOverSeq == true { return "手冲 SEQ" }
         if profile.stages.contains(where: { $0.priority == .flow }) { return "变压变流" }
         return "恒压萃取"
     }
@@ -79,7 +79,7 @@ struct CurveShareCardCanvas: View {
         if let wm = profile.totalWaterMl, wm > 0 {
             return "\(Int(wm.rounded()))"
         }
-        let sum = profile.stages.map { $0.targetWaterMl }.reduce(0, +)
+        let sum: Double = profile.stages.reduce(0.0) { $0 + ($1.targetWaterMl ?? 0.0) }
         if sum > 0 { return "\(Int(sum.rounded()))" }
         return "—"
     }
@@ -146,7 +146,7 @@ struct CurveShareCardCanvas: View {
 
     private var kpiRow: some View {
         HStack(spacing: 8) {
-            kpiTile(value: "\(Int(profile.brewTempC.rounded()))", unit: "°C", title: "水温")
+            kpiTile(value: "\(profile.brewTempC)", unit: "°C", title: "水温")
             kpiTile(value: targetWeightValue, unit: targetWeightUnit, title: profile.finishKind == .weight ? "目标液重" : "目标水量")
             kpiTile(value: totalWaterValue, unit: totalWaterValue == "—" ? "" : "ml", title: "总水量上限")
         }
@@ -248,12 +248,12 @@ struct CurveShareCardCanvas: View {
         let stages = profile.stages
         guard !stages.isEmpty else { return path }
         let plotH = size.height - 14
-        let totalSec = max(1.0, stages.map { max(1.0, $0.duration) }.reduce(0, +))
+        let totalSec: Double = stages.map { Double(max(1, $0.duration)) }.reduce(0, +)
         let maxP = max(10.0, stages.map { $0.pressure }.max() ?? 10.0)
         let maxF = max(6.0, stages.map { $0.flow }.max() ?? 6.0)
         var curX: CGFloat = 0
         for (idx, st) in stages.enumerated() {
-            let w = size.width * CGFloat(max(1.0, st.duration)) / CGFloat(totalSec)
+            let w = size.width * CGFloat(Double(max(1, st.duration)) / totalSec)
             let val = useFlow ? min(1.0, max(0.0, st.flow / maxF)) : min(1.0, max(0.0, st.pressure / maxP))
             let y = plotH * (1.0 - CGFloat(val)) + 4
             if idx == 0 {

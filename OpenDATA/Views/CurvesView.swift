@@ -1111,8 +1111,8 @@ struct StageQuickEditSheet: View {
         _isFlow = State(initialValue: st.priority == .flow)
         _pressure = State(initialValue: max(0.5, st.pressure > 0 ? st.pressure : 8.0))
         _flow = State(initialValue: max(0.5, st.flow > 0 ? st.flow : 3.0))
-        _duration = State(initialValue: max(1, st.duration))
-        _waitAfter = State(initialValue: st.waitAfter)
+        _duration = State(initialValue: Double(max(1, st.duration)))
+        _waitAfter = State(initialValue: Double(st.waitAfter))
     }
 
     var body: some View {
