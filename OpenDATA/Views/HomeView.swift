@@ -241,12 +241,12 @@ struct HomeView: View {
         let presetGap: CGFloat = compact ? 8 : 12
 
         if StudioAdaptiveLayoutPolicy.homeCompactLandscapeSideBySide(width: Double(size.width), height: Double(size.height)) {
-            // Duo 外屏横屏（走紧凑左 rail 后宽约 470~490pt、高约 410~450pt）：
-            // 紧凑横幅 Hero + 双锅炉并排（各 ~220pt 宽，目标行宽松）+ 模式/热水底栏 + 预设一屏同框。
+            // Duo 外屏横保持 82pt 横幅；Duo 内屏横屏过渡框（w>=600，空间充足）放大 Hero 让机器图保持正常可读大小。
+            let heroBannerH: CGFloat = size.width >= 600 ? 168 : 82
             return AnyView(
                 VStack(spacing: 6) {
                     machineHeroView(compact: true)
-                        .frame(height: 82)
+                        .frame(height: heroBannerH)
                         .overlay(alignment: .topTrailing) { todayMenuButton.scaleEffect(0.66).padding(1) }
                     HStack(spacing: 8) {
                         brewBoilerPanel(compact: true)
