@@ -96,18 +96,25 @@ enum CurveScaleMath {
     }
 
     static func axis(for metric: CurveMetric, observed: [Double], fixed: Bool) -> AxisScale {
+        var lo: Double? = nil
+        var hi: Double? = nil
+        for v in observed where v.isFinite {
+            if lo == nil || v < lo! { lo = v }
+            if hi == nil || v > hi! { hi = v }
+        }
+        return axis(for: metric, minV: lo, maxV: hi, fixed: fixed)
+    }
+
+    static func axis(for metric: CurveMetric, minV: Double?, maxV: Double?, fixed: Bool) -> AxisScale {
         if fixed {
             let (lo, hi, st) = metric.fixedRange
             return AxisScale(low: lo, high: hi, ticks: makeTicks(lo: lo, hi: hi, step: st))
         }
         let initB = metric.initialBounds
-        let values = observed.filter { $0.isFinite }
-        if values.isEmpty {
+        guard let vmax = maxV, let vmin = minV else {
             let step = niceStep((initB.1 - initB.0) / 4)
             return AxisScale(low: initB.0, high: initB.1, ticks: makeTicks(lo: initB.0, hi: initB.1, step: step))
         }
-        let vmax = values.max() ?? initB.1
-        let vmin = values.min() ?? initB.0
         if metric.anchorZero {
             var hi = max(initB.1, vmax * 1.2)
             hi = max(hi, metric.initialBounds.1)
@@ -247,35 +254,53 @@ struct LiveCurveChartView: View {
         return out
     }
 
+    /// 零临时数组的轴范围计算：单次遍历直接求 min/max，避免原来每次 axisScale 都做 map+filter+max+min 多次数组分配。
     private func axisScale(for metric: CurveMetric) -> AxisScale {
         let baseVol = baselineVolume
-        var obs = samples.map { value(of: metric, sample: $0, baseVol: baseVol) }
-        if showTargets, let p = profile {
-            switch metric {
-            case .pressure:
-                let mp1 = max(p.stages.map { $0.pressure }.max() ?? 0, p.stages.map { $0.effectivePressureRampEnabled ? $0.effectivePressureRampStartBar : 0 }.max() ?? 0)
-                let mp2 = p.recording?.points.map { $0.pressure }.max() ?? 0
-                obs.append(max(mp1, mp2))
-            case .flow, .pumpFlow:
-                let mf1 = p.stages.map { $0.flow }.max() ?? 0
-                let mf2 = p.recording?.points.map { $0.flow }.max() ?? 0
-                obs.append(max(mf1, mf2))
-            case .temperature:
-                obs.append(Double(p.brewTempC))
-            default: break
-            }
+        var vmin: Double? = nil
+        var vmax: Double? = nil
+        func feed(_ v: Double) {
+            guard v.isFinite else { return }
+            if vmin == nil || v < vmin! { vmin = v }
+            if vmax == nil || v > vmax! { vmax = v }
         }
         // 泵水流与流量同时可见时共用同一流量刻度轴
         if (metric == .flow || metric == .pumpFlow), visibleMetrics.contains(.flow), visibleMetrics.contains(.pumpFlow) {
-            var merged = samples.map { max(0, $0.flow) } + samples.map { max(0, $0.pumpFlow ?? $0.flow) }
+            for s in samples {
+                feed(Double(max(0, s.flow)))
+                feed(Double(max(0, s.pumpFlow ?? s.flow)))
+            }
             if showTargets, let p = profile {
                 let mf1 = p.stages.map { $0.flow }.max() ?? 0
                 let mf2 = p.recording?.points.map { $0.flow }.max() ?? 0
-                merged.append(max(mf1, mf2))
+                feed(max(mf1, mf2))
             }
-            return CurveScaleMath.axis(for: .flow, observed: merged, fixed: fixedAxes)
+            return CurveScaleMath.axis(for: .flow, minV: vmin, maxV: vmax, fixed: fixedAxes)
         }
-        return CurveScaleMath.axis(for: metric, observed: obs, fixed: fixedAxes)
+        for s in samples {
+            feed(value(of: metric, sample: s, baseVol: baseVol))
+        }
+        if showTargets, let p = profile {
+            switch metric {
+            case .pressure:
+                for st in p.stages {
+                    feed(Double(st.pressure))
+                    if st.effectivePressureRampEnabled { feed(Double(st.effectivePressureRampStartBar)) }
+                }
+                if let pts = p.recording?.points {
+                    for pt in pts { feed(Double(pt.pressure)) }
+                }
+            case .flow, .pumpFlow:
+                for st in p.stages { feed(Double(st.flow)) }
+                if let pts = p.recording?.points {
+                    for pt in pts { feed(Double(pt.flow)) }
+                }
+            case .temperature:
+                feed(Double(p.brewTempC))
+            default: break
+            }
+        }
+        return CurveScaleMath.axis(for: metric, minV: vmin, maxV: vmax, fixed: fixedAxes)
     }
 
     private func valueY(_ val: Double, axis: AxisScale, top: CGFloat, ph: CGFloat) -> CGFloat {
@@ -367,6 +392,11 @@ struct LiveCurveChartView: View {
     }
 
     private func drawChart(ctx: inout GraphicsContext, width w: CGFloat, height h: CGFloat, visList: [CurveMetric]) {
+
+        // 单帧坐标轴缓存：整次绘制只算一次刻度轴，网格/目标线/实测线/末端标签全部复用，杜绝一帧十几次重复扫描
+        let _axisKeys = Set(Array(visibleMetrics) + [focusMetric, .pressure, .flow, .pumpFlow])
+        let _axesCache: [CurveMetric: AxisScale] = Dictionary(uniqueKeysWithValues: _axisKeys.map { ($0, axisScale(for: $0)) })
+        func axisScaleCached(for m: CurveMetric) -> AxisScale { _axesCache[m] ?? axisScale(for: m) }
         let leftPad: CGFloat = 38
         let rightPad: CGFloat = rightAxisWidth(visList.count)
         let topPad: CGFloat = 16
@@ -378,7 +408,7 @@ struct LiveCurveChartView: View {
         func xOf(_ t: Double) -> CGFloat { leftPad + pw * CGFloat(min(1.0, max(0.0, t / tMax))) }
 
         // Grid & focus axis ticks (left axis)
-        let focusAxis = axisScale(for: focusMetric)
+        let focusAxis = axisScaleCached(for: focusMetric)
         let gridColor = Theme.chartGrid.opacity(scheme == .dark ? 0.75 : 1.0)
         for tick in focusAxis.ticks {
             let y = valueY(tick, axis: focusAxis, top: topPad, ph: ph)
@@ -412,8 +442,8 @@ struct LiveCurveChartView: View {
 
         // Native lossless recording: draw continuous interpolated target curves instead of stage steps
         if showTargets, let p = profile, p.usesRecordingCurve, let rec = p.recording, !rec.points.isEmpty {
-            let pAxis = axisScale(for: .pressure)
-            let fAxis = axisScale(for: .flow)
+            let pAxis = axisScaleCached(for: .pressure)
+            let fAxis = axisScaleCached(for: .flow)
             var pPath = Path()
             var fPath = Path()
             for (i, pt) in rec.points.enumerated() {
@@ -436,8 +466,8 @@ struct LiveCurveChartView: View {
                 ctx.stroke(fPath, with: .color(CurveMetric.flow.color(scheme)), style: dashStyle)
             }
         } else if showTargets, !segs.isEmpty {
-            let pAxis = axisScale(for: .pressure)
-            let fAxis = axisScale(for: .flow)
+            let pAxis = axisScaleCached(for: .pressure)
+            let fAxis = axisScaleCached(for: .flow)
             var pPath = Path()
             var fPath = Path()
             var lpPath = Path()
@@ -540,7 +570,7 @@ struct LiveCurveChartView: View {
         // Reference history curves (grey thin lines)
         if !referenceSamples.isEmpty {
             for metric in visList where metric == .pressure || metric == .flow {
-                let ax = axisScale(for: metric)
+                let ax = axisScaleCached(for: metric)
                 var rPath = Path()
                 for (i, s) in referenceSamples.enumerated() {
                     let v = value(of: metric, sample: s, baseVol: referenceSamples.first?.volume ?? 0)
@@ -557,7 +587,7 @@ struct LiveCurveChartView: View {
         // Solid measured lines (actual curves)
         let sampleTimes = samples.map { $0.time }
         for metric in visList {
-            let ax = axisScale(for: metric)
+            let ax = axisScaleCached(for: metric)
             var path = Path()
             let rawVals = samples.map { value(of: metric, sample: $0, baseVol: baseVol) }
             let drawVals: [Double]
@@ -585,7 +615,7 @@ struct LiveCurveChartView: View {
             var tags: [EndTag] = []
             for metric in visList {
                 if let last = samples.last {
-                    let ax = axisScale(for: metric)
+                    let ax = axisScaleCached(for: metric)
                     let v = value(of: metric, sample: last, baseVol: baseVol)
                     let y = valueY(v, axis: ax, top: topPad, ph: ph)
                     let txt: String
@@ -640,7 +670,7 @@ struct LiveCurveChartView: View {
             vline.addLine(to: CGPoint(x: cx, y: topPad + ph))
             ctx.stroke(vline, with: .color(Theme.studioInk(scheme).opacity(0.65)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
             for metric in visList {
-                let ax = axisScale(for: metric)
+                let ax = axisScaleCached(for: metric)
                 let v = value(of: metric, sample: snap, baseVol: baseVol)
                 let vy = valueY(v, axis: ax, top: topPad, ph: ph)
                 let r = CGRect(x: cx - 3.5, y: vy - 3.5, width: 7, height: 7)

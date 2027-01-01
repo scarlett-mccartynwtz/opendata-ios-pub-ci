@@ -83,6 +83,7 @@ final class AppModel: ObservableObject {
     // 非闭环路径（首页手动/直接萃取）自动曲线追踪
     private var trackerActive = false
     private var trackerSamples: [BrewSample] = []
+    private var lastLiveCurvePublishAt: Date = .distantPast
     private var trackerStart = Date()
     /// 开萃会话瞬间锁定的本杯用豆 ID 与设定粉量（出杯结算扣豆用，消费后立即清空，避免串到下一杯）
     var brewLockedBeanIDString: String = ""
@@ -1013,7 +1014,8 @@ final class AppModel: ObservableObject {
             }
         }
 
-        bridgeScaleLinkActive = hasBridge || (machine.isConnected && (machine.connectedScaleName?.isEmpty == false))
+        let _newBridgeLink = hasBridge || (machine.isConnected && (machine.connectedScaleName?.isEmpty == false))
+        if bridgeScaleLinkActive != _newBridgeLink { bridgeScaleLinkActive = _newBridgeLink }
         guard (machine.isConnected || machine.isMockMode), machine.isReady || machine.isMockMode else { return }
         let mStatus = machine.runStatus
         let inPumpNow = mStatus == .freeVariable || mStatus == .profile || mStatus == .manual || machine.isFreeModeTransitioning || machine.litaFreeSessionLive || machine.isHostCurveActive
@@ -1252,6 +1254,7 @@ final class AppModel: ObservableObject {
             volStopOffsetMl = 0
             volStopNonPumpSinceS = nil
             scaleZeroPresetAt = .distantPast
+            lastLiveCurvePublishAt = .distantPast
             liveCurveSamples = []
             trackerLastSampleDate = Date()
             trackerNonBrewTicks = 0
@@ -1334,8 +1337,13 @@ final class AppModel: ObservableObject {
                                          pressure: t.pressureBar, flow: sampledFlow, weight: w, volume: vc.compensated, temp: t.brewTempC,
                                          pumpFlow: max(0, machine.estimatedFlowMlS)))
         trackerLastSampleDate = Date()
-        liveCurveSamples = trackerSamples
-        liveTrackerStartDate = trackerStart
+        // 图表实时曲线发布限频到 5Hz（历史数组 trackerSamples 仍全量 10Hz 保留），避免 10Hz 全 App @Published 广播造成滑动卡顿
+        let _nowPub = Date()
+        if _nowPub.timeIntervalSince(lastLiveCurvePublishAt) >= 0.2 {
+            lastLiveCurvePublishAt = _nowPub
+            liveCurveSamples = trackerSamples
+        }
+        if liveTrackerStartDate != trackerStart { liveTrackerStartDate = trackerStart }
         trackerPeakP = max(trackerPeakP, t.pressureBar)
 
         // 手滑到液重自动停萃已上移至 tickAutoStopGuard 独立守护（开关默认开启、触发后不关闭、秤短断不关开关）。
@@ -1403,6 +1411,7 @@ final class AppModel: ObservableObject {
         if !inBrewNow {
             trackerActive = false
             trackerSamples.removeAll()
+            lastLiveCurvePublishAt = .distantPast
             liveCurveSamples = []
             liveTrackerStartDate = nil
             lastTrackerCupWeightG = 0
@@ -1511,20 +1520,34 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             var stopped = false
             var lastErr = ""
-            // LITA 的 stopBrewing 内部已包含落地观察与最多 2 次受控脉冲；外层绝不再做 3 次循环重发（旧循环会以 1.2s 间隔反复 toggle 把刚停的泵重开）。
+            // LITA 的 stopBrewing 内部已包含落地观察与受控脉冲；DATA 的 stopBrewing 内部也有 1.8s 同通道脉冲冷却与同任务合并。
+            // 外层绝不把「被并发停止合并/接管」的 .cancelled 误判为停泵失败（不弹报警、不计失败、不重发），只对真实失败做有限次复核。
             let isLitaReal = self.machine.machineModel.isLita && !self.machine.isMockMode
-            let maxAttempts = isLitaReal ? 1 : 3
-            for attempt in 0..<maxAttempts {
+            let maxRealFailures = isLitaReal ? 1 : 2
+            var realFailures = 0
+            var rounds = 0
+            while realFailures < maxRealFailures && rounds < 6 {
+                rounds += 1
+                if Task.isCancelled { break }
                 do {
                     try await self.machine.stopBrewing()
                     stopped = true
                     break
                 } catch {
+                    if Task.isCancelled { break }
+                    var isCancel = error is CancellationError
+                    if let me = error as? ModbusProtocolError, case .cancelled = me { isCancel = true }
+                    if isCancel {
+                        self.machine.log("自动停泵请求并入进行中的停止（非失败），继续核验停泵结果")
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                        continue
+                    }
+                    realFailures += 1
                     lastErr = error.localizedDescription
-                    AudioServicesPlaySystemSound(1005)
-                    if !isLitaReal {
-                        self.showToast("自动停泵指令未确认（第 \(attempt + 1) 次），正在重试！请准备按机身停止键！")
-                        try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    if !isLitaReal && realFailures < maxRealFailures {
+                        AudioServicesPlaySystemSound(1005)
+                        self.showToast("自动停泵指令未确认（第 \(realFailures) 次），正在复核！若仍出水请按机身停止键！")
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
                     }
                 }
             }

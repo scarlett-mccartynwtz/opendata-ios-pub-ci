@@ -396,6 +396,11 @@ struct ExtractionRunningView: View {
                     if bodyIdleTicks >= BrewSessionSyncPolicy.idleConfirmTicks {
                         let wasInSession = sawRunning || freeSessionLocked || sessionWasFreeHand
                         freeSessionLocked = false
+                        if stopUnconfirmed && !stopping {
+                            // 机身已经回到非运行态：自动撤掉「再点停止」假警报并正常收尾本杯，不让按钮卡在红色假失败态
+                            stopUnconfirmed = false
+                            userStopRequested = false
+                        }
                         if !finished && !stopping && !userStopRequested && !stopUnconfirmed && wasInSession {
                             finishCup(elapsed: elapsed)
                         } else {
@@ -2474,8 +2479,8 @@ struct ExtractionRunningView: View {
     @State private var stopAttemptSeq = 0
 
     private func stopBrewNow() {
-        // 防 UI 假死：仅当上一次点击停止不足 2.5s 时才视为重复防抖；超 2.5s 未完成则立即重新触发停止打断旧任务
-        if stopping, let t0 = lastStopTapAt, Date().timeIntervalSince(t0) < 1.2 {
+        // 轻防抖（0.8s）：model 层已有任务合并与脉冲冷却，用户连续点停止也只会复用/核验，绝不傻等或卡死按钮
+        if stopping, let t0 = lastStopTapAt, Date().timeIntervalSince(t0) < 0.8 {
             return
         }
         lastStopTapAt = Date()
@@ -2492,7 +2497,8 @@ struct ExtractionRunningView: View {
         fhDragValue = nil
         let dur = max(0.5, displayElapsed(now: Date()))
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            // 与 model 层 5.5s 停止预算对齐：提前只提示不翻成假失败；5.8s 后仍未返回才亮「再点停止」入口（仍可正常点）
+            try? await Task.sleep(nanoseconds: 5_800_000_000)
             if stopAttemptSeq == mySeq && stopping {
                 stopping = false
                 userStopRequested = false
@@ -2515,7 +2521,6 @@ struct ExtractionRunningView: View {
                 launchedAt = nil
                 lastFinishedDuration = max(dur, samples.last?.time ?? 0)
                 if !hasPhysicalBrewEvidence {
-                    // 全程未建压未出水（如未确认启动/空跑）：即便手动点停止也标「启动未出水」，绝不显示「已完成 n/n 段」
                     startAbortedNoBrew = true
                     machine.noteSilentNoBrew("手动结束时检测全程未建压未出水（hasPhysicalBrewEvidence=false）")
                     finished = false
@@ -2538,15 +2543,20 @@ struct ExtractionRunningView: View {
                     }
                 }
             } catch {
-                // 被新一轮停止取代或已取消的旧任务静默忽略，绝不覆盖当前新停止任务的 UI 状态
-                if error is CancellationError { return }
-                if case ModbusProtocolError.cancelled = error { return }
                 guard stopAttemptSeq == mySeq else { return }
-                // 停止未确认：清掉 userStopRequested 隐藏锁（让机身监控继续追踪），保留「再点停止」红色入口并立刻可点
+                var isCancel = error is CancellationError
+                if let me = error as? ModbusProtocolError, case .cancelled = me { isCancel = true }
                 stopping = false
                 userStopRequested = false
-                stopUnconfirmed = true
-                model.showToast("停泵未确认：\(error.localizedDescription)")
+                let bodyRunning = BrewSessionSyncPolicy.isBodyRunning(runStatus: machine.runStatus, isHostCurveActive: machine.isHostCurveActive) && !(machine.dataResidualStopLatched && !machine.machineModel.isLita)
+                stopUnconfirmed = bodyRunning || (!machine.dataResidualStopLatched && machine.telemetry.pressureBar >= 5.0)
+                if isCancel {
+                    if stopUnconfirmed {
+                        model.showToast("正在核验停泵状态…如仍在出水可再点红色停止键")
+                    }
+                } else {
+                    model.showToast("停泵未确认：\(error.localizedDescription)")
+                }
             }
         }
     }

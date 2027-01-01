@@ -69,4 +69,46 @@ final class DataBrewStopLogicTests: XCTestCase {
             XCTAssertEqual(obs.record(status: .profile, b0: 0x01, b1: 0, pressureBar: 9.2, volumeDeltaMl: 2.4), .observing)
         }
     }
+
+    func testStopStatusModesIncludeMode2AndPreferWorkingMode() {
+        XCTAssertEqual(DataBrewStopLogic.statusReadModesForStop(preferred: 2), [2, 0, 1])
+        XCTAssertEqual(DataBrewStopLogic.statusReadModesForStop(preferred: 1), [1, 0, 2])
+        XCTAssertEqual(DataBrewStopLogic.statusReadModesForStop(preferred: 0), [0, 1, 2])
+        XCTAssertEqual(DataBrewStopLogic.statusReadModesForStop(preferred: 99), [0, 1, 2])
+    }
+
+    func testPulseCooldownPreventsDoubleToggleRestart() {
+        let t0 = Date()
+        XCTAssertFalse(DataBrewStopLogic.shouldSkipDuplicatePulse(coil: 157, lastCoil: 0, lastPulseAt: nil, now: t0))
+        // 1.8s 内同一停止通道重复触发必须跳过脉冲（防把刚停的机器点着重启）
+        XCTAssertTrue(DataBrewStopLogic.shouldSkipDuplicatePulse(coil: 157, lastCoil: 157, lastPulseAt: t0, now: t0.addingTimeInterval(0.9)))
+        XCTAssertTrue(DataBrewStopLogic.shouldSkipDuplicatePulse(coil: 157, lastCoil: 157, lastPulseAt: t0, now: t0.addingTimeInterval(1.79)))
+        // 超过冷却窗口后允许新一轮核验
+        XCTAssertFalse(DataBrewStopLogic.shouldSkipDuplicatePulse(coil: 157, lastCoil: 157, lastPulseAt: t0, now: t0.addingTimeInterval(2.0)))
+        // 不同通道互不去重
+        XCTAssertFalse(DataBrewStopLogic.shouldSkipDuplicatePulse(coil: 150, lastCoil: 157, lastPulseAt: t0, now: t0.addingTimeInterval(0.5)))
+    }
+
+    func testStopCoalescingCoversWholeStopBudget() {
+        XCTAssertTrue(DataBrewStopLogic.shouldCoalesceActiveStop(activeAgeS: 0.0))
+        XCTAssertTrue(DataBrewStopLogic.shouldCoalesceActiveStop(activeAgeS: 2.3))
+        XCTAssertTrue(DataBrewStopLogic.shouldCoalesceActiveStop(activeAgeS: 5.49))
+        XCTAssertFalse(DataBrewStopLogic.shouldCoalesceActiveStop(activeAgeS: 5.6))
+        XCTAssertFalse(DataBrewStopLogic.shouldCoalesceActiveStop(activeAgeS: nil))
+    }
+
+    func testIdleCoilSnapshotWithActivePumpWaterIsDetected() {
+        // 用户真机截图现场：10.5bar、3.6ml/s 下 200ms 水量增长 ~0.72mL，线圈却报 idle——必须识别为推水并回退 157
+        XCTAssertTrue(DataBrewStopLogic.idleSnapshotConflictsWithPush(pressureBar: 10.5, volumeDeltaMl: 0.72))
+        // 真停泵后残压 8.9bar 但水量不再增长——不算推水（不会向已停机器误发 toggle）
+        XCTAssertFalse(DataBrewStopLogic.idleSnapshotConflictsWithPush(pressureBar: 8.9, volumeDeltaMl: 0.0))
+        // 水量增量缺失时只有强推压（>=8.5bar）才保守判推水
+        XCTAssertFalse(DataBrewStopLogic.idleSnapshotConflictsWithPush(pressureBar: 7.2, volumeDeltaMl: nil))
+        XCTAssertTrue(DataBrewStopLogic.idleSnapshotConflictsWithPush(pressureBar: 10.5, volumeDeltaMl: nil))
+
+        XCTAssertEqual(DataBrewStopLogic.pulseCoil(for: DataBrewStopLogic.resolveIdleNoopPhysicalFallback(pushingWater: true, recentChannelWasFree: true)), 157)
+        XCTAssertEqual(DataBrewStopLogic.pulseCoil(for: DataBrewStopLogic.resolveIdleNoopPhysicalFallback(pushingWater: true, recentChannelWasFree: false, lastPumpCoil: 150)), 150)
+        XCTAssertEqual(DataBrewStopLogic.pulseCoil(for: DataBrewStopLogic.resolveIdleNoopPhysicalFallback(pushingWater: true, recentChannelWasFree: false, lastPumpCoil: 154)), 154)
+        XCTAssertNil(DataBrewStopLogic.pulseCoil(for: DataBrewStopLogic.resolveIdleNoopPhysicalFallback(pushingWater: false, recentChannelWasFree: true)))
+    }
 }

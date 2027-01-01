@@ -109,3 +109,48 @@ public struct DataBrewStopObserver {
         return .observing
     }
 }
+
+
+// MARK: - v0.13.3 停止并发去重、全模式读取与假待机物理核验（纯函数便于单测）
+
+extension DataBrewStopLogic {
+    /// 停止前状态读取候选顺序：优先当前后台轮询已验证可用的 preferred，覆盖全部 3 种模式（0=182+24、1=182+16、2=182+7 与 193+8 分段）。
+    /// 部分固件在 182+24 / 182+16 下超时或漏报 coil 193 自由会话位（B=00），只试 0/1 会导致停止前读状态直接失败、一条停止指令都发不出去。
+    public static func statusReadModesForStop(preferred: Int) -> [Int] {
+        let p = (0...2).contains(preferred) ? preferred : 0
+        var out = [p]
+        for m in [0, 1, 2] where !out.contains(m) { out.append(m) }
+        return out
+    }
+
+    /// 同一停止线圈的点动脉冲冷却去重：自动停与手动停并发、连点时，冷却窗口内只发过一次点动，其余调用只做停机确认（防二次 toggle 重启）。
+    public static func shouldSkipDuplicatePulse(coil: Int, lastCoil: Int, lastPulseAt: Date?, now: Date, cooldownS: TimeInterval = 1.8) -> Bool {
+        guard coil == lastCoil, let at = lastPulseAt else { return false }
+        let dt = now.timeIntervalSince(at)
+        return dt >= 0 && dt < cooldownS
+    }
+
+    /// 是否复用正在执行的停止任务：覆盖单次停止完整预算（5.5s），避免外部重入取消旧任务触发 .cancelled 误判失败与重复点动。
+    public static func shouldCoalesceActiveStop(activeAgeS: TimeInterval?, maxDurationS: TimeInterval = 5.5) -> Bool {
+        guard let age = activeAgeS, age.isFinite, age >= 0 else { return false }
+        return age < maxDurationS
+    }
+
+    /// 线圈快照报 idle 时，用两帧新鲜遥测的水量增量与压力复核机身是否其实在推水。
+    /// 有水量增量时走 isPushingWater（残压 8.9bar 但水量不增返回 false）；水量增量缺失时仅在压力 ≥8.5bar 时保守判推水，避免把停泵残压误判成推水。
+    public static func idleSnapshotConflictsWithPush(pressureBar: Double?, volumeDeltaMl: Double?) -> Bool {
+        if let v = volumeDeltaMl {
+            return isPushingWater(pressureBar: pressureBar, volumeDeltaMl: v)
+        }
+        if let p = pressureBar, p.isFinite { return p >= 8.5 }
+        return false
+    }
+
+    /// 假 idle 回退计划：物理上确实在推水但线圈读成 idle 时，按最近自由会话或上次泵通道选择真实停止通道（157 / 150 / 154）。
+    public static func resolveIdleNoopPhysicalFallback(pushingWater: Bool, recentChannelWasFree: Bool, lastPumpCoil: Int = WDG.coilProfileToggle) -> DataBrewStopPlan {
+        guard pushingWater else { return .idleNoop }
+        if recentChannelWasFree || lastPumpCoil == WDG.coilFreeVarToggle { return .zeroAndPulseFree }
+        if lastPumpCoil == WDG.coilManualToggle { return .pulseManual }
+        return .pulseProfile
+    }
+}

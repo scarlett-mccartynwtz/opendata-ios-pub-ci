@@ -393,6 +393,10 @@ final class MachineManager: ObservableObject {
         var dataStopEpoch: Int = 0
     }
     private var dataStopEpoch: Int = 0
+    private var lastDataStopPulseAt: Date? = nil
+    private var lastDataStopPulseCoil: Int = 0
+    private var lastFreeRunStatusAt: Date = .distantPast
+    private var lastDataPumpCoil: Int = WDG.coilProfileToggle
     private var commandQueue: [PendingCommand] = []
     private var activeCommand: PendingCommand?
     private var activeTimeoutTask: Task<Void, Never>?
@@ -1602,7 +1606,7 @@ final class MachineManager: ObservableObject {
                 }
                 self.pollCounter += 1
                 let scaleQueryDue = now.timeIntervalSince(self.lastScaleStatusQueryAt) >= (self.connectedScaleName == nil ? 2.8 : 9.0)
-                if scaleQueryDue && (self.connectedScaleName == nil || self.integrationFlags & 0x04 != 0) {
+                if self.activeStopTask == nil && scaleQueryDue && (self.connectedScaleName == nil || self.integrationFlags & 0x04 != 0) {
                     self.lastScaleStatusQueryAt = now
                     try? await self.sendControlFrame(FF55Codec.scaleStatusRequest)
                 }
@@ -1621,7 +1625,7 @@ final class MachineManager: ObservableObject {
                 // 对齐 GeeFlow：自由变压 70ms、普通萃取约 120ms、待机 200ms，兼顾曲线密度与指令优先
                 let interval: Double
                 switch self.runStatus {
-                case .freeVariable: interval = 0.08
+                case .freeVariable: interval = 0.12
                 case .profile, .manual: interval = 0.12
                 default: interval = 0.20
                 }
@@ -2150,6 +2154,8 @@ final class MachineManager: ObservableObject {
             try await startLITAFreeVariableWithHandshake(mode: mode, target: target, expectedStopGen: expectedStopGen)
             return
         }
+        lastFreeRunStatusAt = Date()
+        lastDataPumpCoil = WDG.coilFreeVarToggle
         if let g = expectedStopGen, g != stopGeneration {
             throw ModbusProtocolError.cancelled("已请求停止，取消自由模式启动")
         }
@@ -2210,6 +2216,8 @@ final class MachineManager: ObservableObject {
         } else {
             if abs(freeTargetFlow - clamped) > 0.0001 { freeTargetFlow = clamped }
         }
+        // 停止进行中禁止任何非零 1419 实时手滑写入把已归零的目标重新抬起来（含滑杆松手回写、动画或重入）
+        if activeStopTask != nil { pendingLiveFreeTarget = nil; return }
         if usesLITAStageProtocol && !litaFreeSessionLive {
             // LITA 157 握手尚未确认激活：先缓存最新目标到本地（线性跟手不丢手指位置），暂不往未启动机身写非零 1419 干扰握手；
             // 握手确认激活点会读取此处最新值一次性下发。
@@ -2264,7 +2272,7 @@ final class MachineManager: ObservableObject {
             kickManualLimitWorker()
             return
         }
-        guard !liveFreeWorkerRunning, !isFreeModeTransitioning, !isMockMode,
+        guard activeStopTask == nil, !liveFreeWorkerRunning, !isFreeModeTransitioning, !isMockMode,
               isConnected, runStatus == .freeVariable || litaFreeSessionLive else { return }
         liveFreeWorkerRunning = true
         Task { @MainActor [weak self] in
@@ -2273,7 +2281,7 @@ final class MachineManager: ObservableObject {
             while let next = self.pendingLiveFreeTarget {
                 self.pendingLiveFreeTarget = nil
                 let sessionStillFree = self.runStatus == .freeVariable || self.litaFreeSessionLive
-                if self.isFreeModeTransitioning || !sessionStillFree || !self.isConnected { break }
+                if self.activeStopTask != nil || self.isFreeModeTransitioning || !sessionStillFree || !self.isConnected { break }
                 if next.mode == .flow && !self.capabilities.supportsFlowControl { continue }
                 let vals = FreehandLiveLogic.registerValues(mode: next.mode, target: next.target)
                 if vals == self.liveFreeLastSentValues { continue }
@@ -2563,15 +2571,18 @@ final class MachineManager: ObservableObject {
         liveFreeTimerTask = nil
         liveFreeLastSentValues = nil
         litaIdleWatchdog.reset()
-        preemptQueueForUserStop()
-        // 全局停泵互斥：2.2s 内的正常停止复用同一任务防双 toggle；超过 2.2s 未完成的卡死任务直接取消重开，重进页面或再点停止绝不傻等旧任务
+        pendingLiveFreeTarget = nil
+        // 全局停泵互斥：停止窗口（5.5s）内任何自动停/手动停/重入调用直接复用同一个停止任务等待结果——
+        // 绝不 preempt 它的队列、绝不递增 dataStopEpoch 或 cancel 它，杜绝把在途停止打成 .cancelled 后误判失败再补第二枪 toggle。
         if let running = activeStopTask {
-            if Date().timeIntervalSince(activeStopStartedAt) < 2.2 {
+            let age = Date().timeIntervalSince(activeStopStartedAt)
+            if DataBrewStopLogic.shouldCoalesceActiveStop(activeAgeS: age) {
+                log("复用进行中的停止任务（已运行 \(String(format: "%.1f", age))s），共享停机结果不重复发脉冲")
                 return try await running.value
             }
-            log("前一次停止任务超过 2.2s 未完成，已取消旧任务并立即发起新一轮停止")
-            running.cancel()
+            log("上一次停止任务超过 5.5s 仍未收尾，发起新一轮停止核验")
         }
+        preemptQueueForUserStop()
         dataStopEpoch &+= 1
         let myStopEpoch = dataStopEpoch
         cancelStaleDataStopCommands(keepEpoch: myStopEpoch)
@@ -2586,8 +2597,8 @@ final class MachineManager: ObservableObject {
             if self.activeStopToken == token {
                 self.activeStopTask = nil
                 self.activeStopToken = nil
+                clearHostCurvePublishedState()
             }
-            clearHostCurvePublishedState()
         }
         try await t.value
     }
@@ -3300,21 +3311,22 @@ final class MachineManager: ObservableObject {
             let offReq = try ModbusCodec.writeCoil(address: coil, on: false)
 
             func releaseOff() async {
+                // OFF（写 0 释放）幂等、绝不触发 toggle 边沿：放宽超时并允许重试，确保高负载蓝牙下也能把线圈松开
                 do {
-                    _ = try await self.runModbus(offReq, expectedFC: 0x05, timeout: 0.6, allowRetry: false,
+                    _ = try await self.runModbus(offReq, expectedFC: 0x05, timeout: 0.9, allowRetry: true,
                                                  label: "DATA停止释放 \(coil) OFF", priorityFirst: true,
                                                  isPulseStep: true, safetyStop: true, dataStopEpoch: 0)
                 } catch {
                     // OFF 写 0 幂等：立即直写原始 FC05 释放帧并再确认一次，保证机身松开按键
                     self.ble.writeModbus(offReq)
-                    _ = try? await self.runModbus(offReq, expectedFC: 0x05, timeout: 0.6, allowRetry: false,
+                    _ = try? await self.runModbus(offReq, expectedFC: 0x05, timeout: 0.8, allowRetry: true,
                                                   label: "DATA停止补释放 \(coil) OFF", priorityFirst: true,
                                                   isPulseStep: true, safetyStop: true, dataStopEpoch: 0)
                 }
             }
 
             do {
-                _ = try await self.runModbus(onReq, expectedFC: 0x05, timeout: 0.8, allowRetry: false,
+                _ = try await self.runModbus(onReq, expectedFC: 0x05, timeout: 1.0, allowRetry: false,
                                              label: "DATA停止点动 \(coil) ON", priorityFirst: true,
                                              isPulseStep: true, safetyStop: true, dataStopEpoch: expectedEpoch)
             } catch {
@@ -3330,82 +3342,159 @@ final class MachineManager: ObservableObject {
     }
 
     /// DATA-S 停止专用单帧快读状态（只读 mode 0 或 mode 1 单帧，0.32s 短超时不重试、最多 2 次），返回精确 b0/b1 以区分 182/183/186/188 位
+    /// 停止快读机身状态（覆盖 0/1/2 全部三种读取模式，优先当前后台轮询已验证可用的 statusCoilReadMode）。
     private func readDataStopStatusSnapshot() async -> (status: MachineRunStatus, b0: Int, b1: Int)? {
-        if isMockMode { return (runStatus, 0, 0) }
-        let primary = (statusCoilReadMode == 1) ? 1 : 0
-        let modes = [primary, primary == 0 ? 1 : 0]
-        for m in modes {
-            let count = (m == 0) ? WDG.statusCoilCount : 16
-            guard let req = try? ModbusCodec.readCoils(address: WDG.statusCoilBase, count: count) else { continue }
-            do {
-                let resp = try await runModbus(req, expectedFC: 0x01, timeout: 0.32, allowRetry: false,
-                                               label: "DATA停止状态快读", priorityFirst: true, safetyStop: true)
-                let b = try ModbusCodec.coilBytes(resp)
-                guard b.count >= 1 else { continue }
-                let b0 = Int(b[0])
-                let b1 = b.count > 1 ? Int(b[1]) : 0
-                let s = ModbusCodec.parseRunStatusBytes(b0: b0, b1: b1)
-                statusCoilReadMode = m
-                runStatus = s
-                return (s, b0, b1)
-            } catch {
-                continue
+        var lastGood: (status: MachineRunStatus, b0: Int, b1: Int)? = nil
+        for m in DataBrewStopLogic.statusReadModesForStop(preferred: statusCoilReadMode) {
+            if m == 0 {
+                if let req = try? ModbusCodec.readCoils(address: WDG.statusCoilBase, count: WDG.statusCoilCount),
+                   let resp = try? await runModbus(req, expectedFC: 0x01, timeout: 0.35, allowRetry: false, label: "停止快读状态0", priorityFirst: true, safetyStop: true),
+                   let bytes = try? ModbusCodec.coilBytes(resp), !bytes.isEmpty {
+                    let b0 = Int(bytes[0]), b1 = bytes.count > 1 ? Int(bytes[1]) : 0
+                    let parsed = ModbusCodec.parseRunStatusBytes(b0: b0, b1: b1)
+                    if parsed != .idle || b0 != 0 || b1 != 0 { statusCoilReadMode = 0; return (parsed, b0, b1) }
+                    lastGood = (parsed, b0, b1)
+                }
+            } else if m == 1 {
+                if let req = try? ModbusCodec.readCoils(address: WDG.statusCoilBase, count: 16),
+                   let resp = try? await runModbus(req, expectedFC: 0x01, timeout: 0.35, allowRetry: false, label: "停止快读状态1", priorityFirst: true, safetyStop: true),
+                   let bytes = try? ModbusCodec.coilBytes(resp), bytes.count >= 2 {
+                    let b0 = Int(bytes[0]), b1 = Int(bytes[1])
+                    let parsed = ModbusCodec.parseRunStatusBytes(b0: b0, b1: b1)
+                    if parsed != .idle || b0 != 0 || b1 != 0 { statusCoilReadMode = 1; return (parsed, b0, b1) }
+                    lastGood = (parsed, b0, b1)
+                }
+            } else {
+                var m2B0: Int? = nil
+                if let reqA = try? ModbusCodec.readCoils(address: 182, count: 7),
+                   let respA = try? await runModbus(reqA, expectedFC: 0x01, timeout: 0.30, allowRetry: false, label: "停止分段读182+7", priorityFirst: true, safetyStop: true),
+                   let bytesA = try? ModbusCodec.coilBytes(respA), let first = bytesA.first {
+                    m2B0 = Int(first)
+                }
+                var c193On: Bool? = nil
+                if let reqB = try? ModbusCodec.readCoils(address: 193, count: 8),
+                   let respB = try? await runModbus(reqB, expectedFC: 0x01, timeout: 0.30, allowRetry: false, label: "停止分段读193+8", priorityFirst: true, safetyStop: true),
+                   let bytesB = try? ModbusCodec.coilBytes(respB), let firstB = bytesB.first {
+                    c193On = (Int(firstB) & 0x01) != 0
+                }
+                if let b0 = m2B0, let c193 = c193On {
+                    let b1 = c193 ? 0x08 : 0
+                    let parsed = ModbusCodec.parseRunStatusBytes(b0: b0, b1: b1)
+                    if parsed != .idle || b0 != 0 || b1 != 0 { statusCoilReadMode = 2; return (parsed, b0, b1) }
+                    lastGood = (parsed, b0, b1)
+                }
             }
         }
-        return nil
+        return lastGood
     }
 
-    /// DATA-S 专用停止闭环：
-    /// - 单次停止只按一次对应通道的 toggle（绝不自动连按第二次，防状态位延迟/拨杆残留位把机器重新启动）；
-    /// - 判停同时看状态位与物理推水（1411 水量增量 + 1410 压力抗残压）：连续 2 拍 idle 或连续 3 拍未推水即判定停止成功；
-    ///   这覆盖「App 开始萃取 → 拨杆暂停后拨杆程序位残留但水已停」的真机场景，让 App 立刻结束本杯恢复控制；
-    /// - waterFlow(0x40) 绝不发 155 清洁或盲按 toggle，只做短观察并明确提示拨回拨杆；
-    /// - 全程硬时间预算（≤4.8s），epoch 过期立刻退出不再发新帧，UI 永不卡死。
-    private func stopDataBrewingInternal(expectedEpoch: Int) async throws {
-        let overallDeadline = Date().addingTimeInterval(4.8)
-        var snap = await readDataStopStatusSnapshot()
-        if snap == nil { snap = await readDataStopStatusSnapshot() }
-        guard let firstSnap = snap else {
-            log("DATA 停止：连续 2 次快读状态超时，未盲发 toggle 脉冲（防误开泵）")
-            throw ModbusProtocolError.deviceNotReady("停止前未读到机身状态（蓝牙响应慢），未盲目发送按键；请再点一次「停止」")
+    /// 自由 157 停止前确保 reg15==4（DATA-S 自由启动同样写 reg15=4，157 上升沿仅在 reg15=4 时有效；读失败不阻断脉冲）。
+    private func prepareDataReg15ForFreeStop() async {
+        guard let cur = try? await readSingleRegister(WDG.regFreeVarPrepare, timeout: 0.25, allowRetry: false) else { return }
+        if cur != WDG.freeVarPrepareValue {
+            log("DATA 自由停止检测到 reg15=\(cur) != 4，快写 reg15=4 确保 157 停止边沿有效")
+            try? await writeSingle(WDG.regFreeVarPrepare, value: WDG.freeVarPrepareValue, timeout: 0.35, allowRetry: false)
         }
-        var lastVol: Double? = (await readTelemetryFastForStop())?.volumeMl
-        let plan = DataBrewStopLogic.initialPlan(status: firstSnap.status, b0: firstSnap.b0, b1: firstSnap.b1)
+    }
+
+    /// DATA 非 LITA 机型停止闭环：全模式读状态（含 182+7/193+8）→ 1419 清零 + 配对单脉冲（带 1.8s 同通道去重）→ 联合观察线圈与 1411/1410 物理推水。
+    private func stopDataBrewingInternal(expectedEpoch: Int) async throws {
+        if isMockMode {
+            runStatus = .idle
+            mockStopBrew()
+            return
+        }
+        let overallDeadline = Date().addingTimeInterval(5.5)
+        var lastVol: Double? = nil
+        if let t0 = await readTelemetryFastForStop() { lastVol = t0.volumeMl }
+        var snap: (status: MachineRunStatus, b0: Int, b1: Int)? = await readDataStopStatusSnapshot()
+        if snap == nil {
+            snap = await readDataStopStatusSnapshot()
+        }
+
+        var plan: DataBrewStopPlan = .idleNoop
+        var firstSnapStatus: MachineRunStatus = .idle
+        var firstB0: Int = 0
+        if let s = snap {
+            plan = DataBrewStopLogic.initialPlan(status: s.status, b0: s.b0, b1: s.b1)
+            firstSnapStatus = s.status
+            firstB0 = s.b0
+        } else {
+            let ta = await readTelemetryFastForStop()
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            let tb = await readTelemetryFastForStop()
+            var dvT: Double? = nil
+            if let v0 = ta?.volumeMl, let v1 = tb?.volumeMl, v1 >= v0 { dvT = v1 - v0 }
+            let pushing = DataBrewStopLogic.isPushingWater(pressureBar: tb?.pressureBar ?? ta?.pressureBar, volumeDeltaMl: dvT)
+            guard pushing else {
+                throw ModbusProtocolError.deviceNotReady("停止前未读到机身状态（蓝牙响应慢）且遥测未证实推水，未盲目发送按键；若机身在出水请再点「停止」或按机身停止键")
+            }
+            let recentFree = Date().timeIntervalSince(lastFreeRunStatusAt) < 30.0 || runStatus == .freeVariable || lastDataPumpCoil == WDG.coilFreeVarToggle
+            plan = DataBrewStopLogic.resolveIdleNoopPhysicalFallback(pushingWater: true, recentChannelWasFree: recentFree, lastPumpCoil: lastDataPumpCoil)
+            firstSnapStatus = recentFree ? .freeVariable : .profile
+            log("DATA 停止：状态线圈读取超时但遥测确认仍在推水，按配对通道执行 \(plan)")
+        }
 
         if plan == .idleNoop {
-            log("DATA 停止：机身状态已是待机（b0=\(firstSnap.b0)），未发送线圈脉冲（防误启动）")
-            runStatus = .idle
-            liveFreeLastSentValues = nil
-            return
+            let t0 = await readTelemetryFastForStop()
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            let t1 = await readTelemetryFastForStop()
+            var dvIdle: Double? = nil
+            if let v0 = t0?.volumeMl, let v1 = t1?.volumeMl, v1 >= v0 { dvIdle = v1 - v0 }
+            let pBar = t1?.pressureBar ?? t0?.pressureBar
+            let conflict = DataBrewStopLogic.idleSnapshotConflictsWithPush(pressureBar: pBar, volumeDeltaMl: dvIdle)
+            let recentFree = Date().timeIntervalSince(lastFreeRunStatusAt) < 30.0 || runStatus == .freeVariable || lastDataPumpCoil == WDG.coilFreeVarToggle
+            let fallback = DataBrewStopLogic.resolveIdleNoopPhysicalFallback(pushingWater: conflict, recentChannelWasFree: recentFree, lastPumpCoil: lastDataPumpCoil)
+            if fallback != .idleNoop {
+                log("DATA 停止：线圈报待机但物理推水核验仍在出水（ΔV=\(String(format: "%.2f", dvIdle ?? -1))mL，压力=\(String(format: "%.1f", pBar ?? 0))bar），按配对通道执行 \(fallback)")
+                plan = fallback
+                firstSnapStatus = recentFree ? .freeVariable : .profile
+            } else {
+                log("DATA 停止：机身状态待机且物理推水核验通过（未推水，b0=\(firstB0)），未发送线圈脉冲")
+                runStatus = .idle
+                dataResidualStopLatched = true
+                liveFreeLastSentValues = nil
+                return
+            }
         }
 
         var observer = DataBrewStopObserver()
+        var skippedPulse = false
 
         if plan != .waterFlowNoToggle {
             guard expectedEpoch == dataStopEpoch else { throw ModbusProtocolError.cancelled("已并入新一轮停止") }
-            if plan == .zeroAndPulseFree {
-                if let zeroReq = try? ModbusCodec.writeRegisters(address: WDG.regFreeVarTargetBase, values: [0, 0]) {
-                    _ = try? await runModbus(zeroReq, expectedFC: 0x10, timeout: 0.4, allowRetry: false,
-                                             label: "DATA停止1419归零", priorityFirst: true, safetyStop: true)
+            let coil = DataBrewStopLogic.pulseCoil(for: plan) ?? WDG.coilFreeVarToggle
+            let skipPulse = DataBrewStopLogic.shouldSkipDuplicatePulse(
+                coil: coil, lastCoil: lastDataStopPulseCoil, lastPulseAt: lastDataStopPulseAt, now: Date())
+            if skipPulse {
+                skippedPulse = true
+                log("DATA 停止：\(coil) 在 1.8s 内刚发过停止点动，本次不重复 toggle（防误重启），直接进入物理停机确认")
+            } else {
+                lastDataStopPulseAt = Date()
+                lastDataStopPulseCoil = coil
+                if plan == .zeroAndPulseFree {
+                    liveFreeLastSentValues = [0, 0]
+                    if let zeroReq = try? ModbusCodec.writeRegisters(address: WDG.regFreeVarTargetBase, values: [0, 0]) {
+                        _ = try? await runModbus(zeroReq, expectedFC: 0x10, timeout: 0.45, allowRetry: false,
+                                                 label: "DATA停止1419归零", priorityFirst: true, safetyStop: true, dataStopEpoch: expectedEpoch)
+                    }
+                    await prepareDataReg15ForFreeStop()
                 }
-                liveFreeLastSentValues = [0, 0]
-            }
-            if let coil = DataBrewStopLogic.pulseCoil(for: plan) {
                 do {
                     _ = try await pulseDataStopCoil(coil, expectedEpoch: expectedEpoch)
-                    log("DATA 停止：已向通道状态（\(firstSnap.status.label)，b0=0x\(String(firstSnap.b0, radix: 16))）发送一次 \(coil) 停止点动并确认释放")
+                    log("DATA 停止：已向通道状态（\(firstSnapStatus.label)，b0=0x\(String(firstB0, radix: 16))）发送一次 \(coil) 停止点动并确认释放")
                 } catch {
-                    if expectedEpoch != dataStopEpoch { throw ModbusProtocolError.cancelled("已并入新一轮停止") }
                     log("DATA 停止：\(coil) 点动通信异常（\(error.localizedDescription)），转入物理状态观察")
                 }
             }
         } else {
-            log("DATA 停止：机身处于水流输出状态（b0=0x\(String(firstSnap.b0, radix: 16))），不发 155 清洁或盲 toggle，转物理出水观察")
+            log("DATA 停止：机身处于水流输出状态（b0=0x\(String(firstB0, radix: 16))），不发 155 清洁或盲 toggle，转物理出水观察")
         }
 
-        let observeDeadline = min(overallDeadline, Date().addingTimeInterval(plan == .waterFlowNoToggle ? 1.3 : 2.5))
+        let observeBudget: TimeInterval = plan == .waterFlowNoToggle ? 1.4 : (skippedPulse ? 3.4 : 3.2)
+        let observeDeadline = min(overallDeadline, Date().addingTimeInterval(observeBudget))
+        var unreadTicks = 0
         while Date() < observeDeadline {
-            guard expectedEpoch == dataStopEpoch else { throw ModbusProtocolError.cancelled("已并入新一轮停止") }
             let sSnap = await readDataStopStatusSnapshot()
             let t = await readTelemetryFastForStop()
             var dv: Double? = nil
@@ -3416,9 +3505,17 @@ final class MachineManager: ObservableObject {
                 }
                 lastVol = vol
             }
+            if sSnap == nil && t == nil {
+                unreadTicks += 1
+                if unreadTicks >= 8 {
+                    throw ModbusProtocolError.deviceNotReady("停止后蓝牙连续无响应，无法确认停泵结果；请立即观察机身，若仍在出水按机身停止键！")
+                }
+            } else {
+                unreadTicks = 0
+            }
             if sSnap != nil || t != nil {
-                let stToRecord = sSnap?.status ?? MachineRunStatus.profile
-                let b0ToRecord = sSnap?.b0 ?? 0x01
+                let stToRecord = sSnap?.status ?? (firstSnapStatus == .idle ? MachineRunStatus.profile : firstSnapStatus)
+                let b0ToRecord = sSnap?.b0 ?? firstB0
                 let b1ToRecord = sSnap?.b1 ?? 0
                 let verdict = observer.record(status: stToRecord, b0: b0ToRecord, b1: b1ToRecord,
                                               pressureBar: t?.pressureBar, volumeDeltaMl: dv)
@@ -3429,19 +3526,19 @@ final class MachineManager: ObservableObject {
                     return
                 }
                 if verdict == .physicallyStopped {
-                    log("DATA 停止确认：物理出水已停（连续 \(observer.noPushTicks) 拍水量无增长/无推压），拨杆残留程序位不补 toggle 防重启，安全结束本次停止")
+                    log("DATA 停止确认：物理出水已停（连续 \(observer.noPushTicks) 拍水量无增长/无推压），不补 toggle 防重启，安全结束本次停止")
                     liveFreeLastSentValues = nil
                     dataResidualStopLatched = true
                     return
                 }
             }
-            try? await Task.sleep(nanoseconds: 240_000_000)
+            try? await Task.sleep(nanoseconds: 220_000_000)
         }
 
         if plan == .waterFlowNoToggle {
             throw ModbusProtocolError.deviceNotReady("机身仍在水流输出状态，请将机身拨杆拨回零位（或按机身水键关闭水流）后结束")
         }
-        throw ModbusProtocolError.deviceNotReady("已发送一次停止按键，为避免误重启未自动连按；若机身仍在出水，请再点一次「停止」或将拨杆拨回零位")
+        throw ModbusProtocolError.deviceNotReady("已发一次停止指令仍未确认停泵（未盲目连按防误重启）；若机身仍在出水，请再点一次「再点停止」或直接按机身停止键")
     }
 
     // MARK: - LITA 手动定压计时监督与自由模式 reg15 恢复
@@ -3861,6 +3958,7 @@ final class MachineManager: ObservableObject {
 
     private func startProfileBrewImpl(_ profile: BrewProfile) async throws {
         cancelLITAManualTimerSupervision()
+        if !usesLITAStageProtocol { lastDataPumpCoil = WDG.coilProfileToggle }
         if !isMockMode, !config.brewBoilerEnabled {
             throw ModbusProtocolError.deviceNotReady("冲泡锅炉未开启，已阻止开泵冷萃；请先开启冲泡锅炉并等待水温达标")
         }
@@ -4329,6 +4427,9 @@ final class MachineManager: ObservableObject {
     /// 走普通 FIFO 队列（不抢 priorityFirst 插队饿死后台遥测）、0.65s 超时 + 底层自动重试 2 次，消除单帧超时堆积导致的通信看门狗误停泵。
     private func writeBoundedFreeTarget(mode: StagePriority, target: Double, label: String) async throws -> [Int] {
         let vals = FreehandLiveLogic.registerValues(mode: mode, target: target)
+        if activeStopTask != nil, vals.contains(where: { $0 != 0 }) {
+            throw ModbusProtocolError.cancelled("停止进行中，拒绝非零自由目标写入")
+        }
         if isMockMode {
             if mode == .pressure { freeTargetPressure = target } else { freeTargetFlow = target }
             mockActiveProfile = BrewProfile(name: "自由", brewTempC: config.brewTempTarget, finishKind: .volume, finishValue: 9999,
@@ -4347,7 +4448,7 @@ final class MachineManager: ObservableObject {
     // MARK: 手滑限幅（压力优先时限流量、流量优先时限压力）
 
     func kickManualLimitWorker() {
-        guard freeLimitEnabled, activeHostProfile == nil, runStatus == .freeVariable, !isFreeModeTransitioning else { return }
+        guard activeStopTask == nil, freeLimitEnabled, activeHostProfile == nil, runStatus == .freeVariable, !isFreeModeTransitioning else { return }
         pendingLiveFreeTarget = nil
         if let t = manualLimitTask, !t.isCancelled, manualLimitController.mode == freeSessionMode { return }
         manualLimitTask?.cancel()
