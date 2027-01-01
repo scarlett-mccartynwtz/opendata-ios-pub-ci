@@ -64,5 +64,7 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>用于拍照识别豆袋/豆卡上的豆名、烘焙度、处理法与风味信息，自动生成萃取方案。</string>
 </dict>
 </plist>

@@ -283,9 +283,13 @@ public enum AITransportCodec {
                 raw.append(["role": "assistant", "content": blocks])
                 continue
             }
-            // user or unknown role -> user
-            let text = plainText(from: m["content"])
-            raw.append(["role": "user", "content": text.isEmpty ? " " : text])
+            // user or unknown role -> user（纯文本保持字符串原格式；多模态 image_url 转 Anthropic base64 image 块）
+            if let s = m["content"] as? String {
+                raw.append(["role": "user", "content": s.isEmpty ? " " : s])
+            } else {
+                let userBlocks = anthropicUserBlocks(from: m["content"])
+                raw.append(["role": "user", "content": userBlocks])
+            }
         }
 
         // Merge consecutive messages with identical roles so Anthropic role-alternation invariant always holds.

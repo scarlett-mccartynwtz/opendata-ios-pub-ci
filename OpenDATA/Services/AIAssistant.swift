@@ -1,6 +1,7 @@
 // System policy & prompt templates adapted verbatim/adapted from OpenHOYI
 // AiChatPolicy.kt, AiPromptTemplates.kt, res/values/ai_chat.xml (GPL-2.0).
 import Foundation
+import UIKit
 import OpenDATACore
 
 struct AIChatEntry: Identifiable, Codable {
@@ -12,9 +13,19 @@ struct AIChatEntry: Identifiable, Codable {
     var proposals: [InboxProposal] = []
     var completionShotID: String? = nil
     var createdAt: Date = Date()
+    /// 拍照识豆消息的小缩略图（仅用于聊天气泡展示，绝不重复回传大图给后续轮次模型）。
+    var imageThumbBase64: String? = nil
+    /// 本次拍照识别出的豆子草稿（确认后由用户打开原生豆子表单保存）。
+    var beanDraft: BeanBatch? = nil
+    /// 根据识别豆子生成的专属萃取方案曲线（确认后由用户打开原生编辑器保存或直接进工作台手动启动）。
+    var planProfile: BrewProfile? = nil
+    var planMeta: String? = nil
+    var planGrindAdvice: String? = nil
 
     init(id: UUID = UUID(), role: String, text: String, toolEvents: [String] = [], curveCards: [BrewProfile] = [],
-         proposals: [InboxProposal] = [], completionShotID: String? = nil, createdAt: Date = Date()) {
+         proposals: [InboxProposal] = [], completionShotID: String? = nil, createdAt: Date = Date(),
+         imageThumbBase64: String? = nil, beanDraft: BeanBatch? = nil, planProfile: BrewProfile? = nil,
+         planMeta: String? = nil, planGrindAdvice: String? = nil) {
         self.id = id
         self.role = role
         self.text = text
@@ -23,9 +34,17 @@ struct AIChatEntry: Identifiable, Codable {
         self.proposals = proposals
         self.completionShotID = completionShotID
         self.createdAt = createdAt
+        self.imageThumbBase64 = imageThumbBase64
+        self.beanDraft = beanDraft
+        self.planProfile = planProfile
+        self.planMeta = planMeta
+        self.planGrindAdvice = planGrindAdvice
     }
 
-    enum CodingKeys: String, CodingKey { case id, role, text, toolEvents, curveCards, proposals, completionShotID, createdAt }
+    enum CodingKeys: String, CodingKey {
+        case id, role, text, toolEvents, curveCards, proposals, completionShotID, createdAt
+        case imageThumbBase64, beanDraft, planProfile, planMeta, planGrindAdvice
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -37,6 +56,11 @@ struct AIChatEntry: Identifiable, Codable {
         proposals = try c.decodeIfPresent([InboxProposal].self, forKey: .proposals) ?? []
         completionShotID = try c.decodeIfPresent(String.self, forKey: .completionShotID)
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        imageThumbBase64 = try c.decodeIfPresent(String.self, forKey: .imageThumbBase64)
+        beanDraft = try c.decodeIfPresent(BeanBatch.self, forKey: .beanDraft)
+        planProfile = try c.decodeIfPresent(BrewProfile.self, forKey: .planProfile)
+        planMeta = try c.decodeIfPresent(String.self, forKey: .planMeta)
+        planGrindAdvice = try c.decodeIfPresent(String.self, forKey: .planGrindAdvice)
     }
 
     /// OpenHOYI AiChatLine.wireText pattern: visible text stays clean, model receives exact evidence selector.
@@ -44,8 +68,26 @@ struct AIChatEntry: Identifiable, Codable {
         if let sid = completionShotID {
             return "\(text)\n\nExtraction record for this cup: shotId=\(sid). Use extraction_samples with this exact shotId, not the latest shot. If the record is unavailable, say so instead of using another shot."
         }
+        if let bean = beanDraft {
+            let p = planProfile
+            let curveDesc = p.map { "已生成专属萃取方案「\($0.name)」（\($0.brewTempC)°C，目标 \(Int($0.finishValue))\($0.finishKind == .weight ? "g液重" : "mL泵水")，\($0.stages.count)段）" } ?? "尚未生成曲线"
+            return "\(text)\n\n[拍照识豆上下文：豆名「\(bean.name)」，烘焙度 \(bean.roastLevel)，处理法 \(bean.process)，产区 \(bean.origin)，风味 \(bean.flavorNotes)，建议粉量 \(Int(bean.doseGrams))g；\(curveDesc)。以上是待用户确认的草稿，未经用户在原生表单保存不会自动入库或下发机器。后续用户想微调口感请基于这些真实参数讨论。]"
+        }
+        if imageThumbBase64 != nil && role == "user" {
+            return "\(text)\n[本条用户消息当时附带了一张豆袋照片，具体识别字段与方案见紧随其后的回复，请勿凭空猜测图中未确认的细节。]"
+        }
         return text
     }
+}
+
+struct VisionEndpointConfigResolved: Equatable {
+    var apiKey: String
+    var baseURL: String
+    var model: String
+    var protocolKind: String
+    var providerID: String
+    var providerLabel: String
+    var followsChat: Bool
 }
 
 struct AIPromptTemplate: Identifiable {
@@ -388,6 +430,174 @@ final class AIAssistant: ObservableObject {
             ]
         }
         return String(data: (try? JSONSerialization.data(withJSONObject: arr)) ?? Data(), encoding: .utf8) ?? "[]"
+    }
+
+    // MARK: - 拍照识别豆子 + 自动生成萃取方案
+
+    /// 解析当前生效的识图端点（识图模型 Key 可独立按服务商存放；同一网关地址自动复用当前对话 Key）。
+    func resolvedVisionEndpoint(app: AppModel) -> VisionEndpointConfigResolved {
+        let settings = app.settings
+        let pid = settings.aiVisionProviderID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !pid.isEmpty, AIProviderCatalog.isValidProviderID(pid) {
+            let preset = AIProviderCatalog.preset(for: pid)
+            let ep = settings.aiEndpoints[pid] ?? AIEndpointConfig.fromPreset(preset)
+            let trimmedBase = ep.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let base = trimmedBase.isEmpty ? preset.baseURL : trimmedBase
+            let overrideModel = settings.aiVisionModelOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+            let recommended = BeanVisionPolicy.defaultVisionModel(forProviderID: pid)
+            let model = !overrideModel.isEmpty ? overrideModel : (!recommended.isEmpty ? recommended : ep.model)
+            var key = getAPIKey(for: pid)
+            if key.isEmpty && base == settings.aiBaseURL { key = getAPIKey() }
+            return VisionEndpointConfigResolved(apiKey: key, baseURL: base, model: model,
+                                                protocolKind: ep.protocolKind, providerID: pid,
+                                                providerLabel: preset.shortTitle, followsChat: false)
+        }
+        let overrideModel = settings.aiVisionModelOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VisionEndpointConfigResolved(
+            apiKey: getAPIKey(), baseURL: settings.aiBaseURL,
+            model: overrideModel.isEmpty ? settings.aiModel : overrideModel,
+            protocolKind: settings.aiProtocolKind, providerID: settings.aiProviderID,
+            providerLabel: settings.aiProviderShortTitle, followsChat: true
+        )
+    }
+
+    private static func scaledImage(_ img: UIImage, maxSide: CGFloat) -> UIImage {
+        let w = max(1, img.size.width), h = max(1, img.size.height)
+        let longest = max(w, h)
+        let ratio = longest > maxSide ? (maxSide / longest) : 1.0
+        let target = CGSize(width: max(1, (w * ratio).rounded()), height: max(1, (h * ratio).rounded()))
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: target, format: format)
+        return renderer.image { _ in
+            UIColor.white.setFill()
+            UIRectFill(CGRect(origin: .zero, size: target))
+            img.draw(in: CGRect(origin: .zero, size: target))
+        }
+    }
+
+    private func prepareJPEGs(from rawData: Data) -> (uploadJPEG: Data, thumbBase64: String)? {
+        guard let raw = UIImage(data: rawData) else { return nil }
+        let up = Self.scaledImage(raw, maxSide: CGFloat(BeanVisionPolicy.maxImageDimension))
+        var jpeg = up.jpegData(compressionQuality: BeanVisionPolicy.jpegQuality) ?? Data()
+        if jpeg.count > 2_200_000 { jpeg = up.jpegData(compressionQuality: 0.64) ?? jpeg }
+        guard !jpeg.isEmpty else { return nil }
+        let thumb = Self.scaledImage(raw, maxSide: 180)
+        let thumbB64 = thumb.jpegData(compressionQuality: 0.6)?.base64EncodedString() ?? ""
+        return (jpeg, thumbB64)
+    }
+
+    func recognizeBeanAndGeneratePlan(imageData: Data, extraNote: String = "") async {
+        guard let app, !isSending else { return }
+        guard let prepared = prepareJPEGs(from: imageData) else {
+            append(AIChatEntry(role: "assistant", text: "这张照片读取失败或格式不支持，请换一张 JPG/PNG 照片重试。"))
+            return
+        }
+
+        let note = extraNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let userTitle = note.isEmpty ? "📷 拍照识别豆子并生成萃取方案" : "📷 拍照识豆 · \(note)"
+        append(AIChatEntry(role: "user", text: userTitle, imageThumbBase64: prepared.thumbBase64))
+
+        let vision = resolvedVisionEndpoint(app: app)
+        guard !vision.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !vision.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            append(AIChatEntry(role: "assistant",
+                               text: "还没有为拍照识豆配置视觉模型或 API Key。\n\n当前识图来源：\(vision.providerLabel)。请到「设置 → AI 助手（DATA.AI）→ 拍照识豆模型」选择一个支持图片的视觉服务商（如豆包、通义千问、智谱、OpenAI、Claude 等），填好它的 Key 后再拍一次。若只是对话模型为 DeepSeek，不影响拍照，只要给识图单独配一个视觉模型即可。"))
+            return
+        }
+
+        isSending = true
+        statusNote = "① 正在识别豆袋信息（\(vision.providerLabel)）…"
+        defer { isSending = false; statusNote = "" }
+
+        let base64String = prepared.uploadJPEG.base64EncodedString()
+        let dataURL = "data:image/jpeg;base64,\(base64String)"
+        let visionRaw: String
+        do {
+            visionRaw = try await OpenAICompatibleClient.chat(
+                apiKey: vision.apiKey, baseURL: vision.baseURL, model: vision.model, protocolKind: vision.protocolKind,
+                initialMessages: [
+                    ["role": "system", "content": BeanVisionPolicy.recognizeSystemPrompt],
+                    ["role": "user", "content": AITransportCodec.openAIUserContent(text: BeanVisionPolicy.recognizeUserPrompt(extraNote: note), imageDataURL: dataURL)]
+                ],
+                tools: nil, jsonMode: true, timeout: 70
+            )
+        } catch {
+            append(AIChatEntry(role: "assistant", text: BeanVisionPolicy.friendlyVisionError(error.localizedDescription, currentModel: vision.model)))
+            return
+        }
+
+        guard let bean = BeanVisionPolicy.parseRecognizedBean(from: visionRaw) else {
+            append(AIChatEntry(role: "assistant",
+                               text: "这张照片里没有读到足够清晰的咖啡豆信息（没有认出豆袋/豆卡，或豆名被遮挡反光）。\n\n建议：把豆袋平放在桌上，镜头正对印有「豆名、烘焙度、处理法、风味描述」的那一面，距离 15–25cm 避免反光后重拍；也可以切到光线均匀的地方再试。"))
+            return
+        }
+
+        statusNote = "② 已识别「\(bean.name)」，正在设计专属萃取方案…"
+        let built = await buildCurveForRecognizedBean(bean: bean, extraNote: note, app: app)
+        let profile = built.profile
+
+        var bean = bean
+        if let g = built.grindAdvice, !g.isEmpty { bean.grindAdvice = g }
+        let batch = bean.toBeanBatch()
+
+        let finishUnit = profile.finishKind == .weight ? "g 液重" : "mL 泵水量"
+        let originPart = bean.origin.isEmpty ? "" : " · \(bean.origin)"
+        let procPart = bean.process.isEmpty ? "" : " · \(bean.process)"
+        let summary = """
+        已识别：「\(bean.name)」（\(bean.roastLevel)\(procPart)\(originPart)），风味：\(bean.flavorNotes)。
+        已按这颗豆生成专属萃取方案「\(profile.name)」：\(profile.brewTempC)°C · 目标 \(Int(profile.finishValue)) \(finishUnit) · \(profile.stages.count) 段。
+
+        你可以点下方「用它冲」直接进萃取工作台确认后手动开泵（不自动保存、不自动开泵），或先「豆子入库」「编辑器改存」。
+        """
+        append(AIChatEntry(role: "assistant", text: summary, beanDraft: batch, planProfile: profile,
+                           planMeta: built.meta, planGrindAdvice: bean.grindAdvice))
+    }
+
+    private func buildCurveForRecognizedBean(bean: RecognizedBeanInfo, extraNote: String,
+                                             app: AppModel) async -> (profile: BrewProfile, meta: String, grindAdvice: String?) {
+        let maxP = min(10.5, app.settings.maxAutoPressure)
+        let maxF = ProfileCompiler.defaultMaxFlowMlS
+        let isSingle = app.machine.machineModel.isSinglePump
+        let chatKey = getAPIKey().trimmingCharacters(in: .whitespacesAndNewlines)
+        var lastIssue = ""
+
+        if !chatKey.isEmpty, !app.settings.aiModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            do {
+                let sys = BeanVisionPolicy.curveSystemPrompt(machineDisplayName: app.machine.machineModel.displayName,
+                                                             isSinglePump: isSingle, maxPressure: maxP)
+                let usr = BeanVisionPolicy.curveUserPrompt(bean: bean, extraNote: extraNote, doseG: bean.doseGrams)
+                let raw = try await OpenAICompatibleClient.chat(
+                    apiKey: chatKey, baseURL: app.settings.aiBaseURL, model: app.settings.aiModel,
+                    protocolKind: app.settings.aiProtocolKind,
+                    initialMessages: [["role": "system", "content": sys], ["role": "user", "content": usr]],
+                    tools: nil, jsonMode: true, timeout: 50
+                )
+                if let draft = BeanVisionPolicy.parseCurveDraft(from: raw, fallbackName: "\(String(bean.name.prefix(10))) 专属", maxPressure: maxP) {
+                    let clean = ProfileSanitizer.sanitize(draft.profile, maxPressure: maxP, maxFlow: maxF).profile
+                    let errs = ProfileCompiler.validationErrors(clean, maxPressure: maxP, maxFlow: maxF)
+                    let blocker = app.machine.capabilities.profileBlocker(clean)
+                    if errs.isEmpty && blocker == nil {
+                        let meta = draft.reason.isEmpty ? (draft.profile.notes.isEmpty ? "AI 已按这颗豆的烘焙度、处理法与风味特点定制参数。" : draft.profile.notes) : draft.reason
+                        return (clean, meta, draft.grindAdvice.isEmpty ? bean.grindAdvice : draft.grindAdvice)
+                    }
+                    lastIssue = (errs.first ?? blocker ?? "校验未过")
+                } else {
+                    lastIssue = "AI 返回未包含可解析的曲线阶段"
+                }
+            } catch {
+                lastIssue = error.localizedDescription
+            }
+        } else {
+            lastIssue = "未配置对话模型 Key"
+        }
+
+        // 本地确定性烘焙算法兜底（同样走机型清洗与校验，单泵强制全压力段）
+        var fb = BeanVisionPolicy.localFallbackCurve(bean: bean, isSinglePump: isSingle, maxPressure: maxP, preferVolume: false)
+        let cleanFb = ProfileSanitizer.sanitize(fb, maxPressure: maxP, maxFlow: maxF).profile
+        fb = cleanFb
+        let fbMeta = fb.notes + "\n（AI 曲线暂未通过校验或未完成：\(String(lastIssue.prefix(60)))；已自动用本地烘焙算法按这颗豆生成可用方案。）"
+        return (fb, fbMeta, bean.grindAdvice)
     }
 
 }

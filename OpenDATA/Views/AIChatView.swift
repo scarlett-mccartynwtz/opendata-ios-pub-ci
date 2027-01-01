@@ -16,6 +16,7 @@ struct AIChatView: View {
     @State private var showOverwriteAlert = false
     @State private var showClearConfirm = false
     @State private var localInboxOpen = false
+    @State private var showBeanPhotoSheet = false
 
     private var accent: OHThemeKey { OHThemeKey.fromStored(model.settings.accentName) }
 
@@ -98,12 +99,26 @@ struct AIChatView: View {
                 NavigationStack { ProposalInboxView() }
                     .environmentObject(model)
             }
+            .sheet(isPresented: $showBeanPhotoSheet) {
+                BeanPhotoSheet(model: model, ai: ai)
+            }
         }
     }
 
     private var templateStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
+                Button { showBeanPhotoSheet = true } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "camera.fill").font(.caption2)
+                        Text("拍豆出方案").font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, 11).padding(.vertical, 7)
+                    .background(Theme.studioPrimary(scheme))
+                    .foregroundColor(Theme.studioOnPrimary(scheme))
+                    .clipShape(Capsule())
+                }.buttonStyle(.plain)
+                .accessibilityIdentifier("beanPhotoStripButton")
                 ForEach(OHAIPolicy.templates) { t in
                     Button { applyTemplate(t) } label: {
                         Text(t.label)
@@ -171,6 +186,28 @@ struct AIChatView: View {
                 Text("可以帮你查看 \(model.machine.machineModel.displayName) 实时状态与 A–D 预设、推荐曲线库中的曲线、复盘某一杯的采样曲线，或生成曲线、豆子入库、口味复盘草稿。\n\n重要边界：我不会替你保存曲线、修改豆仓或启动咖啡机。提案卡只会打开预填好的原生编辑器，由你亲自点保存确认。")
                     .font(.footnote).foregroundColor(Theme.studioMuted(scheme)).lineSpacing(4)
 
+                Button { showBeanPhotoSheet = true } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            Circle().fill(Theme.studioPrimary(scheme)).frame(width: 44, height: 44)
+                            Image(systemName: "camera.fill").font(.title3).foregroundColor(Theme.studioOnPrimary(scheme))
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("拍照识别豆子，自动出萃取方案")
+                                .font(.subheadline.weight(.semibold)).foregroundColor(Theme.studioInk(scheme))
+                            Text("对准豆袋拍一张，免手输读豆名、烘焙度与风味，自动生成专属曲线")
+                                .font(.caption).foregroundColor(Theme.studioMuted(scheme)).multilineTextAlignment(.leading)
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right").font(.caption).foregroundColor(Theme.studioMuted(scheme))
+                    }
+                    .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.studioCard(scheme))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.studioBorder(scheme), lineWidth: 1))
+                }.buttonStyle(.plain)
+                .accessibilityIdentifier("beanPhotoWelcomeButton")
+
                 Text("试试这些入口：")
                     .font(.subheadline.weight(.semibold)).foregroundColor(Theme.studioInk(scheme))
                 ForEach(OHAIPolicy.templates) { t in
@@ -197,6 +234,16 @@ struct AIChatView: View {
     private var inputBar: some View {
         VStack(spacing: 6) {
             HStack(spacing: 8) {
+                Button { showBeanPhotoSheet = true } label: {
+                    Image(systemName: "camera")
+                        .font(.system(size: 18))
+                        .foregroundColor(Theme.studioInk(scheme))
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+                .disabled(ai.isSending)
+                .accessibilityLabel("拍照识别豆子")
+                .accessibilityIdentifier("beanPhotoInputButton")
                 PromptTextField(placeholder: "和 DATA.AI 说说豆子、口感或想调的效果…",
                                 text: $input, pendingCursor: $pendingCursor,
                                 isDark: scheme == .dark, onSubmit: sendCurrent)
@@ -264,7 +311,14 @@ private struct MessageBubble: View {
         if entry.role == "user" {
             HStack {
                 Spacer(minLength: 40)
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let b64 = entry.imageThumbBase64, let data = Data(base64Encoded: b64), let ui = UIImage(data: data) {
+                        Image(uiImage: ui)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: 170, maxHeight: 170)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
                     if let sid = entry.completionShotID {
                         Text("关联记录：\(String(sid.prefix(8)))").font(.caption2).foregroundStyle(.white.opacity(0.85))
                     }
@@ -280,6 +334,9 @@ private struct MessageBubble: View {
                 }
                 ForEach(entry.curveCards) { p in CurveChatCard(profile: p) }
                 ForEach(entry.proposals) { prop in ProposalChatCard(proposal: prop) }
+                if entry.beanDraft != nil || entry.planProfile != nil {
+                    BeanPlanChatCard(entry: entry, model: model)
+                }
             }
             .padding(12).frame(maxWidth: .infinity, alignment: .leading)
             .background(Theme.studioCard(scheme)).clipShape(RoundedRectangle(cornerRadius: 16))

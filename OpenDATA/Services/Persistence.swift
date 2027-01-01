@@ -202,6 +202,10 @@ struct AppSettings: Codable {
     var deepseekModel: String = "deepseek-chat"
     var aiProviderID: String = "deepseek"
     var aiEndpoints: [String: AIEndpointConfig] = [:]
+    /// 拍照识豆专用服务商 ID：空字符串表示跟随当前对话服务商。
+    var aiVisionProviderID: String = ""
+    /// 拍照识豆模型名覆盖：空字符串表示自动用识图服务商的默认视觉模型（跟随对话时则用当前对话模型）。
+    var aiVisionModelOverride: String = ""
     var autoReviewAfterShot: Bool = false
     var mcpPort: Int = 18765
     var strictReadback: Bool = true
@@ -295,6 +299,7 @@ struct AppSettings: Codable {
     enum CodingKeys: String, CodingKey {
         case isMockMode, autoReconnect, lastPeripheralID, weightSource, profileFormatOverride
         case accentName, appearanceMode, deepseekBaseURL, deepseekModel, aiProviderID, aiEndpoints, autoReviewAfterShot
+        case aiVisionProviderID, aiVisionModelOverride
         case mcpPort, strictReadback, maxAutoPressure, brewTempTolerance, preDripCompensation
         case volumeCeilingMl, defaultAutonomyRaw, beanInput, favorites, autoWeightLeadEnabled, weightAdvanceG
         case volumeAutoStopEnabled, volumeAutoStopTargetMl
@@ -328,6 +333,9 @@ struct AppSettings: Codable {
             loadedAIEndpoints["deepseek"] = AIEndpointConfig(baseURL: deepseekBaseURL, model: deepseekModel, protocolKind: "openai")
         }
         aiEndpoints = loadedAIEndpoints
+        let rawVisionPID = (try c.decodeIfPresent(String.self, forKey: .aiVisionProviderID) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        aiVisionProviderID = rawVisionPID.isEmpty || AIProviderCatalog.isValidProviderID(rawVisionPID) ? rawVisionPID : ""
+        aiVisionModelOverride = try c.decodeIfPresent(String.self, forKey: .aiVisionModelOverride) ?? ""
         autoReviewAfterShot = try c.decodeIfPresent(Bool.self, forKey: .autoReviewAfterShot) ?? d.autoReviewAfterShot
         mcpPort = try c.decodeIfPresent(Int.self, forKey: .mcpPort) ?? d.mcpPort
         strictReadback = try c.decodeIfPresent(Bool.self, forKey: .strictReadback) ?? d.strictReadback
