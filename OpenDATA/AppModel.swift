@@ -831,7 +831,7 @@ final class AppModel: ObservableObject {
         guard !keys.contains(dedupKey) else { return }
 
         let isPourOverShot = BrewSafetyPolicy.shouldRouteToPourOverSEQ(shot.profileSnapshot)
-        let hasScale = shot.flowIsScaleMeasured || shot.measuredYieldG > 0
+        let hasScale = (shot.flowIsScaleMeasured == true) || shot.measuredYieldG > 0
         guard BeanBrewLinkage.shouldDeductForBrew(
             profileName: shot.profileName, durationS: shot.durationS, peakPressureBar: shot.peakPressure,
             netYieldG: shot.measuredYieldG, hasScaleSignal: hasScale, isPourOver: isPourOverShot, isMock: shot.isMock
