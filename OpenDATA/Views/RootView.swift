@@ -216,11 +216,7 @@ struct RootView: View {
             model.curveImportInitialText = ""
             model.curveImportSourceLabel = ""
             if model.curveDetailToOpenID != nil {
-                if destination == .home {
-                    if homeViewMode != "curves" { destination = .curves }
-                } else if destination != .curves {
-                    destination = .curves
-                }
+                destination = .curves
             }
         }) {
             CurveImportSheet().environmentObject(model)
