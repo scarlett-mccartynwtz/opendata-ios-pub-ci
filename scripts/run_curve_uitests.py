@@ -73,18 +73,41 @@ def main():
         "CODE_SIGNING_REQUIRED=NO",
         "-derivedDataPath", "build/DuoSimDD",
         "-only-testing:OpenDATAUITests/CurveLibraryTapUITests",
+        "-test-timeouts-enabled", "YES",
+        "-default-test-execution-time-allowance", "60",
         "-resultBundlePath", "build/CurveUITest.xcresult",
         "test",
     ]
-    log("Running: " + " ".join(cmd))
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    with LOG_PATH.open("a", encoding="utf-8") as f:
-        for line in proc.stdout:
-            f.write(line)
-            if "UITEST_" in line or "Test Case" in line or "Test Suite" in line or "error:" in line:
-                print(line.rstrip(), flush=True)
-    rc = proc.wait(timeout=1800)
-    log(f"xcodebuild test exit code: {rc}")
+    log("Running: " + "CMD_SEP".join(cmd))
+    import threading, time
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    def _reader(stream, lf):
+        try:
+            for line in stream:
+                lf.write(line)
+                lf.flush()
+                if "UITEST_" in line or "Test Case" in line or "Test Suite" in line or "error:" in line or "timed out" in line.lower():
+                    print(line.rstrip(), flush=True)
+        except Exception as ex:
+            print("reader exc:", ex, flush=True)
+        finally:
+            lf.close()
+    th = threading.Thread(target=_reader, args=(proc.stdout, LOG_PATH.open("a", encoding="utf-8")), daemon=True)
+    th.start()
+    killed = False
+    try:
+        rc = proc.wait(timeout=540)
+    except subprocess.TimeoutExpired:
+        killed = True
+        log("WATCHDOG_TIMEOUT_KILL: xcodebuild exceeded 540s, killing now")
+        proc.kill()
+        try:
+            proc.wait(timeout=15)
+        except Exception:
+            pass
+        rc = -9
+    th.join(timeout=10)
+    log(f"xcodebuild test exit code: {rc} killed_by_watchdog={killed}")
 
     raw_dir = Path("build/curve_uitest_raw_shots")
     if raw_dir.exists():
