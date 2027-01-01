@@ -109,12 +109,26 @@ struct CurvesView: View {
     @State private var customOnly = false
     @State private var showManageDialog = false
     @State private var showSortDialog = false
-    @State private var showImportPicker = false
+    @State private var curveNavPath = NavigationPath()
     @State private var showOrderEditor = false
     @State private var showPourOverSEQ = false
     @State private var machineReadResult: BrewProfile? = nil
     @State private var isReadingMachineSlot = false
     @State private var listWidth: CGFloat = 0
+
+    private func openPendingImportedCurveIfNeeded() {
+        guard let id = model.curveDetailToOpenID else { return }
+        guard model.allProfiles.contains(where: { $0.id == id }) else {
+            model.curveDetailToOpenID = nil
+            return
+        }
+        model.curveDetailToOpenID = nil
+        filter = .all
+        customOnly = false
+        searchText = ""
+        if !curveNavPath.isEmpty { curveNavPath.removeLast(curveNavPath.count) }
+        curveNavPath.append(id)
+    }
 
     private var filteredProfiles: [BrewProfile] {
         var list = SinglePumpVisibilityPolicy.visibleProfiles(model.allProfiles, supportsFlowControl: model.machine.capabilities.supportsFlowControl).filter { filter.matches($0) }
@@ -153,7 +167,7 @@ struct CurvesView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $curveNavPath) {
             let rows = filteredProfiles
             let usageCounts = model.profileUsageCountMap()
             VStack(spacing: 0) {
@@ -216,7 +230,9 @@ struct CurvesView: View {
             .confirmationDialog("曲线库管理", isPresented: $showManageDialog, titleVisibility: .visible) {
                 Button("新建本地曲线") { openNewProfile() }
                 Button("调整我的曲线顺序（自定义排序）") { showOrderEditor = true }
-                Button("导入曲线 JSON") { showImportPicker = true }
+                    Button("导入曲线 JSON（选文件 / 粘贴）") {
+                        model.presentCurveImport(text: "", sourceLabel: "曲线库导入")
+                    }
                 Button("手冲 SEQ 编排与 xBloom 导入") { showPourOverSEQ = true }
                 Button(isReadingMachineSlot ? "正在读取机身曲线…" : "从机身工作槽读取曲线（2048）") { readFromMachineSlot(isBinding: false) }
                 Button("从机身绑定槽读取曲线（2560）") { readFromMachineSlot(isBinding: true) }
@@ -232,16 +248,8 @@ struct CurvesView: View {
                 Button(customOnly ? "✓ 仅看我的曲线（点按取消）" : "仅看我的曲线") { customOnly.toggle() }
                 Button("取消", role: .cancel) {}
             }
-            .fileImporter(isPresented: $showImportPicker, allowedContentTypes: [.json]) { result in
-                if case .success(let url) = result {
-                    let access = url.startAccessingSecurityScopedResource()
-                    defer { if access { url.stopAccessingSecurityScopedResource() } }
-                    if let data = try? Data(contentsOf: url) {
-                        model.importProfileData(data)
-                        model.showToast("已处理曲线导入文件")
-                    }
-                }
-            }
+            .onAppear { openPendingImportedCurveIfNeeded() }
+            .onChange(of: model.curveDetailToOpenID) { _ in openPendingImportedCurveIfNeeded() }
             .alert("从机身读取到曲线", isPresented: Binding(get: { machineReadResult != nil }, set: { if !$0 { machineReadResult = nil } })) {
                 Button("取消", role: .cancel) { machineReadResult = nil }
                 Button("导入到我的曲线库") {

@@ -29,6 +29,11 @@ final class AppModel: ObservableObject {
     @Published var userProfiles: [BrewProfile] {
         didSet { LocalStore.save(userProfiles, file: "user_profiles.json") }
     }
+    // 曲线 JSON 导入会话（统一确认弹窗，外部文件打开与曲线库共用）
+    @Published var curveImportSheetPresented = false
+    @Published var curveImportInitialText: String = ""
+    @Published var curveImportSourceLabel: String = ""
+    @Published var curveDetailToOpenID: UUID? = nil
     @Published var shots: [ShotRecord] {
         didSet { LocalStore.saveAsync(shots, file: "shots.json") }
     }
@@ -481,16 +486,61 @@ final class AppModel: ObservableObject {
     }
 
     func importProfileData(_ data: Data) {
-        do {
-            var p = try ProfileShareCodec.decode(data)
-            if allProfiles.contains(where: { $0.id == p.id }) { p.id = UUID() }
-            let issues = ProfileCompiler.validationErrors(p)
-            guard issues.isEmpty else { showToast("导入曲线参数有误：\(issues.first ?? "")"); return }
-            p.isAI = false
-            saveUserProfile(p, select: true)
-        } catch {
-            showToast("无法识别 JSON 曲线：\(error.localizedDescription)")
+        let pv = CurveImportParser.preview(from: data)
+        guard let first = pv.candidates.first else {
+            let reason = pv.parseError ?? pv.rejected.first?.reason ?? "未识别到有效曲线"
+            showToast("无法识别 JSON 曲线：\(reason)")
+            return
         }
+        _ = confirmImportCurves([first.profile])
+    }
+
+    /// 打开统一导入确认面板（预填文本与来源）
+    func presentCurveImport(text: String, sourceLabel: String) {
+        curveImportInitialText = text
+        curveImportSourceLabel = sourceLabel
+        curveImportSheetPresented = true
+    }
+
+    /// 处理外部「用其他应用打开」.json 文件 URL
+    func handleOpenedCurveFileURL(_ url: URL) {
+        guard url.isFileURL else {
+            showToast("暂不支持非本地文件链接导入曲线")
+            return
+        }
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let data = try Data(contentsOf: url)
+            let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+            presentCurveImport(text: text, sourceLabel: url.lastPathComponent)
+        } catch {
+            showToast("读取曲线文件失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// 批量确认导入曲线：分配新 UUID 防覆盖现有曲线/预设，插到用户曲线最前，一次持久化，不改动当前选中冲煮曲线
+    @discardableResult
+    func confirmImportCurves(_ drafts: [BrewProfile]) -> [BrewProfile] {
+        guard !drafts.isEmpty else { return [] }
+        var existingIDs = Set(allProfiles.map { $0.id })
+        var now = Date()
+        var saved: [BrewProfile] = []
+        for draft in drafts {
+            var p = draft
+            while existingIDs.contains(p.id) {
+                p.id = UUID()
+            }
+            existingIDs.insert(p.id)
+            now = now.addingTimeInterval(0.001)
+            p.updatedAt = now
+            saved.append(p)
+        }
+        userProfiles = saved + userProfiles
+        if let last = saved.last {
+            recordEvent("curve.imported", "\(saved.count) curves, last: \(last.name)")
+        }
+        return saved
     }
 
     private var profileShareURLCache: [UUID: (url: URL, updatedAt: Date)] = [:]

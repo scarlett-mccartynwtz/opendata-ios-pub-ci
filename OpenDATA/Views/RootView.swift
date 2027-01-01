@@ -212,6 +212,22 @@ struct RootView: View {
         .sheet(isPresented: $model.isQuickConnectPresented) { MachineConnectSheet() }
         .sheet(isPresented: $model.isMaintenancePresented) { MaintenanceView() }
         .sheet(isPresented: $model.isManualControlPresented) { ManualControlSheet() }
+        .sheet(isPresented: $model.curveImportSheetPresented, onDismiss: {
+            model.curveImportInitialText = ""
+            model.curveImportSourceLabel = ""
+            if model.curveDetailToOpenID != nil {
+                if destination == .home {
+                    if homeViewMode != "curves" { destination = .curves }
+                } else if destination != .curves {
+                    destination = .curves
+                }
+            }
+        }) {
+            CurveImportSheet().environmentObject(model)
+        }
+        .onOpenURL { url in
+            model.handleOpenedCurveFileURL(url)
+        }
         .sheet(item: $model.pourOverLaunchProfile) { launch in NavigationStack { PourOverSEQView(initialProfile: launch) }.environmentObject(model) }
         .fullScreenCover(isPresented: $showOnboarding) {
             OnboardingView {

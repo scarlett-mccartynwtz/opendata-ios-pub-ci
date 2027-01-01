@@ -6,6 +6,22 @@
 	<string>zh_CN</string>
 	<key>CFBundleDisplayName</key>
 	<string>温豆季联合版</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>OpenDATA Brew Curve JSON</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.json</string>
+				<string>public.text</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -27,6 +43,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
@@ -40,6 +58,8 @@
 	<array>
 		<string>_openmcp._tcp.</string>
 	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>用于拍照识别豆袋/豆卡上的豆名、烘焙度、处理法与风味信息，自动生成萃取方案。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>仅在您主动开启 Open MCP 时，允许局域网内的 Claude、Cursor 等 AI 客户端读取机器状态并提交待确认曲线。</string>
 	<key>UIBackgroundModes</key>
@@ -64,7 +84,5 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
-	<key>NSCameraUsageDescription</key>
-	<string>用于拍照识别豆袋/豆卡上的豆名、烘焙度、处理法与风味信息，自动生成萃取方案。</string>
 </dict>
 </plist>
