@@ -77,6 +77,9 @@ final class AppModel: ObservableObject {
     private var trackerActive = false
     private var trackerSamples: [BrewSample] = []
     private var trackerStart = Date()
+    /// 开萃会话瞬间锁定的本杯用豆 ID 与设定粉量（出杯结算扣豆用，消费后立即清空，避免串到下一杯）
+    var brewLockedBeanIDString: String = ""
+    var brewLockedDoseG: Double = 0
     private var trackerIdleTicks = 0
     private var trackerBaselineWeight = 0.0
     private var trackerProfile: BrewProfile?
@@ -804,39 +807,62 @@ final class AppModel: ObservableObject {
             lastCompletedUnratedShotID = shot.id
         }
 
-        let resolutionBeforeShot = DefaultBeanPolicy.resolve(activeID: settings.activeBeanIDString, defaultID: settings.defaultBeanIDString,
-                                                             skipDefaultNextShot: settings.skipDefaultBeanNextShot,
-                                                             validIDs: Set(beanBatches.map { $0.id.uuidString }))
+        let skipDefaultBeforeReset = settings.skipDefaultBeanNextShot
         // 一次性跳过状态在完成一杯真实冲煮后恢复默认豆（幽灵记录不计）
         if settings.skipDefaultBeanNextShot { settings.skipDefaultBeanNextShot = false }
-        guard BrewConsumptionLogic.shouldDeduct(shot: shot) else { return }
+        // 取出开萃时锁定的本杯豆与粉量并立即清空（即使后续判定不扣也绝不把锁留给下一杯）
+        let lockedBeanID = brewLockedBeanIDString
+        let lockedDose = brewLockedDoseG
+        brewLockedBeanIDString = ""
+        brewLockedDoseG = 0
+
+        guard settings.autoDeductBeanAfterBrew else { return }
+        let targetRes = BeanBrewLinkage.resolveTargetBean(
+            lockedBeanID: lockedBeanID,
+            activeBeanID: settings.activeBeanIDString,
+            defaultBeanID: settings.defaultBeanIDString,
+            skipDefault: skipDefaultBeforeReset,
+            shotBeanName: shot.beanName,
+            beans: beanBatches.map { (id: $0.id.uuidString, name: $0.name) }
+        )
+        guard let res = targetRes else { return }
         let dedupKey = shot.id.uuidString
         var keys = UserDefaults.standard.stringArray(forKey: "opendata.autoConsumedShotIDs") ?? []
         guard !keys.contains(dedupKey) else { return }
+
+        let isPourOverShot = BrewSafetyPolicy.shouldRouteToPourOverSEQ(shot.profileSnapshot)
+        let hasScale = shot.flowIsScaleMeasured || shot.measuredYieldG > 0
+        guard BeanBrewLinkage.shouldDeductForBrew(
+            profileName: shot.profileName, durationS: shot.durationS, peakPressureBar: shot.peakPressure,
+            netYieldG: shot.measuredYieldG, hasScaleSignal: hasScale, isPourOver: isPourOverShot, isMock: shot.isMock
+        ) else { return }
+
+        guard let idx = beanBatches.firstIndex(where: { $0.id.uuidString == res.beanID }) else { return }
+        let bean = beanBatches[idx]
+        let primaryDose = isPourOverShot ? shot.doseG : (lockedDose > 0 ? lockedDose : shot.doseG)
+        let (targetG, actualG) = BeanBrewLinkage.resolveDeductGrams(
+            brewDoseG: primaryDose, shotDoseG: shot.doseG, beanDoseG: bean.doseGrams, remainingGrams: bean.remainingGrams
+        )
+        guard actualG > 0 else { return }
+
         keys.insert(dedupKey, at: 0)
         if keys.count > 300 { keys = Array(keys.prefix(300)) }
         UserDefaults.standard.set(keys, forKey: "opendata.autoConsumedShotIDs")
 
-        var target: BeanBatch? = nil
-        if let pb = preparedBean, (shot.beanName.isEmpty || pb.name == shot.beanName) {
-            target = pb
-        } else if !shot.beanName.isEmpty {
-            target = beanBatches.first(where: { $0.name == shot.beanName })
-        }
-        guard let bean = target, let idx = beanBatches.firstIndex(where: { $0.id == bean.id }) else { return }
-
-        let grams = BrewConsumptionLogic.doseToDeduct(shot: shot)
-        let updated = beanBatches[idx].consuming(grams)
+        let updated = bean.consuming(actualG)
         beanBatches[idx] = updated
-        let src: LedgerSource = resolutionBeforeShot.fromDefault ? .defaultBean : .manualBean
-        beanLedger.insert(BeanLedgerEntry(batchId: updated.id, batchName: updated.name, kind: "CONSUME",
-                                          deltaGrams: -grams, note: "出杯自动扣豆（\(shot.profileName) · \(src.label)）",
-                                          source: src.rawValue), at: 0)
+        let clearedNote = targetG > actualG + 0.05 ? "，余量不足扣至清零" : ""
+        beanLedger.insert(BeanLedgerEntry(
+            batchId: updated.id, batchName: updated.name, kind: "CONSUME",
+            deltaGrams: -actualG,
+            note: "出杯自动扣豆（本杯粉量 \(String(format: "%.1f", targetG))g\(clearedNote) · \(res.label)）",
+            source: res.source.rawValue
+        ), at: 0)
         if beanLedger.count > 300 { beanLedger = Array(beanLedger.prefix(300)) }
         LocalStore.save(beanBatches, file: "beans.json")
         LocalStore.save(beanLedger, file: "bean_ledger.json")
-        recordEvent("bean.auto_consumed", "\(updated.name) -\(Int(grams.rounded()))g（自动扣豆）")
-        showToast("自动扣豆 \(Int(grams.rounded()))g · \(updated.name) 余 \(Int(updated.remainingGrams))g")
+        recordEvent("bean.auto_consumed", "\(updated.name) -\(String(format: "%.1f", actualG))g（自动扣豆）")
+        showToast("已自动扣豆 -\(String(format: "%.1f", actualG))g · \(updated.name)（余 \(Int(updated.remainingGrams))g）")
     }
 
     func applyBeanSelectionIntelligence(_ b: BeanBatch) {
@@ -1137,6 +1163,16 @@ final class AppModel: ObservableObject {
             trackerActive = true
             trackerSamples.removeAll()
             trackerStart = Date()
+            // 开萃瞬间锁定本杯用豆与设定粉量：哪怕萃取中途切换豆子/曲线，结算也只扣这一杯实际用的豆与粉量
+            let lockRes = DefaultBeanPolicy.resolve(
+                activeID: settings.activeBeanIDString,
+                defaultID: settings.defaultBeanIDString,
+                skipDefaultNextShot: settings.skipDefaultBeanNextShot,
+                validIDs: Set(beanBatches.map { $0.id.uuidString })
+            )
+            brewLockedBeanIDString = lockRes.beanID
+            let lockedBeanForDose = beanBatches.first(where: { $0.id.uuidString == lockRes.beanID })
+            brewLockedDoseG = settings.preparedDoseG >= 3 ? settings.preparedDoseG : (lockedBeanForDose?.doseGrams ?? 18)
             liveTrackerStartDate = trackerStart
             trackerForceFreshStart = false
             lastTrackerCupWeightG = 0

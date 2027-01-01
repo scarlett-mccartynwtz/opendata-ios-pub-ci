@@ -600,4 +600,73 @@ final class AIAssistant: ObservableObject {
         return (fb, fbMeta, bean.grindAdvice)
     }
 
+    // MARK: - 豆仓专用：纯识豆回填表单（不写聊天流） & 按库存豆直接生成意式方案（不写聊天流）
+
+    /// 只做第 1 步视觉识豆，返回豆档案供「豆子入库 / 编辑」表单回填；绝不写入 AI 对话消息列表。
+    func recognizeBeanInfoOnly(from imageData: Data, extraNote: String = "") async throws -> RecognizedBeanInfo {
+        guard let app = app else {
+            throw NSError(domain: "BeanVision", code: -1, userInfo: [NSLocalizedDescriptionKey: "App 状态尚未就绪，请稍后重试。"])
+        }
+        guard let prepared = prepareJPEGs(from: imageData) else {
+            throw NSError(domain: "BeanVision", code: 2, userInfo: [NSLocalizedDescriptionKey: "这张照片读取失败或格式不支持，请换一张 JPG/PNG 照片重试。"])
+        }
+        let vision = resolvedVisionEndpoint(app: app)
+        guard !vision.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !vision.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw NSError(domain: "BeanVision", code: 3, userInfo: [NSLocalizedDescriptionKey: "还没有为拍照识豆配置视觉模型或 API Key。请到「设置 → AI 助手（DATA.AI）→ 拍照识豆模型」选择支持图片的视觉服务商（如豆包、通义千问、智谱、OpenAI、Claude）并填好 Key；若对话模型是纯文本模型如 DeepSeek，单独配一个识图模型即可。"])
+        }
+        let dataURL = "data:image/jpeg;base64,\(prepared.uploadJPEG.base64EncodedString())"
+        let note = extraNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visionRaw: String
+        do {
+            visionRaw = try await OpenAICompatibleClient.chat(
+                apiKey: vision.apiKey, baseURL: vision.baseURL, model: vision.model, protocolKind: vision.protocolKind,
+                initialMessages: [
+                    ["role": "system", "content": BeanVisionPolicy.recognizeSystemPrompt],
+                    ["role": "user", "content": AITransportCodec.openAIUserContent(text: BeanVisionPolicy.recognizeUserPrompt(extraNote: note), imageDataURL: dataURL)]
+                ],
+                tools: nil, jsonMode: true, timeout: 70
+            )
+        } catch {
+            throw NSError(domain: "BeanVision", code: 4, userInfo: [NSLocalizedDescriptionKey: BeanVisionPolicy.friendlyVisionError(error.localizedDescription, currentModel: vision.model)])
+        }
+        guard let bean = BeanVisionPolicy.parseRecognizedBean(from: visionRaw) else {
+            throw NSError(domain: "BeanVision", code: 5, userInfo: [NSLocalizedDescriptionKey: "这张照片里没有读到足够清晰的咖啡豆信息（没有认出豆袋/豆卡，或豆名被遮挡反光）。建议把豆袋放平、镜头正对印有「豆名、烘焙度、处理法」的一面，距离 15–25cm 避免反光后重拍。"])
+        }
+        return bean
+    }
+
+    /// 根据豆仓中的一颗豆子（已入库或表单草稿）直接生成意式萃取方案：优先当前对话模型设计，失败自动本地烘焙算法兜底。
+    /// 不写聊天流，结果交由豆仓方案弹窗展示，由用户确认后保存/绑定默认曲线/用它冲。
+    func generateEspressoPlanForBean(_ bean: BeanBatch, extraNote: String = "") async -> (profile: BrewProfile, meta: String, grindAdvice: String?) {
+        let ratio: Double
+        if bean.roastLevel.contains("深烘") { ratio = 1.65 }
+        else if bean.roastLevel.contains("中深") { ratio = 1.75 }
+        else if bean.roastLevel.contains("中浅") || bean.roastLevel.contains("浅中") { ratio = 2.0 }
+        else if bean.roastLevel.contains("浅烘") { ratio = 2.1 }
+        else { ratio = 1.9 }
+        let dose = bean.doseGrams >= 5 ? bean.doseGrams : 18
+        let targetYield = min(max((dose * ratio).rounded(), 20), 60)
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd"
+        let roastISO = bean.roastDate.map { df.string(from: $0) } ?? ""
+        let info = RecognizedBeanInfo(
+            isCoffeeBean: true, name: bean.name, roaster: bean.roaster, origin: bean.origin,
+            process: bean.process, variety: bean.variety, roastLevel: bean.roastLevel,
+            roastDateISO: roastISO, remainingGrams: bean.remainingGrams, doseGrams: dose,
+            restTargetDays: bean.restTargetDays, flavorNotes: bean.flavorNotes, brewStyle: "意式",
+            targetYieldG: targetYield, grindAdvice: bean.grindNote, confidence: 1.0
+        )
+        guard let app = app else {
+            let fb = BeanVisionPolicy.localFallbackCurve(bean: info, isSinglePump: false, maxPressure: 10.5, preferVolume: false, doseG: dose)
+            return (fb, fb.notes, bean.grindNote)
+        }
+        var metaNote = extraNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !metaNote.isEmpty {
+            metaNote = "补充要求：\(metaNote)"
+        }
+        return await buildCurveForRecognizedBean(bean: info, extraNote: metaNote, app: app)
+    }
+
 }

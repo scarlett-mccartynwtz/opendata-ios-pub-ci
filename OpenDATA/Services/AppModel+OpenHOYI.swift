@@ -129,6 +129,49 @@ extension AppModel {
         if let b, applyCurveSelection { applyBeanSelectionIntelligence(b) }
     }
 
+    /// 从豆仓直接「用它冲」：绑定本杯用豆与设定粉量，智能带出该豆默认曲线或适配烘焙度的意式曲线，进入萃取确认页（不自动开泵）。
+    func brewWithBean(_ b: BeanBatch) {
+        let usable: (BrewProfile) -> Bool = { p in
+            !BrewSafetyPolicy.shouldRouteToPourOverSEQ(p) && self.machine.capabilities.profileBlocker(p) == nil
+        }
+        var curve: BrewProfile? = nil
+        if let cidStr = b.defaultCurveIdString, let cid = UUID(uuidString: cidStr),
+           let bound = allProfiles.first(where: { $0.id == cid }), usable(bound) {
+            curve = bound
+        } else {
+            let rl = b.roastLevel
+            let kw = rl.contains("深") ? "深" : (rl.contains("浅") ? "浅" : "中")
+            curve = allProfiles.first(where: { usable($0) && ($0.roastTag.contains(kw) || $0.name.contains(kw)) })
+                ?? allProfiles.first(where: { usable($0) && !rl.isEmpty && $0.roastTag.contains(rl) })
+                ?? (usable(selectedProfile) ? selectedProfile : nil)
+                ?? allProfiles.first(where: { usable($0) })
+        }
+        settings.activeBeanIDString = b.id.uuidString
+        settings.preparedDoseG = b.doseGrams
+        settings.beanInput.doseG = b.doseGrams
+        settings.beanInput.beanName = b.name
+        if settings.skipDefaultBeanNextShot { settings.skipDefaultBeanNextShot = false }
+        openExtraction(profile: curve ?? selectedProfile)
+        showToast("用「\(b.name)」冲 · 粉量 \(String(format: "%.1f", b.doseGrams))g，出杯自动扣豆")
+    }
+
+    /// 把一条方案曲线保存到曲线库（避免重复 ID 覆盖）并绑定为指定豆子的默认曲线；若豆子尚未入库则先入库。返回保存后的豆子与曲线。
+    @discardableResult
+    func saveAndBindBeanPlanCurve(draftBean: BeanBatch, curve: BrewProfile) -> (bean: BeanBatch, profile: BrewProfile) {
+        var toSave = curve
+        if allProfiles.contains(where: { $0.id == toSave.id }) {
+            toSave.id = UUID()
+        }
+        toSave.name = toSave.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "\(draftBean.name) 意式" : toSave.name
+        saveUserProfile(toSave, select: true)
+        var bean = draftBean
+        bean.name = bean.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        bean.doseGrams = min(max(bean.doseGrams, 8), 30)
+        bean.defaultCurveIdString = toSave.id.uuidString
+        saveBeanBatch(bean)
+        return (bean, toSave)
+    }
+
     /// Consume one prepared dose from inventory (called after a brew is logged or explicitly by user).
     func consumePreparedDoseIfNeeded() {
         guard let bean = preparedBean else { return }

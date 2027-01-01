@@ -333,6 +333,15 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Toggle("萃取后自动扣减当前豆余量", isOn: $model.settings.autoDeductBeanAfterBrew)
+                        .tint(Theme.accent(model.settings.accentName))
+                } header: {
+                    Label("豆子库存联动", systemImage: "scalemass")
+                } footer: {
+                    Text("使用指定豆或默认豆萃取时，出杯后按开萃锁定的本杯粉量自动扣除对应豆子余量（手动提前停杯也扣；冲洗/清洁/演示/空放不扣）。可在「豆子库存」页查看实时开关与台账来源。")
+                }
+
+                Section {
                     // 1. 选择服务商（2 列网格一屏看全，绿点表示已保存 Key）
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
@@ -613,7 +622,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本").font(.subheadline)
                         Spacer()
-                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.12.12") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "80")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
+                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.12.13") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "81")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
                     }
                     Text("本 App 基于 OpenHOYI（GPL-2.0-only）的界面、图标、表盘、提示词与工具/权限架构移植并适配温豆季 DATA-S，非 OpenHOYI 或温豆季官方出品。协议实现参考公开开源社区资料，尚未经你的真机全面回归，请先使用演示模式和小粉量测试。")
                         .font(.caption2).foregroundStyle(Theme.muted)

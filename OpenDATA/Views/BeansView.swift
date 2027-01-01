@@ -6,6 +6,10 @@ struct BeansView: View {
     @State private var showAdd = false
     @State private var ledgerBatch: BeanBatch? = nil
     @State private var detailBatchID: UUID? = nil
+    @State private var planBatch: BeanBatch? = nil
+    @State private var quickPhotoSource: PhotoPickerSource? = nil
+    @State private var quickPhotoLoading = false
+    @State private var quickPhotoError = ""
 
     private var accent: OHThemeKey { OHThemeKey.fromStored(model.settings.accentName) }
 
@@ -16,22 +20,35 @@ struct BeansView: View {
     var body: some View {
         NavigationStack {
             List {
-                if model.preparedBean != nil {
+                if let pb = model.preparedBean {
                     Section {
                         HStack {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("本杯正在使用").font(.caption.bold()).foregroundStyle(accent.accent)
-                                Text("\(model.preparedBean?.name ?? "") · 粉量 \(Int(model.settings.preparedDoseG))g").font(.subheadline.bold())
+                                Text("\(pb.name) · 粉量 \(Int(model.settings.preparedDoseG))g").font(.subheadline.bold())
+                                Text("开萃后按此粉量自动扣减 \(pb.name)").font(.caption2).foregroundStyle(Theme.muted)
                             }
                             Spacer()
-                            VStack(alignment: .trailing, spacing: 4) {
-                                Button("取消准备") { model.prepareBean(nil) }.font(.caption)
-                                if model.settings.skipDefaultBeanNextShot {
-                                    Text("已跳过下一杯默认豆").font(.caption2).foregroundStyle(.orange)
-                                }
+                            VStack(alignment: .trailing, spacing: 6) {
+                                Button("用它冲 ›") { model.brewWithBean(pb) }
+                                    .font(.caption.bold()).buttonStyle(.borderedProminent).tint(accent.accent)
+                                Button("取消准备") { model.prepareBean(nil) }.font(.caption2).foregroundStyle(Theme.muted)
                             }
                         }
+                        if model.settings.skipDefaultBeanNextShot {
+                            Text("已跳过下一杯默认豆（出杯后自动恢复）").font(.caption2).foregroundStyle(.orange)
+                        }
                     }
+                }
+
+                Section {
+                    Toggle(isOn: $model.settings.autoDeductBeanAfterBrew) {
+                        Label("萃取后自动扣减当前豆余量", systemImage: "scalemass")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .tint(accent.accent)
+                } footer: {
+                    Text("开启后：使用指定豆或默认豆萃取，按开萃时锁定的本杯粉量自动扣除对应批次余量（手动提前停杯也会扣；冲洗/清洁/演示/空放水不扣）。台账按实际扣量记账，同批重名豆也不会扣错。")
                 }
 
                 if !model.settings.defaultBeanIDString.isEmpty {
@@ -50,17 +67,46 @@ struct BeansView: View {
                 }
 
                 Section {
+                    // 快捷拍照入库：拍完自动识别并弹出已填好的「豆子入库」表单供确认保存
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Button {
+                                quickPhotoSource = .camera
+                            } label: {
+                                Label("拍豆袋入库新豆", systemImage: "camera.fill").font(.caption.bold())
+                                    .frame(maxWidth: .infinity).padding(.vertical, 4)
+                            }
+                            .buttonStyle(.borderedProminent).tint(accent.accent)
+                            .disabled(quickPhotoLoading || !UIImagePickerController.isSourceTypeAvailable(.camera))
+
+                            Button {
+                                quickPhotoSource = .library
+                            } label: {
+                                Label("相册识豆", systemImage: "photo.on.rectangle").font(.caption.bold())
+                            }
+                            .buttonStyle(.bordered).tint(accent.accent)
+                            .disabled(quickPhotoLoading)
+                        }
+                        if quickPhotoLoading {
+                            HStack(spacing: 6) {
+                                ProgressView().scaleEffect(0.85)
+                                Text("正在识别豆袋并预填表单…").font(.caption2).foregroundStyle(Theme.muted)
+                            }
+                        }
+                        if !quickPhotoError.isEmpty {
+                            Text(quickPhotoError).font(.caption2).foregroundStyle(.orange)
+                        }
+                    }
+
                     if sortedBatches.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("豆仓还是空的").font(.headline)
-                            Text("手动添加豆袋信息，或让 DATA.AI 帮你整理豆袋文字生成入库草稿（不会未经确认自动入库）。")
+                            Text("点上方「拍豆袋入库新豆」自动识别填入，或点右上「＋ 新增」在表单里手动填写/拍照识别（保存前都会让你确认）。")
                                 .font(.caption).foregroundStyle(Theme.muted)
-                            Button("让 AI 整理豆袋入库草稿") { model.presentAIChat(prompt: OHAIPolicy.templates[0].prompt) }
-                                .font(.caption.bold()).buttonStyle(.bordered).tint(accent.accent)
                         }.padding(.vertical, 6)
                     }
                     ForEach(sortedBatches) { b in
-                        VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 8) {
                             HStack {
                                 Text(b.name).font(.headline)
                                 if b.isPinned { Image(systemName: "pin.fill").font(.caption2).foregroundStyle(accent.accent) }
@@ -71,8 +117,9 @@ struct BeansView: View {
                             Text([b.roaster, b.origin, b.process, b.roastLevel].filter { !$0.isEmpty }.joined(separator: " · "))
                                 .font(.caption).foregroundStyle(Theme.muted)
                             if !b.flavorNotes.isEmpty { Text("风味：\(b.flavorNotes)").font(.caption2).foregroundStyle(Theme.muted) }
+
                             HStack {
-                                Text("剩余 \(Int(b.remainingGrams)) g / 每份 \(Int(b.doseGrams)) g").font(.caption.bold())
+                                Text("剩余 \(Int(b.remainingGrams)) g / 每份 \(String(format: "%.1f", b.doseGrams)) g").font(.caption.bold())
                                 Spacer()
                                 Button("详情") { detailBatchID = b.id }.font(.caption)
                                 Button("出入库") { ledgerBatch = b }.font(.caption)
@@ -80,6 +127,24 @@ struct BeansView: View {
                                     model.prepareBean(b, doseG: b.doseGrams)
                                 }
                                 .font(.caption).buttonStyle(.bordered).tint(accent.accent)
+                            }
+
+                            HStack(spacing: 8) {
+                                Button {
+                                    planBatch = b
+                                } label: {
+                                    Label("AI 意式方案", systemImage: "sparkles").font(.caption.bold())
+                                        .frame(maxWidth: .infinity).padding(.vertical, 3)
+                                }
+                                .buttonStyle(.bordered).tint(accent.accent)
+
+                                Button {
+                                    model.brewWithBean(b)
+                                } label: {
+                                    Text("用它冲 ›").font(.caption.bold())
+                                        .frame(maxWidth: .infinity).padding(.vertical, 3)
+                                }
+                                .buttonStyle(.borderedProminent).tint(accent.accent)
                             }
                         }
                         .padding(.vertical, 4)
@@ -93,9 +158,40 @@ struct BeansView: View {
                 }
             }
             .navigationTitle("豆子库存")
-            .sheet(item: $ledgerBatch) { b in StockAdjustSheet(batch: b) }
+            .sheet(item: $ledgerBatch) { b in StockAdjustSheet(batch: b).environmentObject(model) }
             .sheet(isPresented: Binding(get: { detailBatchID != nil }, set: { if !$0 { detailBatchID = nil } })) {
-                if let id = detailBatchID { BeanDetailBentoSheet(batchID: id) }
+                if let id = detailBatchID { BeanDetailBentoSheet(batchID: id).environmentObject(model) }
+            }
+            .sheet(item: $planBatch) { b in BeanEspressoPlanSheet(draftBean: b).environmentObject(model) }
+            .sheet(item: $quickPhotoSource) { src in
+                PhotoCaptureView(
+                    sourceType: src == .camera ? .camera : .photoLibrary,
+                    onPicked: { data in runQuickRecognize(from: data) },
+                    onDismiss: { quickPhotoSource = nil }
+                )
+            }
+        }
+    }
+
+    private func runQuickRecognize(from data: Data) {
+        quickPhotoLoading = true
+        quickPhotoError = ""
+        Task {
+            do {
+                let info = try await model.ai.recognizeBeanInfoOnly(from: data)
+                await MainActor.run {
+                    quickPhotoLoading = false
+                    let prefilled = applyRecognizedBeanToBatch(info, into: BeanBatch(name: info.name))
+                    // 等相机 sheet 完全收起后再弹 RootView 上的 BeanFormSheet，避免 sheet 冲突被吞
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                        model.beanFormDraft = prefilled
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    quickPhotoLoading = false
+                    quickPhotoError = error.localizedDescription
+                }
             }
         }
     }
@@ -144,10 +240,17 @@ struct BeanFormSheet: View {
     @State private var roastDate = Date()
     @State private var hasRoastDate = false
     @State private var priceText = ""
+    @State private var planDraftBean: BeanBatch? = nil
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    BeanFormVisionCard(draft: $b, onRoastDateChanged: { d in
+                        hasRoastDate = d != nil
+                        if let d { roastDate = d }
+                    })
+                }
                 Section("基础信息") {
                     TextField("豆名（必填）", text: $b.name)
                     TextField("烘焙商", text: $b.roaster)
@@ -155,7 +258,7 @@ struct BeanFormSheet: View {
                     TextField("处理法（如水洗、日晒、厌氧蜜处理）", text: $b.process)
                     TextField("豆种（如瑰夏、铁皮卡）", text: $b.variety)
                     Picker("烘焙度", selection: $b.roastLevel) {
-                        ForEach(["极浅烘", "浅烘", "浅中烘", "中烘", "中深烘", "深烘"], id: \.self) { Text($0).tag($0) }
+                        ForEach(["极浅烘", "浅烘", "中浅烘", "浅中烘", "中烘", "中深烘", "深烘", "发酵处理", "低因"], id: \.self) { Text($0).tag($0) }
                     }
                 }
                 Section("日期与养豆") {
@@ -169,6 +272,20 @@ struct BeanFormSheet: View {
                     TextField("风味描述", text: $b.flavorNotes)
                     TextField("研磨参考备注", text: $b.grindNote)
                     TextField("价格（元，选填）", text: $priceText).keyboardType(.decimalPad)
+                }
+                Section {
+                    Button {
+                        var snapshot = b
+                        snapshot.roastDate = hasRoastDate ? roastDate : nil
+                        snapshot.price = Double(priceText)
+                        planDraftBean = snapshot
+                    } label: {
+                        Label("AI 根据当前豆子生成意式萃取方案", systemImage: "sparkles")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .disabled(b.name.trimmingCharacters(in: .whitespaces).isEmpty)
+                } footer: {
+                    Text("按当前表单的烘焙度、处理法与风味生成意式曲线；可绑定为该豆默认曲线或直接「用它冲」。若豆子尚未保存，会在首次保存曲线绑定时自动一起入库。")
                 }
             }
             .navigationTitle("豆子入库 / 编辑")
@@ -189,6 +306,9 @@ struct BeanFormSheet: View {
                     }.disabled(b.name.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
+            .sheet(item: $planDraftBean) { draft in
+                BeanEspressoPlanSheet(draftBean: draft, onCloseOuter: { dismiss() }).environmentObject(model)
+            }
             .onAppear {
                 b = initialBean
                 hasRoastDate = initialBean.roastDate != nil
@@ -205,6 +325,7 @@ struct BeanDetailBentoSheet: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
+    @State private var planForDetail: BeanBatch? = nil
 
     private var accent: OHThemeKey { OHThemeKey.fromStored(model.settings.accentName) }
 
@@ -254,7 +375,28 @@ struct BeanDetailBentoSheet: View {
                                     model.prepareBean(b, doseG: b.doseGrams)
                                     dismiss()
                                 }
+                                .buttonStyle(.bordered).tint(accent.accent)
+                            }
+
+                            VStack(spacing: 8) {
+                                Button {
+                                    planForDetail = b
+                                } label: {
+                                    Label("AI 根据此豆生成意式萃取方案", systemImage: "sparkles")
+                                        .font(.subheadline.bold()).frame(maxWidth: .infinity).padding(.vertical, 5)
+                                }
                                 .buttonStyle(.borderedProminent).tint(accent.accent)
+
+                                Button {
+                                    dismiss()
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                        model.brewWithBean(b)
+                                    }
+                                } label: {
+                                    Text("用它冲 ›（出杯自动扣 \(String(format: "%.1f", b.doseGrams))g）")
+                                        .font(.subheadline.bold()).frame(maxWidth: .infinity).padding(.vertical, 5)
+                                }
+                                .buttonStyle(.borderedProminent).tint(.green)
                             }
                         }.padding(14)
                     }
@@ -265,6 +407,9 @@ struct BeanDetailBentoSheet: View {
             .navigationTitle("豆详情与杯数预估")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+            .sheet(item: $planForDetail) { draft in
+                BeanEspressoPlanSheet(draftBean: draft).environmentObject(model)
+            }
         }
     }
 }

@@ -206,6 +206,7 @@ struct AppSettings: Codable {
     var aiVisionProviderID: String = ""
     /// 拍照识豆模型名覆盖：空字符串表示自动用识图服务商的默认视觉模型（跟随对话时则用当前对话模型）。
     var aiVisionModelOverride: String = ""
+    var autoDeductBeanAfterBrew: Bool = true
     var autoReviewAfterShot: Bool = false
     var mcpPort: Int = 18765
     var strictReadback: Bool = true
@@ -299,7 +300,7 @@ struct AppSettings: Codable {
     enum CodingKeys: String, CodingKey {
         case isMockMode, autoReconnect, lastPeripheralID, weightSource, profileFormatOverride
         case accentName, appearanceMode, deepseekBaseURL, deepseekModel, aiProviderID, aiEndpoints, autoReviewAfterShot
-        case aiVisionProviderID, aiVisionModelOverride
+        case aiVisionProviderID, aiVisionModelOverride, autoDeductBeanAfterBrew
         case mcpPort, strictReadback, maxAutoPressure, brewTempTolerance, preDripCompensation
         case volumeCeilingMl, defaultAutonomyRaw, beanInput, favorites, autoWeightLeadEnabled, weightAdvanceG
         case volumeAutoStopEnabled, volumeAutoStopTargetMl
@@ -336,6 +337,7 @@ struct AppSettings: Codable {
         let rawVisionPID = (try c.decodeIfPresent(String.self, forKey: .aiVisionProviderID) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         aiVisionProviderID = rawVisionPID.isEmpty || AIProviderCatalog.isValidProviderID(rawVisionPID) ? rawVisionPID : ""
         aiVisionModelOverride = try c.decodeIfPresent(String.self, forKey: .aiVisionModelOverride) ?? ""
+        autoDeductBeanAfterBrew = try c.decodeIfPresent(Bool.self, forKey: .autoDeductBeanAfterBrew) ?? true
         autoReviewAfterShot = try c.decodeIfPresent(Bool.self, forKey: .autoReviewAfterShot) ?? d.autoReviewAfterShot
         mcpPort = try c.decodeIfPresent(Int.self, forKey: .mcpPort) ?? d.mcpPort
         strictReadback = try c.decodeIfPresent(Bool.self, forKey: .strictReadback) ?? d.strictReadback

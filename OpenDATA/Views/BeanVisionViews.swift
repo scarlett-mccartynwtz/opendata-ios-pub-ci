@@ -13,6 +13,7 @@ enum PhotoPickerSource: Identifiable {
 struct PhotoCaptureView: UIViewControllerRepresentable {
     let sourceType: UIImagePickerController.SourceType
     let onPicked: (Data) -> Void
+    var onDismiss: (() -> Void)? = nil
 
     @Environment(\.presentationMode) private var presentationMode
 
@@ -33,13 +34,16 @@ struct PhotoCaptureView: UIViewControllerRepresentable {
         init(_ parent: PhotoCaptureView) { self.parent = parent }
 
         func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
-            if let image = info[.originalImage] as? UIImage, let data = image.jpegData(compressionQuality: 0.95) {
+            let picked: Data? = (info[.originalImage] as? UIImage)?.jpegData(compressionQuality: 0.95)
+            parent.onDismiss?()
+            if let data = picked {
                 parent.onPicked(data)
             }
             parent.presentationMode.wrappedValue.dismiss()
         }
 
         func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            parent.onDismiss?()
             parent.presentationMode.wrappedValue.dismiss()
         }
     }
