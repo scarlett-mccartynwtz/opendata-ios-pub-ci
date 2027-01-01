@@ -96,11 +96,43 @@ extension AppModel {
     }
 
     func deleteBeanBatch(id: UUID) {
+        guard let removed = beanBatches.first(where: { $0.id == id }) else { return }
         beanBatches.removeAll { $0.id == id }
         if settings.activeBeanIDString == id.uuidString { settings.activeBeanIDString = "" }
         if settings.defaultBeanIDString == id.uuidString { settings.defaultBeanIDString = "" }
+        deletedBeanBatches.removeAll { $0.id == id }
+        deletedBeanBatches.insert(removed, at: 0)
+        if deletedBeanBatches.count > 30 { deletedBeanBatches = Array(deletedBeanBatches.prefix(30)) }
         LocalStore.save(beanBatches, file: "beans.json")
+        LocalStore.save(deletedBeanBatches, file: "deleted_beans.json")
         LocalStore.save(beanLedger, file: "bean_ledger.json")
+        lastDeletedBeanBatch = removed
+        showToast("已删除「\(removed.name)」，可在豆子页顶部撤销")
+    }
+
+    /// 撤销上一次删除（软删除恢复，保留原 id 与出入库台账连续性）
+    func undoLastDeletedBean() {
+        guard let last = lastDeletedBeanBatch else { return }
+        restoreDeletedBeanBatch(id: last.id)
+    }
+
+    func restoreDeletedBeanBatch(id: UUID) {
+        guard let idx = deletedBeanBatches.firstIndex(where: { $0.id == id }) else { return }
+        let item = deletedBeanBatches.remove(at: idx)
+        if !beanBatches.contains(where: { $0.id == item.id }) {
+            beanBatches.insert(item, at: 0)
+        }
+        if lastDeletedBeanBatch?.id == id { lastDeletedBeanBatch = nil }
+        LocalStore.save(beanBatches, file: "beans.json")
+        LocalStore.save(deletedBeanBatches, file: "deleted_beans.json")
+        showToast("已恢复豆子「\(item.name)」到豆仓")
+    }
+
+    func purgeDeletedBeanBatch(id: UUID) {
+        deletedBeanBatches.removeAll { $0.id == id }
+        if lastDeletedBeanBatch?.id == id { lastDeletedBeanBatch = nil }
+        LocalStore.save(deletedBeanBatches, file: "deleted_beans.json")
+        showToast("已彻底删除该豆批次")
     }
 
     func adjustBeanStock(id: UUID, delta: Double, note: String = "手动扣减/补充") {

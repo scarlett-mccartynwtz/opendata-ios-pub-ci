@@ -65,6 +65,14 @@ public enum CurveImportParser {
     }
 
     public static func preview(from rawText: String) -> CurveImportPreview {
+        if let qrPreview = CurveQRShareCodec.previewIfSharedInput(rawText) {
+            return qrPreview
+        }
+        return previewJSON(from: rawText)
+    }
+
+    /// 纯 JSON 曲线导入解析（与二维码短链接解码共用同一套清洗/校验/预览管线）
+    static func previewJSON(from rawText: String) -> CurveImportPreview {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             return CurveImportPreview(candidates: [], rejected: [], parseError: "内容为空，请先选择 .json 文件或粘贴曲线 JSON")

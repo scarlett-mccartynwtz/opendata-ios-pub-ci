@@ -116,11 +116,15 @@ struct SettingsView: View {
     @State private var diagShareItem: DiagShareItem? = nil
     @State private var showClearShotsConfirm = false
     @State private var showClosedLoopSheet = false
+    @State private var selectedSettingsCategory: SettingsCategoryFilter = .all
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
+                settingsNavigationShell {
             Form {
+                if selectedSettingsCategory == .all || selectedSettingsCategory == .appearance {
                 Section {
                     Picker("外观模式", selection: $model.settings.appearanceMode) {
                         Text("跟随系统").tag("system")
@@ -144,7 +148,8 @@ struct SettingsView: View {
                 } header: {
                     Label("外观与导航", systemImage: "paintpalette").font(.subheadline.bold())
                 }
-
+                }
+                if selectedSettingsCategory == .all || selectedSettingsCategory == .brew {
                 Section {
                     Button {
                         showClosedLoopSheet = true
@@ -167,7 +172,8 @@ struct SettingsView: View {
                 } header: {
                     Label("萃取进阶与闭环", systemImage: "slider.horizontal.below.rectangle").font(.subheadline.bold())
                 }
-
+                }
+                if selectedSettingsCategory == .all || selectedSettingsCategory == .device {
                 Section {
                     HStack {
                         Text("咖啡机状态").font(.subheadline)
@@ -286,7 +292,8 @@ struct SettingsView: View {
                          ? "当前为上水模式（外接水桶/净水器供水）：已自动关闭缺水报警保护，并屏蔽 E1 缺水与 E8 水位异常报警，不再触发缺水停萃。切回水箱模式将自动恢复缺水报警。"
                          : "官方锅炉参数 5.2：全速加热升温快，脉冲加热更平稳；缺水报警开启后，触发缺水仍允许应急出水 150mL 再停泵保护。")
                 }
-
+                }
+                if selectedSettingsCategory == .all || selectedSettingsCategory == .device {
                 Section {
                     NavigationLink {
                         GrinderView(pushedInNavigation: true)
@@ -306,7 +313,8 @@ struct SettingsView: View {
                 } header: {
                     Label("磨豆机", systemImage: "gearshape.2").font(.subheadline.bold())
                 }
-
+                }
+                if selectedSettingsCategory == .all || selectedSettingsCategory == .bean {
                 Section {
                     Button {
                         model.activeBeanBarVisible = true
@@ -331,7 +339,8 @@ struct SettingsView: View {
                 } footer: {
                     Text("有效出杯自动扣豆（冲洗/极短记录不误扣）；选豆自动带出默认曲线，并可依据上次口感给出下杯调参提醒。")
                 }
-
+                }
+                if selectedSettingsCategory == .all || selectedSettingsCategory == .bean {
                 Section {
                     Toggle("萃取后自动扣减当前豆余量", isOn: $model.settings.autoDeductBeanAfterBrew)
                         .tint(Theme.accent(model.settings.accentName))
@@ -340,7 +349,8 @@ struct SettingsView: View {
                 } footer: {
                     Text("使用指定豆或默认豆萃取时，出杯后按开萃锁定的本杯粉量自动扣除对应豆子余量（手动提前停杯也扣；冲洗/清洁/演示/空放不扣）。可在「豆子库存」页查看实时开关与台账来源。")
                 }
-
+                }
+                if selectedSettingsCategory == .all || selectedSettingsCategory == .ai {
                 Section {
                     // 1. 选择服务商（2 列网格一屏看全，绿点表示已保存 Key）
                     VStack(alignment: .leading, spacing: 8) {
@@ -552,7 +562,8 @@ struct SettingsView: View {
                     Label("AI 助手（DATA.AI）", systemImage: "sparkles").font(.subheadline.bold())
                 }
                 .id("aiProviderSection")
-
+                }
+                if selectedSettingsCategory == .all || selectedSettingsCategory == .ai {
                 Section {
                     Toggle("开启 Open MCP 局域网服务", isOn: Binding(
                         get: { mcpEnabled },
@@ -587,7 +598,8 @@ struct SettingsView: View {
                 } header: {
                     Label("Open MCP 外部工具接入", systemImage: "network").font(.subheadline.bold())
                 }
-
+                }
+                if selectedSettingsCategory == .all || selectedSettingsCategory == .about {
                 Section {
                     Button {
                         guard !isExportingDiag else { return }
@@ -622,12 +634,13 @@ struct SettingsView: View {
                     HStack {
                         Text("版本").font(.subheadline)
                         Spacer()
-                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.12.19") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "87")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
+                        Text("\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.12.20") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "88")) · Studio UI").font(.caption).foregroundStyle(Theme.muted)
                     }
                     Text("本 App 基于 OpenHOYI（GPL-2.0-only）的界面、图标、表盘、提示词与工具/权限架构移植并适配温豆季 DATA-S，非 OpenHOYI 或温豆季官方出品。协议实现参考公开开源社区资料，尚未经你的真机全面回归，请先使用演示模式和小粉量测试。")
                         .font(.caption2).foregroundStyle(Theme.muted)
                 } header: {
                     Label("诊断、来源与关于", systemImage: "doc.text.magnifyingglass").font(.subheadline.bold())
+                }
                 }
             }
             .navigationTitle("设置")
@@ -673,7 +686,111 @@ struct SettingsView: View {
                 }
                 Button("取消", role: .cancel) {}
             }
+                }
             }
+        }
+    }
+
+    // MARK: - OpenHOYI 式一/二/三级设置菜单索引（一级分类 → 二级 Section 分组 → 三级参数行）
+
+    private var isWideSettingsLayout: Bool {
+        horizontalSizeClass == .regular
+    }
+
+    @ViewBuilder
+    private func settingsNavigationShell<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(spacing: 0) {
+            if !isWideSettingsLayout {
+                settingsCategoryCapsuleBar
+            }
+            HStack(spacing: 0) {
+                if isWideSettingsLayout {
+                    settingsCategorySidebar
+                        .frame(width: 164)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground))
+                    Divider()
+                }
+                VStack(spacing: 0) {
+                    content()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var settingsCategoryCapsuleBar: some View {
+        VStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    ForEach(SettingsCategoryFilter.allCases) { cat in
+                        let chosen = selectedSettingsCategory == cat
+                        Button {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                selectedSettingsCategory = cat
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: cat.iconName)
+                                    .font(.system(size: 12, weight: .medium))
+                                Text(cat.rawValue)
+                                    .font(.system(size: 12.5, weight: chosen ? .semibold : .medium))
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 34)
+                            .background(chosen ? Theme.accent(model.settings.accentName) : Color(uiColor: .secondarySystemGroupedBackground))
+                            .foregroundStyle(chosen ? Color.white : Color.primary)
+                            .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+            }
+            Divider().opacity(0.5)
+        }
+        .background(Color(uiColor: .systemGroupedBackground))
+    }
+
+    private var settingsCategorySidebar: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("设置分类")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.muted)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 14)
+                    .padding(.bottom, 6)
+                ForEach(SettingsCategoryFilter.allCases) { cat in
+                    let chosen = selectedSettingsCategory == cat
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            selectedSettingsCategory = cat
+                        }
+                    } label: {
+                        HStack(spacing: 9) {
+                            Image(systemName: cat.iconName)
+                                .font(.system(size: 14, weight: .medium))
+                                .frame(width: 20)
+                            Text(cat.rawValue)
+                                .font(.system(size: 13.5, weight: chosen ? .semibold : .regular))
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 11)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(chosen ? Theme.accent(model.settings.accentName).opacity(0.12) : Color.clear)
+                        .foregroundStyle(chosen ? Theme.accent(model.settings.accentName) : Color.primary)
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer(minLength: 20)
+            }
+            .padding(.horizontal, 8)
         }
     }
 
@@ -748,6 +865,7 @@ struct SettingsView: View {
     private func handleAIScrollRequest(proxy: ScrollViewProxy) {
         guard UserDefaults.standard.bool(forKey: "opendata.pendingAISectionScroll") else { return }
         UserDefaults.standard.set(false, forKey: "opendata.pendingAISectionScroll")
+        selectedSettingsCategory = .ai
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
             withAnimation {
                 proxy.scrollTo("aiProviderSection", anchor: .top)
@@ -928,7 +1046,7 @@ private struct DiagShareItem: Identifiable {
     let url: URL
 }
 
-private struct ActivityShareSheet: UIViewControllerRepresentable {
+struct ActivityShareSheet: UIViewControllerRepresentable {
     let activityItems: [Any]
     func makeUIViewController(context: Context) -> UIActivityViewController {
         let vc = UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
@@ -936,4 +1054,29 @@ private struct ActivityShareSheet: UIViewControllerRepresentable {
         return vc
     }
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+/// 设置页一级分类索引（与 Form 内原 Section 一一映射，分类仅为视图筛选，不复制不改动原业务逻辑）
+private enum SettingsCategoryFilter: String, CaseIterable, Identifiable {
+    case all = "全部"
+    case device = "设备与机器"
+    case brew = "萃取与冲煮"
+    case bean = "豆子与手冲"
+    case ai = "AI 与工具"
+    case appearance = "外观与导航"
+    case about = "维护与关于"
+
+    var id: String { rawValue }
+
+    var iconName: String {
+        switch self {
+        case .all: return "square.grid.2x2"
+        case .device: return "slider.horizontal.3"
+        case .brew: return "slider.horizontal.below.rectangle"
+        case .bean: return "cup.and.saucer"
+        case .ai: return "sparkles"
+        case .appearance: return "paintpalette"
+        case .about: return "gearshape.2"
+        }
+    }
 }

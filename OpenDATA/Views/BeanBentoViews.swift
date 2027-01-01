@@ -51,6 +51,7 @@ struct BeanCupEstimateBentoCard: View {
     var batchName: String
     var accentColor: Color
     var scheme: ColorScheme
+    var remainingGrams: Double = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -89,11 +90,34 @@ struct BeanCupEstimateBentoCard: View {
                 }
             }.frame(height: 5)
             Text(estimate.footerText).font(.caption2).foregroundStyle(Theme.muted)
+            HStack(spacing: 10) {
+                dualStandardCupsBox(title: "意式 18g / 杯", cups: max(0, Int(floor(max(0, remainingGrams) / 18.0 + 1e-6))))
+                dualStandardCupsBox(title: "手冲 15g / 杯", cups: max(0, Int(floor(max(0, remainingGrams) / 15.0 + 1e-6))))
+            }
         }
         .padding(14)
         .background(Color(hex: 0xF8FAFC).opacity(scheme == .dark ? 0.06 : 1.0))
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(accentColor.opacity(0.16), lineWidth: 1))
+    }
+
+    private func dualStandardCupsBox(title: String, cups: Int) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.caption2.weight(.semibold)).foregroundStyle(Theme.muted)
+                Text("标准粉量估算").font(.system(size: 10)).foregroundStyle(Theme.muted.opacity(0.85))
+            }
+            Spacer(minLength: 2)
+            Text("\(cups)")
+                .font(.system(size: 20, weight: .bold, design: .rounded).monospacedDigit())
+                .foregroundStyle(accentColor)
+            Text("杯").font(.caption2).foregroundStyle(Theme.muted)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity)
+        .background(accentColor.opacity(0.07))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
 

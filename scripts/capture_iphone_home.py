@@ -63,7 +63,26 @@ def main():
     time.sleep(10)
     shot = OUT_DIR / "iphone_promax_home.png"
     rc, out, err = run_cmd(["xcrun", "simctl", "io", udid, "screenshot", str(shot)])
-    log(f"screenshot rc={rc} err={err.strip()} exists={shot.exists()}")
+    log(f"home screenshot rc={rc} exists={shot.exists()}")
+
+    # 第二张：曲线库页「扫码导入」按钮与下拉筛选菜单
+    run_cmd(["xcrun", "simctl", "terminate", udid, "io.opendata.mobile"], timeout=20)
+    time.sleep(1.5)
+    run_cmd(["xcrun", "simctl", "launch", udid, "io.opendata.mobile", "-DuoDemo", "-DuoDemoCurves"])
+    time.sleep(9)
+    shot2 = OUT_DIR / "iphone_curves_qr_entry.png"
+    rc2, _, err2 = run_cmd(["xcrun", "simctl", "io", udid, "screenshot", str(shot2)])
+    log(f"curves screenshot rc={rc2} err={err2.strip()} exists={shot2.exists()}")
+
+    # 第三张：二维码分享卡片弹窗（验证二维码真实渲染清晰可扫）
+    run_cmd(["xcrun", "simctl", "terminate", udid, "io.opendata.mobile"], timeout=20)
+    time.sleep(1.5)
+    run_cmd(["xcrun", "simctl", "launch", udid, "io.opendata.mobile", "-DuoDemo", "-DuoDemoCurves", "-DuoDemoQRShare"])
+    time.sleep(11)
+    shot3 = OUT_DIR / "iphone_qr_share_card.png"
+    rc3, _, err3 = run_cmd(["xcrun", "simctl", "io", udid, "screenshot", str(shot3)])
+    log(f"qr card screenshot rc={rc3} err={err3.strip()} exists={shot3.exists()}")
+
     run_cmd(["xcrun", "simctl", "shutdown", udid])
 
 

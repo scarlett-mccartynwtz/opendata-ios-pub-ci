@@ -10,6 +10,7 @@ struct BeansView: View {
     @State private var quickPhotoSource: PhotoPickerSource? = nil
     @State private var quickPhotoLoading = false
     @State private var quickPhotoError = ""
+    @State private var showDeletedBeans = false
 
     private var accent: OHThemeKey { OHThemeKey.fromStored(model.settings.accentName) }
 
@@ -20,6 +21,46 @@ struct BeansView: View {
     var body: some View {
         NavigationStack {
             List {
+                if let last = model.lastDeletedBeanBatch {
+                    Section {
+                        HStack(spacing: 10) {
+                            Image(systemName: "arrow.uturn.backward.circle.fill")
+                                .foregroundStyle(accent.accent)
+                            Text("已删除「\(last.name)」")
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                            Spacer()
+                            Button("撤销") { model.undoLastDeletedBean() }
+                                .font(.caption.bold())
+                                .buttonStyle(.borderedProminent)
+                                .tint(accent.accent)
+                            Button {
+                                model.lastDeletedBeanBatch = nil
+                            } label: {
+                                Image(systemName: "xmark").font(.caption2).foregroundStyle(Theme.muted)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                if !model.deletedBeanBatches.isEmpty {
+                    Section {
+                        Button {
+                            showDeletedBeans = true
+                        } label: {
+                            HStack {
+                                Label("最近删除（\(model.deletedBeanBatches.count)）", systemImage: "clock.arrow.circlepath")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(Color.primary)
+                                Spacer()
+                                Text("可恢复").font(.caption2).foregroundStyle(Theme.muted)
+                                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Theme.muted)
+                            }
+                        }
+                    }
+                }
+
                 if let pb = model.preparedBean {
                     Section {
                         HStack {
@@ -118,6 +159,21 @@ struct BeansView: View {
                                 .font(.caption).foregroundStyle(Theme.muted)
                             if !b.flavorNotes.isEmpty { Text("风味：\(b.flavorNotes)").font(.caption2).foregroundStyle(Theme.muted) }
 
+                            HStack(spacing: 8) {
+                                Label("意式 18g 约 \(max(0, Int(floor(b.remainingGrams / 18.0)))) 杯", systemImage: "cup.and.saucer")
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 8).padding(.vertical, 4)
+                                    .background(accent.accent.opacity(0.08))
+                                    .foregroundStyle(accent.accent)
+                                    .clipShape(Capsule())
+                                Label("手冲 15g 约 \(max(0, Int(floor(b.remainingGrams / 15.0)))) 杯", systemImage: "drop")
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 8).padding(.vertical, 4)
+                                    .background(Color.blue.opacity(0.07))
+                                    .foregroundStyle(Color.blue)
+                                    .clipShape(Capsule())
+                                Spacer(minLength: 0)
+                            }
                             HStack {
                                 Text("剩余 \(Int(b.remainingGrams)) g / 每份 \(String(format: "%.1f", b.doseGrams)) g").font(.caption.bold())
                                 Spacer()
@@ -159,6 +215,9 @@ struct BeansView: View {
             }
             .navigationTitle("豆子库存")
             .sheet(item: $ledgerBatch) { b in StockAdjustSheet(batch: b).environmentObject(model) }
+            .sheet(isPresented: $showDeletedBeans) {
+                DeletedBeansSheet().environmentObject(model)
+            }
             .sheet(isPresented: Binding(get: { detailBatchID != nil }, set: { if !$0 { detailBatchID = nil } })) {
                 if let id = detailBatchID { BeanDetailBentoSheet(batchID: id).environmentObject(model) }
             }
@@ -345,7 +404,7 @@ struct BeanDetailBentoSheet: View {
                 if let b = model.beanBatches.first(where: { $0.id == batchID }) {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 14) {
-                            BeanCupEstimateBentoCard(estimate: estimate(for: b), batchName: b.name, accentColor: accent.accent, scheme: scheme)
+                            BeanCupEstimateBentoCard(estimate: estimate(for: b), batchName: b.name, accentColor: accent.accent, scheme: scheme, remainingGrams: b.remainingGrams)
                             VStack(alignment: .leading, spacing: 8) {
                                 Text(b.name).font(.title3.bold())
                                 Text([b.roaster, b.origin, b.process, b.roastLevel].filter { !$0.isEmpty }.joined(separator: " · "))
@@ -409,6 +468,74 @@ struct BeanDetailBentoSheet: View {
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
             .sheet(item: $planForDetail) { draft in
                 BeanEspressoPlanSheet(draftBean: draft).environmentObject(model)
+            }
+        }
+    }
+}
+
+
+/// 最近删除列表：支持一键恢复回豆仓，或二次确认彻底删除
+private struct DeletedBeansSheet: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var purgeConfirmID: UUID? = nil
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if model.deletedBeanBatches.isEmpty {
+                    Section {
+                        Text("最近删除为空").font(.subheadline).foregroundStyle(Theme.muted)
+                    }
+                } else {
+                    Section {
+                        ForEach(model.deletedBeanBatches) { b in
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(b.name).font(.subheadline.weight(.semibold))
+                                    Text("剩余 \(Int(b.remainingGrams)) g · \([b.roastLevel, b.roaster].filter { !$0.isEmpty }.joined(separator: " · "))")
+                                        .font(.caption2).foregroundStyle(Theme.muted)
+                                }
+                                Spacer()
+                                Button("恢复") {
+                                    model.restoreDeletedBeanBatch(id: b.id)
+                                }
+                                .font(.caption.bold())
+                                .buttonStyle(.borderedProminent)
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    purgeConfirmID = b.id
+                                } label: {
+                                    Label("彻底删除", systemImage: "trash.slash")
+                                }
+                            }
+                        }
+                    } footer: {
+                        Text("最近删除最多保留最近 30 个豆批次；恢复后原出入库台账完整保留。左滑「彻底删除」才会永久移除该批次。")
+                    }
+                }
+            }
+            .navigationTitle("最近删除")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .confirmationDialog("确定彻底删除这个豆批次？", isPresented: Binding(
+                get: { purgeConfirmID != nil },
+                set: { if !$0 { purgeConfirmID = nil } }
+            ), titleVisibility: .visible) {
+                Button("彻底删除（不可恢复）", role: .destructive) {
+                    if let id = purgeConfirmID {
+                        model.purgeDeletedBeanBatch(id: id)
+                    }
+                    purgeConfirmID = nil
+                }
+                Button("取消", role: .cancel) { purgeConfirmID = nil }
+            } message: {
+                Text("彻底删除后该批次将从最近删除中永久移除，豆仓余量不会恢复。")
             }
         }
     }

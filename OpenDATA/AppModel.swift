@@ -52,6 +52,8 @@ final class AppModel: ObservableObject {
 
     // OpenHOYI-aligned state: bean inventory, unified proposal inbox, extraction overlay, native editors
     @Published var beanBatches: [BeanBatch] = []
+    @Published var deletedBeanBatches: [BeanBatch] = []
+    @Published var lastDeletedBeanBatch: BeanBatch? = nil
     @Published var beanLedger: [BeanLedgerEntry] = []
     @Published var inboxProposals: [InboxProposal] = []
     @Published var isAIChatPresented = false
@@ -173,6 +175,7 @@ final class AppModel: ObservableObject {
         self.closedLoop = ClosedLoopController()
         self.beanBatches = LocalStore.load([BeanBatch].self, file: "beans.json", default: [])
         self.beanLedger = LocalStore.load([BeanLedgerEntry].self, file: "bean_ledger.json", default: [])
+        self.deletedBeanBatches = LocalStore.load([BeanBatch].self, file: "deleted_beans.json", default: [])
         self.structuredEvents = LocalStore.load([BrewLifecycleEvent].self, file: "lifecycle_events.json", default: [])
         self.inboxProposals = LocalStore.load([InboxProposal].self, file: "inbox_proposals.json", default: [])
 
@@ -504,6 +507,10 @@ final class AppModel: ObservableObject {
 
     /// 处理外部「用其他应用打开」.json 文件 URL
     func handleOpenedCurveFileURL(_ url: URL) {
+        if url.scheme?.lowercased() == "opendata" {
+            presentCurveImport(text: url.absoluteString, sourceLabel: "曲线分享链接导入")
+            return
+        }
         guard url.isFileURL else {
             showToast("暂不支持非本地文件链接导入曲线")
             return

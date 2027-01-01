@@ -13,6 +13,7 @@ struct CurveImportSheet: View {
     @State private var didLoadInitial = false
     @State private var showFileImporter = false
     @State private var fileNotes: [String] = []
+    @State private var showQRScanner = false
 
     private static let allowedTypes: [UTType] = [.json, .text, .plainText, .data]
 
@@ -67,7 +68,26 @@ struct CurveImportSheet: View {
                             .buttonStyle(.plain)
                         }
 
-                        Text("支持 iOS / 安卓 OpenDATA 曲线分享 JSON、多条曲线数组、完整备份中提取曲线，也可在下方长按粘贴 JSON 文本。")
+                        Button {
+                            showQRScanner = true
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "qrcode.viewfinder").font(.body.weight(.semibold))
+                                Text("扫码导入（相机扫码 / 相册选二维码）").font(.subheadline.weight(.semibold))
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.studioMuted(scheme))
+                            }
+                            .foregroundColor(Theme.studioInk(scheme))
+                            .padding(.horizontal, 14)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 44)
+                            .background(Theme.studioCard(scheme))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.studioBorder(scheme), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+
+                        Text("支持曲线二维码分享链接（opendata://curve）、OpenHOYI 曲线分享二维码 / 链接、iOS / 安卓 OpenDATA 曲线 JSON 与完整备份；原 JSON 导入全部保留。")
                             .font(.caption2)
                             .foregroundColor(Theme.studioMuted(scheme))
                             .fixedSize(horizontal: false, vertical: true)
@@ -95,7 +115,7 @@ struct CurveImportSheet: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 10))
                                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.studioBorder(scheme), lineWidth: 1))
                             if textInput.isEmpty {
-                                Text("在此粘贴 JSON，或点上方「选择 .json 文件」…")
+                                Text("在此粘贴 JSON 或曲线分享链接，也可点上方「扫码导入」…")
                                     .font(.caption)
                                     .foregroundColor(Theme.studioMuted(scheme))
                                     .padding(.leading, 12)
@@ -136,7 +156,7 @@ struct CurveImportSheet: View {
                 .background(Theme.studioPage(scheme))
             }
             .background(Theme.studioPage(scheme))
-            .navigationTitle("导入曲线 JSON")
+            .navigationTitle("导入曲线（JSON / 二维码）")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -150,6 +170,16 @@ struct CurveImportSheet: View {
                     textInput = model.curveImportInitialText
                 }
             }
+.sheet(isPresented: $showQRScanner) {
+    CurveQRScannerSheet(onResult: { raw in
+        textInput = raw
+        fileNotes = ["已从二维码 / 分享链接识别内容，请在下方确认预览"]
+    })
+    .environmentObject(model)
+}
+.onChange(of: model.curveImportInitialText) { newValue in
+    if !newValue.isEmpty && newValue != textInput { textInput = newValue }
+}
             .fileImporter(isPresented: $showFileImporter, allowedContentTypes: Self.allowedTypes, allowsMultipleSelection: true) { result in
                 handleFileResult(result)
             }
@@ -239,6 +269,11 @@ struct CurveImportSheet: View {
                 do {
                     let data = try Data(contentsOf: url)
                     if access { url.stopAccessingSecurityScopedResource() }
+                    if let rawText = String(data: data, encoding: .utf8), CurveQRShareCodec.previewIfSharedInput(rawText) != nil {
+                        textInput = rawText
+                        notes.append("文件「\(url.lastPathComponent)」包含曲线分享链接，已载入下方预览")
+                        continue
+                    }
                     // 去掉 BOM 与 markdown 包裹尝试解析根 JSON
                     if let root = tryParseAnyJSON(from: data) {
                         jsonRoots.append(root)

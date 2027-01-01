@@ -108,13 +108,14 @@ struct CurvesView: View {
     @State private var sortMode: StudioCurveSort = .recent
     @State private var customOnly = false
     @State private var showManageDialog = false
-    @State private var showSortDialog = false
     @State private var curveNavPath = NavigationPath()
     @State private var showOrderEditor = false
     @State private var showPourOverSEQ = false
     @State private var machineReadResult: BrewProfile? = nil
     @State private var isReadingMachineSlot = false
     @State private var listWidth: CGFloat = 0
+    @State private var showQRScanner = false
+    @State private var qrShareProfile: BrewProfile? = nil
 
     private func openPendingImportedCurveIfNeeded() {
         guard let id = model.curveDetailToOpenID else { return }
@@ -230,6 +231,7 @@ struct CurvesView: View {
             .confirmationDialog("曲线库管理", isPresented: $showManageDialog, titleVisibility: .visible) {
                 Button("新建本地曲线") { openNewProfile() }
                 Button("调整我的曲线顺序（自定义排序）") { showOrderEditor = true }
+                    Button("扫码导入曲线（相机扫码 / 相册识码）") { showQRScanner = true }
                     Button("导入曲线 JSON（选文件 / 粘贴）") {
                         model.presentCurveImport(text: "", sourceLabel: "曲线库导入")
                     }
@@ -241,14 +243,23 @@ struct CurvesView: View {
             }
             .sheet(isPresented: $showOrderEditor) { UserProfileOrderSheet() }
             .sheet(isPresented: $showPourOverSEQ) { PourOverSEQView().environmentObject(model) }
-            .confirmationDialog("排序与筛选", isPresented: $showSortDialog, titleVisibility: .visible) {
-                ForEach(StudioCurveSort.allCases, id: \.self) { s in
-                    Button(sortMode == s ? "✓ \(s.rawValue)" : s.rawValue) { sortMode = s }
-                }
-                Button(customOnly ? "✓ 仅看我的曲线（点按取消）" : "仅看我的曲线") { customOnly.toggle() }
-                Button("取消", role: .cancel) {}
+            .sheet(isPresented: $showQRScanner) {
+                CurveQRScannerSheet(onResult: { raw in
+                    model.presentCurveImport(text: raw, sourceLabel: "扫码 / 相册二维码导入")
+                })
+                .environmentObject(model)
             }
-            .onAppear { openPendingImportedCurveIfNeeded() }
+            .sheet(item: $qrShareProfile) { item in
+                CurveQRShareSheet(profile: item).environmentObject(model)
+            }
+            .onAppear {
+                openPendingImportedCurveIfNeeded()
+                #if DEBUG
+                if CommandLine.arguments.contains("-DuoDemoQRShare"), qrShareProfile == nil {
+                    qrShareProfile = model.allProfiles.first
+                }
+                #endif
+            }
             .onChange(of: model.curveDetailToOpenID) { _ in openPendingImportedCurveIfNeeded() }
             .alert("从机身读取到曲线", isPresented: Binding(get: { machineReadResult != nil }, set: { if !$0 { machineReadResult = nil } })) {
                 Button("取消", role: .cancel) { machineReadResult = nil }
@@ -335,7 +346,7 @@ struct CurvesView: View {
                             Text(f.rawValue)
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundColor(chosen ? Theme.studioOnPrimary(scheme) : Theme.studioMuted(scheme))
-                                .padding(.horizontal, 16)
+                                .padding(.horizontal, 14)
                                 .frame(minHeight: 38)
                                 .background(chosen ? Theme.studioPrimary(scheme) : Theme.studioCard(scheme))
                                 .clipShape(Capsule())
@@ -344,18 +355,71 @@ struct CurvesView: View {
                     }
                 }
             }
-            Button { showSortDialog = true } label: {
+
+            // 扫码导入主入口（相机实时扫码 + 相册选图识码）
+            Button { showQRScanner = true } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "qrcode.viewfinder")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("扫码导入")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .foregroundColor(Theme.studioOnPrimary(scheme))
+                .padding(.horizontal, 10)
+                .frame(minHeight: 38)
+                .background(Theme.studioPrimary(scheme))
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("扫码导入曲线")
+
+            // OpenHOYI 式原位下拉聚合菜单（分组：排序方式 + 范围筛选，带勾选状态）
+            Menu {
+                Section("排序方式") {
+                    ForEach(StudioCurveSort.allCases, id: \.self) { s in
+                        Button {
+                            sortMode = s
+                        } label: {
+                            if sortMode == s {
+                                Label(s.rawValue, systemImage: "checkmark")
+                            } else {
+                                Text(s.rawValue)
+                            }
+                        }
+                    }
+                }
+                Section("范围筛选") {
+                    Button {
+                        customOnly = false
+                    } label: {
+                        if !customOnly {
+                            Label("全部曲线", systemImage: "checkmark")
+                        } else {
+                            Text("全部曲线")
+                        }
+                    }
+                    Button {
+                        customOnly = true
+                    } label: {
+                        if customOnly {
+                            Label("仅看我的曲线", systemImage: "checkmark")
+                        } else {
+                            Text("仅看我的曲线")
+                        }
+                    }
+                }
+            } label: {
                 Text("\(customOnly ? "我的 · " : "")\(sortMode.rawValue) ▾")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(Theme.studioInk(scheme))
                     .lineLimit(1)
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 10)
                     .frame(minHeight: 38)
                     .background(Theme.studioCard(scheme))
                     .clipShape(Capsule())
                     .overlay(Capsule().stroke(Theme.studioBorder(scheme), lineWidth: 1))
             }
-            .buttonStyle(.plain)
+            .accessibilityLabel("曲线筛选与排序菜单")
         }
     }
 
@@ -396,6 +460,9 @@ struct CurvesView: View {
         .frame(minHeight: 68)
         .contentShape(Rectangle())
         .contextMenu {
+            Button { qrShareProfile = p } label: {
+                Label("二维码分享卡片", systemImage: "qrcode")
+            }
             if let shareURL = model.cachedProfileShareURL(p) {
                 ShareLink(item: shareURL) {
                     Label("分享曲线 JSON", systemImage: "square.and.arrow.up")
@@ -461,6 +528,7 @@ struct CurveDetailView: View {
     @State private var planExpanded = false
     @State private var showBindConfirm = false
     @State private var previewFocus: CurveMetric = .pressure
+    @State private var showQRShareSheet = false
 
     private var liveProfile: BrewProfile {
         model.allProfiles.first(where: { $0.id == profile.id }) ?? profile
@@ -642,6 +710,12 @@ struct CurveDetailView: View {
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
                 HStack(spacing: 14) {
+                    Button { showQRShareSheet = true } label: {
+                        Image(systemName: "qrcode")
+                            .font(.system(size: 16.5, weight: .medium))
+                            .foregroundColor(Theme.studioInk(scheme))
+                    }
+                    .accessibilityLabel("二维码分享曲线")
                     Button { model.toggleFavorite(p.id) } label: {
                         Image(systemName: model.isFavorite(p.id) ? "star.fill" : "star")
                             .font(.system(size: 17))
@@ -655,6 +729,9 @@ struct CurveDetailView: View {
                     .accessibilityLabel(isPreset ? "另存参数草稿" : "编辑草稿")
                 }
             }
+        }
+        .sheet(isPresented: $showQRShareSheet) {
+            CurveQRShareSheet(profile: liveProfile).environmentObject(model)
         }
     }
 

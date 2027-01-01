@@ -86,7 +86,7 @@
 		<string>_openmcp._tcp.</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>用于拍照识别豆袋/豆卡上的豆名、烘焙度、处理法与风味信息，自动生成萃取方案。</string>
+	<string>用于拍照识别豆袋/豆卡上的豆名、烘焙度与风味信息自动生成萃取方案，以及扫描曲线二维码导入萃取配方。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>仅在您主动开启 Open MCP 时，允许局域网内的 Claude、Cursor 等 AI 客户端读取机器状态并提交待确认曲线。</string>
 	<key>UIBackgroundModes</key>
@@ -110,6 +110,21 @@
 		<string>UIInterfaceOrientationPortraitUpsideDown</string>
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>用于将曲线二维码分享卡片保存到相册，方便发送给好友扫码导入曲线。</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>io.opendata.mobile.curve</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>opendata</string>
+			</array>
+		</dict>
 	</array>
 </dict>
 </plist>
