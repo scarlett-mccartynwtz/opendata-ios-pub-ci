@@ -1,0 +1,25 @@
+name: probe-runners
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  p:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, macos-15, macos-13, xcode-27]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - name: Probe env
+        run: |
+          echo "RUNNER=${{ matrix.runner }} ARCH=$(uname -m)"
+          ls -d /Applications/Xcode*.app || true
+          for x in /Applications/Xcode_27.1.app /Applications/Xcode_27.app /Applications/Xcode.app; do
+            if [ -d "$x" ]; then
+              echo "=== $x ==="
+              DEVELOPER_DIR="$x/Contents/Developer" xcodebuild -version || true
+              DEVELOPER_DIR="$x/Contents/Developer" xcodebuild -sdk iphoneos -version ProductVersion || true
+            fi
+          done
