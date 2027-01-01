@@ -14,7 +14,7 @@ struct StudioNavIcon: View {
             var c = ctx
             c.translateBy(x: (size.width - 24 * s) / 2, y: (size.height - 24 * s) / 2)
             c.scaleBy(x: s, y: s)
-            let style = StrokeStyle(lineWidth: 1.9, lineCap: .round, lineJoin: .round)
+            let style = StrokeStyle(lineWidth: 2.4, lineCap: .round, lineJoin: .round)
 
             switch dest {
             case .home:
@@ -593,7 +593,7 @@ struct StudioBoilerPanel: View {
         VStack(spacing: 0) {
             HStack {
                 Text(heading)
-                    .font(.system(size: regular ? 16 : 14, weight: regular ? .medium : .regular))
+                    .font(.system(size: regular ? 16 : 14, weight: .medium))
                     .foregroundColor(Theme.studioMuted(scheme))
                 Spacer()
                 StudioSwitch(isOn: boilerOn, disabled: !enabled) { onToggle(!boilerOn) }
@@ -628,7 +628,7 @@ struct StudioBoilerPanel: View {
 
             HStack(spacing: 0) {
                 Button { onStep(-1) } label: {
-                    Text("−").font(.system(size: regular ? 20 : 18, weight: .regular))
+                    Text("−").font(.system(size: regular ? 20 : (compact ? 18 : 20), weight: .regular))
                         .foregroundColor(Theme.studioInk(scheme))
                         .frame(width: regular ? 56 : (compact ? 38 : 48), height: regular ? 56 : (compact ? 40 : 48))
                         .background(Theme.studioCard(scheme))
@@ -639,7 +639,7 @@ struct StudioBoilerPanel: View {
                 .disabled(!enabled)
 
                 Text("目标 \(targetC) °C")
-                    .font(.system(size: regular ? 16 : (compact ? 12 : 15), weight: .medium))
+                    .font(.system(size: regular ? 16 : (compact ? 12 : 16), weight: .medium))
                     .foregroundColor(Theme.studioInk(scheme))
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
@@ -647,7 +647,7 @@ struct StudioBoilerPanel: View {
                     .frame(maxWidth: .infinity)
 
                 Button { onStep(1) } label: {
-                    Text("+").font(.system(size: regular ? 20 : 18, weight: .regular))
+                    Text("+").font(.system(size: regular ? 20 : (compact ? 18 : 20), weight: .regular))
                         .foregroundColor(Theme.studioInk(scheme))
                         .frame(width: regular ? 56 : (compact ? 38 : 48), height: regular ? 56 : (compact ? 40 : 48))
                         .background(Theme.studioCard(scheme))

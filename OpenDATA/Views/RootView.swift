@@ -1120,13 +1120,13 @@ struct RootView: View {
         let base = VStack(spacing: 2) {
             StudioNavIcon(dest: item, color: tint).frame(width: 20, height: 20)
             Text(item.label)
-                .font(.system(size: 10.5, weight: isActive ? .bold : .medium))
+                .font(.system(size: 11, weight: isActive ? .bold : .medium))
                 .foregroundColor(tint)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
         }
         .frame(maxWidth: .infinity)
-        .frame(minHeight: 44)
+        .frame(minHeight: 48)
         if #available(iOS 26.0, *) {
             if isActive {
                 base

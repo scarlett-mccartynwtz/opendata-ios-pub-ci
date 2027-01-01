@@ -36,11 +36,11 @@ struct HomeView: View {
                     homeViewMode = "machine"
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: "gauge.medium").font(.system(size: isPad ? 12 : 10, weight: .semibold))
-                        Text("机器仪表盘").font(.system(size: isPad ? 13 : 11.5, weight: .semibold))
+                        Image(systemName: "gauge.medium").font(.system(size: isPad ? 15 : 13, weight: .semibold))
+                        Text("机器仪表盘").font(.system(size: isPad ? 15 : 13, weight: .semibold))
                     }
                     .foregroundColor(homeViewMode == "machine" ? Theme.studioOnPrimary(scheme) : Theme.studioMuted(scheme))
-                    .padding(.horizontal, isPad ? 14 : 10).padding(.vertical, isPad ? 6 : 5)
+                    .padding(.horizontal, isPad ? 14 : 12).padding(.vertical, isPad ? 6 : 6)
                     .background(homeViewMode == "machine" ? Theme.studioPrimary(scheme) : Color.clear)
                     .clipShape(Capsule())
                 }
@@ -49,17 +49,18 @@ struct HomeView: View {
                     homeViewMode = "curves"
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: "waveform.path.ecg").font(.system(size: isPad ? 12 : 10, weight: .semibold))
-                        Text("实时曲线图").font(.system(size: isPad ? 13 : 11.5, weight: .semibold))
+                        Image(systemName: "waveform.path.ecg").font(.system(size: isPad ? 15 : 13, weight: .semibold))
+                        Text("实时曲线图").font(.system(size: isPad ? 15 : 13, weight: .semibold))
                     }
                     .foregroundColor(homeViewMode == "curves" ? Theme.studioOnPrimary(scheme) : Theme.studioMuted(scheme))
-                    .padding(.horizontal, isPad ? 14 : 10).padding(.vertical, isPad ? 6 : 5)
+                    .padding(.horizontal, isPad ? 14 : 12).padding(.vertical, isPad ? 6 : 6)
                     .background(homeViewMode == "curves" ? Theme.studioPrimary(scheme) : Color.clear)
                     .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("homeCurveModeBtn")
             }
+            .fixedSize()
             .padding(2)
             .background(Theme.studioCard(scheme))
             .clipShape(Capsule())
@@ -68,6 +69,7 @@ struct HomeView: View {
             if !isPad {
                 Text(homeViewMode == "machine" ? "点预设卡进曲线工作台 · 开泵自动出曲线图" : "")
                     .font(.system(size: 10)).foregroundColor(Theme.studioMuted(scheme))
+                    .lineLimit(1).minimumScaleFactor(0.8)
             }
         }
         .padding(.horizontal, isPad ? 28 : 14).padding(.top, isPad ? 10 : 6).padding(.bottom, isPad ? 4 : 2)
@@ -187,7 +189,7 @@ struct HomeView: View {
         return AnyView(
             VStack(spacing: 0) {
                 machineHeroView(compact: false)
-                    .frame(height: stackBoilers ? 360 : 370)
+                    .frame(height: stackBoilers ? 330 : 340)
                     .overlay(alignment: .topTrailing) {
                         todayMenuButton.padding(4)
                     }
@@ -863,7 +865,7 @@ struct HomeView: View {
                     .padding(.top, 8)
             }
             .padding(EdgeInsets(top: 5, leading: 12, bottom: 8, trailing: 12))
-            .frame(maxWidth: .infinity, minHeight: 65, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: 59, alignment: .topLeading)
             .studioCardStyle(scheme: scheme, radius: 14)
             .contentShape(Rectangle())
         }
@@ -897,7 +899,7 @@ struct HomeView: View {
                     .padding(.top, 8)
             }
             .padding(EdgeInsets(top: 5, leading: 12, bottom: 8, trailing: 12))
-            .frame(maxWidth: .infinity, minHeight: 65, alignment: .topLeading)
+            .frame(maxWidth: .infinity, minHeight: 59, alignment: .topLeading)
             .studioCardStyle(scheme: scheme, radius: 14)
             .contentShape(Rectangle())
         }
