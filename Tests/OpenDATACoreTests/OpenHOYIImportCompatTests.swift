@@ -29,7 +29,7 @@ final class OpenHOYIImportCompatTests: XCTestCase {
         XCTAssertEqual(profile.stages.count, 2)
         XCTAssertEqual(profile.stages[0].pressure, 9.0, accuracy: 0.01)
         XCTAssertEqual(profile.stages[1].pressure, 8.0, accuracy: 0.01)
-        XCTAssertFalse(profile.isPourOverSeq)
+        XCTAssertFalse(profile.isPourOverSeq == true)
         XCTAssertTrue(ProfileCompiler.validationErrors(profile).isEmpty)
     }
 
@@ -131,7 +131,7 @@ final class OpenHOYIImportCompatTests: XCTestCase {
         let p = CurveImportParser.preview(from: json)
         XCTAssertTrue(p.canImportCurves, "手冲编排导入失败: \(p.rejected.map { $0.reason }) \(String(describing: p.parseError))")
         let profile = p.candidates[0].profile
-        XCTAssertTrue(profile.isPourOverSeq)
+        XCTAssertTrue(profile.isPourOverSeq == true)
         XCTAssertEqual(profile.pourOverMode, "machine")
         XCTAssertEqual(profile.stages.count, 3)
         XCTAssertEqual(profile.stages[0].targetWaterMl, 50.0)
