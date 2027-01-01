@@ -68,7 +68,9 @@ final class CurveImportParserTests: XCTestCase {
     }
 
     func testArrayAndBackupExtraction() {
-        let bare = """{"name":"裸曲线","brewTempC":90,"stages":[{"label":"A","duration":10,"priority":"pressure","pressure":7.0}]}"""
+        let bare = """
+{"name":"裸曲线","brewTempC":90,"stages":[{"label":"A","duration":10,"priority":"pressure","pressure":7.0}]}
+"""
         let arr = "[" + basicEnvelope(name: "信封曲线") + "," + bare + "]"
         let pa = CurveImportParser.preview(from: arr)
         XCTAssertNil(pa.parseError)
