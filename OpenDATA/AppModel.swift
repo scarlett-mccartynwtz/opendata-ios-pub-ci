@@ -1555,7 +1555,7 @@ final class AppModel: ObservableObject {
                 self.machine.log("安全自动停泵已确认：\(reason)")
             } else {
                 AudioServicesPlaySystemSound(1005)
-                self.showToast(isLitaReal ? "停泵指令未确认（\(lastErr)），请立即按咖啡机机身停止键！" : "自动停泵连续 3 次未确认：\(lastErr)。请立即按咖啡机机身停止键！")
+                self.showToast(isLitaReal ? "停泵指令未确认（\(lastErr)），请立即按咖啡机机身停止键！" : "自动停泵连续复核仍未确认：\(lastErr)。请立即按咖啡机机身停止键！")
                 self.machine.log("自动停泵未确认：\(reason) · \(lastErr)")
             }
             self.trackerStopInFlight = false

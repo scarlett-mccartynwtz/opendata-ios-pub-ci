@@ -147,7 +147,7 @@ extension DataBrewStopLogic {
     }
 
     /// 假 idle 回退计划：物理上确实在推水但线圈读成 idle 时，按最近自由会话或上次泵通道选择真实停止通道（157 / 150 / 154）。
-    public static func resolveIdleNoopPhysicalFallback(pushingWater: Bool, recentChannelWasFree: Bool, lastPumpCoil: Int = WDG.coilProfileToggle) -> DataBrewStopPlan {
+    public static func resolveIdleNoopPhysicalFallback(pushingWater: Bool, recentChannelWasFree: Bool, lastPumpCoil: Int = WDG.coilProfileToggle) -> DataBrewStopInitialPlan {
         guard pushingWater else { return .idleNoop }
         if recentChannelWasFree || lastPumpCoil == WDG.coilFreeVarToggle { return .zeroAndPulseFree }
         if lastPumpCoil == WDG.coilManualToggle { return .pulseManual }

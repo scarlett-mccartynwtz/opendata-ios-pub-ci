@@ -3341,10 +3341,9 @@ final class MachineManager: ObservableObject {
         return try await work.value
     }
 
-    /// DATA-S 停止专用单帧快读状态（只读 mode 0 或 mode 1 单帧，0.32s 短超时不重试、最多 2 次），返回精确 b0/b1 以区分 182/183/186/188 位
-    /// 停止快读机身状态（覆盖 0/1/2 全部三种读取模式，优先当前后台轮询已验证可用的 statusCoilReadMode）。
+    /// 停止快读机身状态（覆盖 0/1/2 全部三种读取模式，优先当前已验证可用的 statusCoilReadMode；首个有效响应立即返回并锁定该模式）。
     private func readDataStopStatusSnapshot() async -> (status: MachineRunStatus, b0: Int, b1: Int)? {
-        var lastGood: (status: MachineRunStatus, b0: Int, b1: Int)? = nil
+        if isMockMode { return (runStatus, 0, 0) }
         for m in DataBrewStopLogic.statusReadModesForStop(preferred: statusCoilReadMode) {
             if m == 0 {
                 if let req = try? ModbusCodec.readCoils(address: WDG.statusCoilBase, count: WDG.statusCoilCount),
@@ -3352,8 +3351,8 @@ final class MachineManager: ObservableObject {
                    let bytes = try? ModbusCodec.coilBytes(resp), !bytes.isEmpty {
                     let b0 = Int(bytes[0]), b1 = bytes.count > 1 ? Int(bytes[1]) : 0
                     let parsed = ModbusCodec.parseRunStatusBytes(b0: b0, b1: b1)
-                    if parsed != .idle || b0 != 0 || b1 != 0 { statusCoilReadMode = 0; return (parsed, b0, b1) }
-                    lastGood = (parsed, b0, b1)
+                    statusCoilReadMode = 0
+                    return (parsed, b0, b1)
                 }
             } else if m == 1 {
                 if let req = try? ModbusCodec.readCoils(address: WDG.statusCoilBase, count: 16),
@@ -3361,8 +3360,8 @@ final class MachineManager: ObservableObject {
                    let bytes = try? ModbusCodec.coilBytes(resp), bytes.count >= 2 {
                     let b0 = Int(bytes[0]), b1 = Int(bytes[1])
                     let parsed = ModbusCodec.parseRunStatusBytes(b0: b0, b1: b1)
-                    if parsed != .idle || b0 != 0 || b1 != 0 { statusCoilReadMode = 1; return (parsed, b0, b1) }
-                    lastGood = (parsed, b0, b1)
+                    statusCoilReadMode = 1
+                    return (parsed, b0, b1)
                 }
             } else {
                 var m2B0: Int? = nil
@@ -3380,12 +3379,12 @@ final class MachineManager: ObservableObject {
                 if let b0 = m2B0, let c193 = c193On {
                     let b1 = c193 ? 0x08 : 0
                     let parsed = ModbusCodec.parseRunStatusBytes(b0: b0, b1: b1)
-                    if parsed != .idle || b0 != 0 || b1 != 0 { statusCoilReadMode = 2; return (parsed, b0, b1) }
-                    lastGood = (parsed, b0, b1)
+                    statusCoilReadMode = 2
+                    return (parsed, b0, b1)
                 }
             }
         }
-        return lastGood
+        return nil
     }
 
     /// 自由 157 停止前确保 reg15==4（DATA-S 自由启动同样写 reg15=4，157 上升沿仅在 reg15=4 时有效；读失败不阻断脉冲）。
@@ -3401,7 +3400,7 @@ final class MachineManager: ObservableObject {
     private func stopDataBrewingInternal(expectedEpoch: Int) async throws {
         if isMockMode {
             runStatus = .idle
-            mockStopBrew()
+            liveFreeLastSentValues = nil
             return
         }
         let overallDeadline = Date().addingTimeInterval(5.5)
@@ -3412,7 +3411,7 @@ final class MachineManager: ObservableObject {
             snap = await readDataStopStatusSnapshot()
         }
 
-        var plan: DataBrewStopPlan = .idleNoop
+        var plan: DataBrewStopInitialPlan = .idleNoop
         var firstSnapStatus: MachineRunStatus = .idle
         var firstB0: Int = 0
         if let s = snap {
