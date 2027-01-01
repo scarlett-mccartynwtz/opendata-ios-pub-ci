@@ -392,13 +392,30 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private var didRunColdAutoConnect = false
+
     func bootstrapOnAppear() {
         if settings.isMockMode {
             machine.setMockMode(true)
-        } else if settings.autoReconnect && !settings.lastPeripheralID.isEmpty {
-            machine.reconnectLast(savedIDString: settings.lastPeripheralID)
+        } else if !didRunColdAutoConnect, settings.autoReconnect {
+            // 冷启动自动连接每次进程只发起一次：避免 RootView.onAppear 多次触发反复打断握手。
+            // 只要连过机器（有 UUID 或有上次机器名）就自动找回，不再因 UUID 缓存失效而放弃。
+            let savedName = UserDefaults.standard.string(forKey: "opendata.lastMachineName") ?? ""
+            if !settings.lastPeripheralID.isEmpty || !savedName.isEmpty {
+                didRunColdAutoConnect = true
+                machine.reconnectLast(savedIDString: settings.lastPeripheralID)
+            }
         }
         if UserDefaults.standard.bool(forKey: "mcpEnabled") { mcp.start(port: settings.mcpPort) }
+    }
+
+    /// App 从后台切回前台：若开启自动连接、有记忆目标、当前未连接且非用户主动点「断开」导致，自动找回连接。
+    func handleAppDidBecomeActive() {
+        guard !settings.isMockMode, !machine.isMockMode, settings.autoReconnect else { return }
+        guard !machine.isConnected, !machine.isReady, !machine.isAutoConnectSuppressedByUser else { return }
+        let savedName = UserDefaults.standard.string(forKey: "opendata.lastMachineName") ?? ""
+        guard !settings.lastPeripheralID.isEmpty || !savedName.isEmpty else { return }
+        machine.reconnectLast(savedIDString: settings.lastPeripheralID)
     }
 
     var allProfiles: [BrewProfile] {

@@ -4,6 +4,7 @@ import OpenDATACore
 @main
 struct OpenDATAApp: App {
     @StateObject private var model = AppModel()
+    @Environment(\.scenePhase) private var scenePhase
 
     private var preferredScheme: ColorScheme? {
         switch model.settings.appearanceMode {
@@ -24,6 +25,9 @@ struct OpenDATAApp: App {
                 .environmentObject(model.mcp)
                 .environmentObject(model.closedLoop)
                 .preferredColorScheme(preferredScheme)
+                .onChange(of: scenePhase) { phase in
+                    if phase == .active { model.handleAppDidBecomeActive() }
+                }
         }
     }
 }

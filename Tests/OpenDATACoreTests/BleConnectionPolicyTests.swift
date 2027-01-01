@@ -113,6 +113,21 @@ final class BleConnectionPolicyTests: XCTestCase {
             machineIsScanning: false, machineLinkBusy: false, scaleIsConnected: false, scaleIsManualConnecting: false))
     }
 
+    func testAutoConnectNeverReentersWhileConnectingOrReady() {
+        // 完全空闲且开启自动连接：允许发起
+        XCTAssertTrue(BleConnectionPolicy.shouldStartAutoConnect(
+            isConnected: false, isReady: false, linkInProgress: false, hasPendingWork: false, autoReconnect: true))
+        // 已连接/已就绪/GATT 连接中/有排队任务/用户关闭自动重连：一律拒绝重入，绝不打断握手
+        XCTAssertFalse(BleConnectionPolicy.shouldStartAutoConnect(
+            isConnected: true, isReady: true, linkInProgress: true, hasPendingWork: false, autoReconnect: true))
+        XCTAssertFalse(BleConnectionPolicy.shouldStartAutoConnect(
+            isConnected: false, isReady: false, linkInProgress: true, hasPendingWork: false, autoReconnect: true))
+        XCTAssertFalse(BleConnectionPolicy.shouldStartAutoConnect(
+            isConnected: false, isReady: false, linkInProgress: false, hasPendingWork: true, autoReconnect: true))
+        XCTAssertFalse(BleConnectionPolicy.shouldStartAutoConnect(
+            isConnected: false, isReady: false, linkInProgress: false, hasPendingWork: false, autoReconnect: false))
+    }
+
     // MARK: - LITA 提示文案诚实性
 
     func testUncertainModelHintRemovesFalseFirmwarePromise() {

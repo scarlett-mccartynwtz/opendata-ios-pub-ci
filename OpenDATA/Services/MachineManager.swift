@@ -786,8 +786,22 @@ final class MachineManager: ObservableObject {
         isScanning = ble.isScanning
     }
 
+    /// 是否因用户主动点「断开」而暂时抑制自动连接（只读给 App 生命周期恢复判断用）。
+    var isAutoConnectSuppressedByUser: Bool { userInitiatedDisconnect }
+
     func reconnectLast(savedIDString: String) {
         guard !isMockMode else { startMockSimulation(); return }
+        // 幂等守卫：已连接/已就绪/正在 GATT 连接/已有排队任务时绝不重入，绝不把正在进行的握手拆掉重来。
+        guard BleConnectionPolicy.shouldStartAutoConnect(
+            isConnected: isConnected,
+            isReady: isReady,
+            linkInProgress: ble.isLinkInProgress,
+            hasPendingWork: ble.hasPendingBleWork,
+            autoReconnect: autoReconnect
+        ) else {
+            log("自动连接已在进行或已就绪，跳过重复触发")
+            return
+        }
         userInitiatedDisconnect = false
         onMachineBLEPriorityNeeded?()
         let savedName = UserDefaults.standard.string(forKey: "opendata.lastMachineName") ?? ""
@@ -801,20 +815,32 @@ final class MachineManager: ObservableObject {
             ble.startScan()
             isScanning = ble.isScanning || ble.hasPendingBleWork
         }
-        // 冷启动兜底看门狗：14 秒内未进入 GATT 链路（蓝牙慢就绪、缓存异常、首次超时等）自动转广播扫描按名称/MAC 找回。
+        // 冷启动找回兜底：5 秒时若还没进入 GATT 链路（系统缓存慢或失效、蓝牙慢就绪），立即开广播按名称/MAC 找回。
+        // 若已进入 GATT 链路（ble.isLinkInProgress == true）则安静等待；一旦卡住，传输层 25s/20s 超时已改为保证触发
+        // onDisconnected，自动进入 scheduleReconnect 按广播名/MAC + UUID 多轮退避重连，不会再永久卡死只能手动点连接。
         coldReconnectWatchdogTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 14_000_000_000)
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
             guard let self, !Task.isCancelled, !self.userInitiatedDisconnect, self.autoReconnect, !self.isMockMode else { return }
-            guard !self.isReady, !self.ble.isLinkInProgress, !self.isConnected else { return }
-            self.log("冷启动自动重连 14 秒未就绪，转入广播扫描按名称/MAC 找回")
+            guard !self.isReady, !self.isConnected else { return }
+            guard !self.ble.isLinkInProgress else { return }
+            self.log("冷启动 5 秒未进入连接链路，主动广播扫描按名称/MAC 找回")
             self.pendingScanMatchKey = savedName.isEmpty ? nil : savedName
             self.ble.startScan()
             self.isScanning = self.ble.isScanning || self.ble.hasPendingBleWork
             try? await Task.sleep(nanoseconds: 15_000_000_000)
-            guard !Task.isCancelled, !self.isConnected, !self.ble.isLinkInProgress else { return }
+            guard !Task.isCancelled, !self.isConnected, !self.ble.isLinkInProgress, !self.userInitiatedDisconnect else { return }
+            // 15 秒广播找回仍未命中：交给 scheduleReconnect 继续按退避自动重试，而不是彻底放弃等用户手动点。
             self.ble.stopScan()
             self.isScanning = false
-            self.pendingScanMatchKey = nil
+            if !self.ble.hasPendingBleWork {
+                if let targetUUID = UUID(uuidString: candidate) {
+                    self.scheduleReconnect(id: targetUUID)
+                } else {
+                    self.pendingScanMatchKey = savedName.isEmpty ? nil : savedName
+                    self.ble.startScan()
+                    self.isScanning = self.ble.isScanning || self.ble.hasPendingBleWork
+                }
+            }
         }
     }
 

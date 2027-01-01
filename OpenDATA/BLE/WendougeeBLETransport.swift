@@ -227,9 +227,12 @@ final class WendougeeBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphe
         guard central.state == .poweredOn else { return }
         stopScan()
 
-        if let old = connectedPeripheral, old.identifier != id, old.state != .disconnected {
+        if let old = connectedPeripheral, old.state != .disconnected {
             central.cancelPeripheralConnection(old)
         }
+        // 重发连接前先清空旧外设引用与意图标记，杜绝卡在 connecting 的旧对象让状态判断失真
+        connectedPeripheral = nil
+        intendedPeripheralID = nil
 
         var target = peripherals[id]
         if target == nil {
@@ -277,8 +280,17 @@ final class WendougeeBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphe
         cancelConnectTimeout()
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.connectedPeripheral?.identifier == p.identifier, !self.readyNotified else { return }
-            self.onError?("连接握手超时：请确认已退出温豆季官方 App（后台也划掉）并靠近机器")
+            self.onError?("连接握手超时，正在自动重试并扫描找回…")
+            self.cancelConnectTimeout()
+            self.cleanupSession()
+            // 先置空目标标识，使随后 cancelPeripheralConnection 引起的迟到 didDisconnect/didFailToConnect
+            // 被 isCurrentLinkPeripheral 忽略，绝不会二次回调 onDisconnected。
+            self.connectedPeripheral = nil
+            self.intendedPeripheralID = nil
             self.central.cancelPeripheralConnection(p)
+            // 主动保证恰好一次失败/断开通知：iOS 取消 connecting 状态外设时经常不回调任何 delegate，
+            // 若不主动通知，底层连接标志会永久卡死、上层收不到 onDisconnected 而永不自动重连（只能手动点连接）。
+            self.onDisconnected?(p.identifier, NSError(domain: "OpenDATABLE", code: -10, userInfo: [NSLocalizedDescriptionKey: "连接握手超时"]))
         }
         connectTimeoutWork = item
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
@@ -479,6 +491,7 @@ final class WendougeeBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphe
         cancelConnectTimeout()
         cleanupSession()
         if connectedPeripheral === peripheral { connectedPeripheral = nil }
+        intendedPeripheralID = nil
         onDisconnected?(peripheral.identifier, error)
     }
 
@@ -488,6 +501,7 @@ final class WendougeeBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphe
         cancelConnectTimeout()
         cleanupSession()
         if connectedPeripheral === peripheral { connectedPeripheral = nil }
+        intendedPeripheralID = nil
         onDisconnected?(peripheral.identifier, error)
     }
 

@@ -106,6 +106,19 @@ public enum BleConnectionPolicy {
         return .nextAttempt
     }
 
+    /// 冷启动/回前台自动连接启动守卫：只有当前未连接、未就绪、底层无在途 GATT 连接且无排队任务时才允许发起，
+    /// 防止 SwiftUI onAppear / scenePhase 多次触发把正在进行的握手拆掉重来。
+    public static func shouldStartAutoConnect(
+        isConnected: Bool,
+        isReady: Bool,
+        linkInProgress: Bool,
+        hasPendingWork: Bool,
+        autoReconnect: Bool
+    ) -> Bool {
+        if !autoReconnect { return false }
+        return !isConnected && !isReady && !linkInProgress && !hasPendingWork
+    }
+
     /// 秤后台自动连接（非用户手动发起的连秤）是否应当暂停/让路。
     public static func shouldPauseScaleBackgroundAutoConnect(
         machineIsScanning: Bool,

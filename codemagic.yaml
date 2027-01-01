@@ -77,7 +77,7 @@ workflows:
           bld = pl.get("CFBundleVersion", "")
           print("Info.plist version:", ver, bld, "DTSDKName:", sdk)
           assert sdk.startswith("iphoneos27") or (sdk.startswith("iphoneos") and float(sdk.replace("iphoneos", "")) >= 27.0), f"Bad SDK {sdk}"
-          assert ver == "0.13.4" and bld == "93", f"Version mismatch {ver} ({bld})"
+          assert ver == "0.13.5" and bld == "94", f"Version mismatch {ver} ({bld})"
           PY
           ls -la "$APP"/AppIcon*.png
           python3 - << 'PY'
