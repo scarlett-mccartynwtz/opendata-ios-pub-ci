@@ -236,8 +236,14 @@ final class AppModel: ObservableObject {
             }
         }
         scale.shouldYieldToBridgeScale = { [weak self] in
-            guard let self, let name = self.machine.connectedScaleName, !name.isEmpty else { return false }
-            return true
+            guard let self else { return false }
+            if let name = self.machine.connectedScaleName, !name.isEmpty { return true }
+            // 咖啡机正在扫描或正在 GATT 连接/Modbus 握手时，电子秤后台自动重连也必须让路，防多 central 抢射频与连接调度
+            return self.machine.isMachineLinkBusyForBlePriority
+        }
+        machine.onMachineBLEPriorityNeeded = { [weak self] in
+            guard let self else { return }
+            self.scale.pauseAutoConnectForMachineBLE()
         }
         machine.isDirectScaleActiveForBridgeMutex = { [weak self] in
             guard let self else { return false }

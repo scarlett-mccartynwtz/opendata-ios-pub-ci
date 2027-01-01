@@ -1185,7 +1185,7 @@ struct MachineConnectSheet: View {
             List {
                 Section {
                     if machine.discovered.isEmpty {
-                        Text(machine.isMockMode ? "当前处于演示模式（设置里可关闭演示模式以连接真机）" : "正在扫描附近的温豆季 DATA / LITA…")
+                        Text(machine.isMockMode ? "当前处于演示模式（设置里可关闭演示模式以连接真机）" : (machine.isScanning ? "正在扫描附近的温豆季 DATA-S / LITA…" : "暂未在扫描，点右上角「重新扫描」"))
                             .font(.subheadline).foregroundColor(Theme.studioMuted(scheme))
                     }
                     ForEach(machine.discovered) { dev in
@@ -1214,8 +1214,8 @@ struct MachineConnectSheet: View {
                                         Text("RSSI \(dev.rssi) dBm · \(dev.shortID)")
                                             .font(.caption2).foregroundColor(Theme.studioMuted(scheme))
                                         if resolved.isUncertain {
-                                            Text("广播名未含型号，暂按 \(resolved.model.displayName)；连接后按固件核对，点右侧可指定")
-                                                .font(.caption2).foregroundColor(.orange).lineLimit(1)
+                                            Text(BleConnectionPolicy.uncertainModelHint)
+                                                .font(.caption2).foregroundColor(.orange).lineLimit(2)
                                         }
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)

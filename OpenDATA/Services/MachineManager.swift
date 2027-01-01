@@ -370,6 +370,16 @@ final class MachineManager: ObservableObject {
     private var controlStream = ControlFrameStream()
     private var pollTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    private var coldReconnectWatchdogTask: Task<Void, Never>?
+    private var cacheMissRecoveryWork: DispatchWorkItem?
+    /// 咖啡机开始扫描/连接/自动重连时通知 AppModel，让电子秤后台自动连接立即让路，避免多 central 抢占蓝牙调度。
+    var onMachineBLEPriorityNeeded: (() -> Void)?
+
+    /// 咖啡机当前是否处于扫描或连接/握手活跃期（供电子秤后台自动重连持续让路判断）。
+    var isMachineLinkBusyForBlePriority: Bool {
+        if isMockMode { return false }
+        return isScanning || ble.isLinkInProgress || ble.hasPendingBleWork || (isConnected && !isReady)
+    }
     private var pollCounter = 0
     private var telemetryWordCount = WDG.telemetryCount
     private var initFailureAttempts = 0
@@ -438,8 +448,20 @@ final class MachineManager: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.centralStateText = self.ble.stateDescription
-                self.isScanning = self.ble.isScanning
-                if state != .poweredOn { self.stopScan() }
+                switch state {
+                case .poweredOn:
+                    // 蓝牙恢复已开启：自动清除残留的过渡态横幅（如「蓝牙初始化中」），业务报警绝不清除
+                    if BleConnectionPolicy.isTransientBleBanner(self.errorBanner) {
+                        self.errorBanner = nil
+                    }
+                    self.isScanning = self.ble.isScanning || self.ble.hasPendingBleWork
+                case .poweredOff, .unauthorized, .unsupported:
+                    self.isScanning = false
+                    self.stopScan()
+                default:
+                    // .unknown / .resetting 不调用 stopScan，避免清掉正在排队的扫描意图
+                    self.isScanning = self.ble.isScanning || self.ble.hasPendingBleWork
+                }
             }
         }
         ble.onDiscovered = { [weak self] d in
@@ -453,11 +475,9 @@ final class MachineManager: ObservableObject {
                 }
                 self.discovered.sort { ($0.isLikelyData ? 0 : 1, -$0.rssi) < ($1.isLikelyData ? 0 : 1, -$1.rssi) }
                 // 重连兜底：UUID 缓存失效时按广播名/MAC 后缀找回同一台机器
-                if let key = self.pendingScanMatchKey, !self.isConnected, !self.userInitiatedDisconnect {
-                    let mac = UserDefaults.standard.string(forKey: "opendata.lastMachineMAC") ?? ""
-                    let matchByMAC = !mac.isEmpty && WendougeeDiscovery.macSuffix(d.name) == mac
-                    let matchByName = !key.isEmpty && d.name == key
-                    if matchByMAC || matchByName {
+                let mac = UserDefaults.standard.string(forKey: "opendata.lastMachineMAC") ?? ""
+                if (self.pendingScanMatchKey != nil || !mac.isEmpty), !self.isConnected, !self.ble.isLinkInProgress, !self.userInitiatedDisconnect, self.isScanning {
+                    if BleConnectionPolicy.matchesReconnectTarget(discoveredName: d.name, targetName: self.pendingScanMatchKey ?? "", targetMAC: mac) {
                         self.log("扫描已找回目标机器 \(d.name)，自动重连")
                         self.pendingScanMatchKey = nil
                         self.ble.stopScan()
@@ -530,9 +550,41 @@ final class MachineManager: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.log("BLE: \(msg)")
+                self.isScanning = self.ble.isScanning || (self.ble.hasPendingBleWork && self.ble.isPoweredOn)
                 if !self.isReady { self.errorBanner = msg }
             }
         }
+        ble.onConnectTargetUnavailable = { [weak self] id in
+            Task { @MainActor in
+                guard let self, !self.userInitiatedDisconnect, !self.isMockMode else { return }
+                self.log("系统外设缓存未命中 \(id.uuidString.prefix(8))，自动转广播扫描按名称/MAC 找回")
+                self.beginBroadcastRecoveryForTarget()
+            }
+        }
+    }
+
+    /// 缓存 UUID 直连失败后按上次广播名/MAC 自动广播找回（不写死系统缓存错误横幅）。
+    private func beginBroadcastRecoveryForTarget() {
+        let savedName = UserDefaults.standard.string(forKey: "opendata.lastMachineName") ?? ""
+        pendingScanMatchKey = savedName.isEmpty ? nil : savedName
+        if !BleConnectionPolicy.isTransientBleBanner(errorBanner) && errorBanner != nil {
+            // 保留真实业务错误
+        } else {
+            errorBanner = "正在扫描找回上次的咖啡机…"
+        }
+        ble.startScan()
+        isScanning = ble.isScanning || ble.hasPendingBleWork
+        cacheMissRecoveryWork?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            guard !self.isConnected, !self.ble.isLinkInProgress, !self.userInitiatedDisconnect else { return }
+            self.ble.stopScan()
+            self.isScanning = false
+            self.pendingScanMatchKey = nil
+            self.errorBanner = "暂未通过广播找到上次的咖啡机：请确认机器已开机并靠近手机，然后点「连接」手动选择"
+        }
+        cacheMissRecoveryWork = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 18.0, execute: item)
     }
 
     func log(_ message: String) {
@@ -683,15 +735,21 @@ final class MachineManager: ObservableObject {
     func startScan(expanded: Bool = false) {
         userInitiatedDisconnect = false
         reconnectTask?.cancel()
+        coldReconnectWatchdogTask?.cancel()
+        cacheMissRecoveryWork?.cancel()
         pendingScanMatchKey = nil
+        if BleConnectionPolicy.isTransientBleBanner(errorBanner) {
+            errorBanner = nil
+        }
         if isMockMode {
             startMockSimulation()
             return
         }
+        onMachineBLEPriorityNeeded?()
         discovered.removeAll()
         ble.startScan()
-        isScanning = true
-        log("开始全量扫描温豆季咖啡机（识别 WDG_Data_ / Wendougee 广播名）")
+        isScanning = ble.isScanning || ble.hasPendingBleWork
+        log("开始全量扫描温豆季咖啡机（识别 WDG_Data_ / Wendougee / LITA 广播名）")
     }
 
     func stopScan() {
@@ -703,12 +761,14 @@ final class MachineManager: ObservableObject {
         resolveModelBeforeConnecting(peripheralID: peripheralID)
         userInitiatedDisconnect = false
         reconnectTask?.cancel()
+        coldReconnectWatchdogTask?.cancel()
+        cacheMissRecoveryWork?.cancel()
         if !keepTargetMatch { pendingScanMatchKey = nil }
         initFailureAttempts = 0
         if isMockMode { setMockMode(false) }
         lastPeripheralID = peripheralID
         onLastPeripheral?(peripheralID)
-        if let name = discovered.first(where: { $0.id == peripheralID })?.name {
+        if let name = discovered.first(where: { $0.id == peripheralID })?.name ?? lastKnownNameByID[peripheralID] {
             UserDefaults.standard.set(name, forKey: "opendata.lastMachineName")
             if let mac = WendougeeDiscovery.macSuffix(name) {
                 UserDefaults.standard.set(mac, forKey: "opendata.lastMachineMAC")
@@ -720,20 +780,41 @@ final class MachineManager: ObservableObject {
         errorBanner = nil
         statusCoilReadMode = 0
         lastLoggedStatusCoilMode = -1
+        onMachineBLEPriorityNeeded?()
         log("正在连接 \(peripheralID.uuidString.prefix(8))…")
         ble.connect(id: peripheralID)
+        isScanning = ble.isScanning
     }
 
     func reconnectLast(savedIDString: String) {
         guard !isMockMode else { startMockSimulation(); return }
         userInitiatedDisconnect = false
+        onMachineBLEPriorityNeeded?()
         let savedName = UserDefaults.standard.string(forKey: "opendata.lastMachineName") ?? ""
         pendingScanMatchKey = savedName.isEmpty ? nil : savedName
+        coldReconnectWatchdogTask?.cancel()
         let candidate = lastPeripheralID?.uuidString ?? savedIDString
         if let id = UUID(uuidString: candidate), !savedIDString.isEmpty {
             connect(peripheralID: id, keepTargetMatch: true)
         } else {
+            pendingScanMatchKey = savedName.isEmpty ? nil : savedName
             ble.startScan()
+            isScanning = ble.isScanning || ble.hasPendingBleWork
+        }
+        // 冷启动兜底看门狗：14 秒内未进入 GATT 链路（蓝牙慢就绪、缓存异常、首次超时等）自动转广播扫描按名称/MAC 找回。
+        coldReconnectWatchdogTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 14_000_000_000)
+            guard let self, !Task.isCancelled, !self.userInitiatedDisconnect, self.autoReconnect, !self.isMockMode else { return }
+            guard !self.isReady, !self.ble.isLinkInProgress, !self.isConnected else { return }
+            self.log("冷启动自动重连 14 秒未就绪，转入广播扫描按名称/MAC 找回")
+            self.pendingScanMatchKey = savedName.isEmpty ? nil : savedName
+            self.ble.startScan()
+            self.isScanning = self.ble.isScanning || self.ble.hasPendingBleWork
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard !Task.isCancelled, !self.isConnected, !self.ble.isLinkInProgress else { return }
+            self.ble.stopScan()
+            self.isScanning = false
+            self.pendingScanMatchKey = nil
         }
     }
 
@@ -752,6 +833,11 @@ final class MachineManager: ObservableObject {
     func disconnect() {
         cancelLinkSelfRecovery()
         userInitiatedDisconnect = true
+        coldReconnectWatchdogTask?.cancel()
+        coldReconnectWatchdogTask = nil
+        cacheMissRecoveryWork?.cancel()
+        cacheMissRecoveryWork = nil
+        pendingScanMatchKey = nil
         freeTransitionToken = UUID()
         isFreeModeTransitioning = false
         preFreeTransitionStatus = .idle
@@ -779,24 +865,59 @@ final class MachineManager: ObservableObject {
 
     private func scheduleReconnect(id: UUID) {
         reconnectTask?.cancel()
+        onMachineBLEPriorityNeeded?()
         reconnectTask = Task { [weak self] in
-            for attempt in 1...6 {
-                let delaySec = min(2 + attempt * 2, 10)
-                try? await Task.sleep(nanoseconds: UInt64(delaySec) * 1_000_000_000)
-                guard let self, !Task.isCancelled, !self.userInitiatedDisconnect, !self.isConnected, !self.isMockMode else { return }
+            for attempt in 1...BleConnectionPolicy.reconnectMaxAttempts {
+                guard let self, !Task.isCancelled, !self.userInitiatedDisconnect, self.autoReconnect, !self.isMockMode, !(self.isConnected && self.isReady) else { return }
                 self.log("自动重连第 \(attempt) 次")
+                self.onMachineBLEPriorityNeeded?()
                 let savedName = UserDefaults.standard.string(forKey: "opendata.lastMachineName") ?? ""
                 self.pendingScanMatchKey = savedName.isEmpty ? nil : savedName
-                self.ble.connect(id: id)
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
-                if self.isConnected && self.isReady { self.pendingScanMatchKey = nil; return }
-                // UUID 直连未连上时，开启 6 秒广播扫描按名称/MAC 兜底找回
-                if !self.isConnected, self.pendingScanMatchKey != nil {
+
+                // 有名称/MAC 线索时先短时扫描（最多 4s）定位当前真实广播 UUID，解决换证书/缓存清理后旧 UUID 失效；
+                // 一旦 onDiscovered 自动匹配连上（ble.isLinkInProgress 变 true 或 reconnectTask 被手动 connect 取消），立即停扫转入看护。
+                if !savedName.isEmpty || !(UserDefaults.standard.string(forKey: "opendata.lastMachineMAC") ?? "").isEmpty {
                     self.ble.startScan()
-                    try? await Task.sleep(nanoseconds: 6_000_000_000)
+                    self.isScanning = self.ble.isScanning
+                    for _ in 0..<8 {
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                        if Task.isCancelled || self.userInitiatedDisconnect || !self.autoReconnect {
+                            self.ble.stopScan()
+                            return
+                        }
+                        if self.isConnected || self.ble.isLinkInProgress { break }
+                    }
                     self.ble.stopScan()
+                    self.isScanning = false
                 }
-                if self.isConnected && self.isReady { self.pendingScanMatchKey = nil; return }
+                if Task.isCancelled || self.userInitiatedDisconnect || !self.autoReconnect { return }
+
+                // 仅在底层未处于连接/会话推进时才发起直连，绝不把刚匹配上的连接覆盖重发
+                if !(self.isConnected && self.isReady) && !self.ble.isLinkInProgress {
+                    self.ble.connect(id: id)
+                }
+
+                // 看护本轮尝试：遵守 reconnectMinHandshakeWindowSeconds（18s），绝不在旧版 4s 处打断握手
+                var elapsed = 0.0
+                while elapsed < 26.0 {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard !Task.isCancelled, !self.userInitiatedDisconnect, self.autoReconnect, !self.isMockMode else { return }
+                    elapsed += 1.0
+                    let step = BleConnectionPolicy.reconnectStep(
+                        isConnected: self.isConnected,
+                        isReady: self.isReady,
+                        linkInProgress: self.ble.isLinkInProgress,
+                        elapsedInAttempt: elapsed,
+                        attempt: attempt,
+                        maxAttempts: BleConnectionPolicy.reconnectMaxAttempts,
+                        minWindow: BleConnectionPolicy.reconnectMinHandshakeWindowSeconds
+                    )
+                    if step == .done || step == .nextAttempt { break }
+                }
+                if self.isConnected && self.isReady {
+                    self.pendingScanMatchKey = nil
+                    return
+                }
             }
             self?.pendingScanMatchKey = nil
         }
@@ -834,6 +955,11 @@ final class MachineManager: ObservableObject {
             isConnected = true
             initFailureAttempts = 0
             errorBanner = nil
+            coldReconnectWatchdogTask?.cancel()
+            coldReconnectWatchdogTask = nil
+            cacheMissRecoveryWork?.cancel()
+            cacheMissRecoveryWork = nil
+            pendingScanMatchKey = nil
             log("初始化完成：固件 \(firmwareVersion.map(String.init) ?? "未知")，曲线格式 \(effectiveFormat.label)，供水 \(isSupplyMode ? "上水(缺水报警关)" : "水箱")")
             startPollingLoop()
             if ble.hasControlChannel {
@@ -853,7 +979,7 @@ final class MachineManager: ObservableObject {
                 ble.disconnect()
                 isConnected = false
                 isReady = false
-                errorBanner = "蓝牙已连上但机器未回复 Modbus 数据：请彻底退出温豆季 E-Bar App（含后台卡片）后重连，若仍不行请开关一次机器电源。"
+                errorBanner = "蓝牙已连上但机器未回复 Modbus 数据：请彻底退出温豆季官方 App（含后台卡片）后重连；若这台是 LITA 请在连接列表右侧胶囊先选准 LITA BA / LA / BR / LR 再连。"
             }
         }
     }
@@ -4121,7 +4247,7 @@ final class MachineManager: ObservableObject {
     private func sendControlFrame(_ data: Data) async throws {
         if isMockMode { simulateControlFrame(data); return }
         guard isConnected else { throw ModbusProtocolError.deviceNotReady("机器未连接") }
-        ble.writeControl(data)
+        guard ble.writeControl(data) else { throw ModbusProtocolError.deviceNotReady("机器控制通道未就绪") }
         try? await Task.sleep(nanoseconds: 150_000_000)
     }
 

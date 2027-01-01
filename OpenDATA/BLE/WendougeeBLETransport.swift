@@ -37,6 +37,15 @@ final class WendougeeBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphe
     var onControlData: ((Data) -> Void)?
     var onError: ((String) -> Void)?
     var onScanningChanged: ((Bool) -> Void)?
+    /// 按 UUID 直连时系统外设缓存未命中（自签覆盖/换证书更新或系统清缓存后常见），通知上层转广播扫描找回。
+    var onConnectTargetUnavailable: ((UUID) -> Void)?
+
+    private var pendingScanRequest = false
+    private var pendingConnectID: UUID? = nil
+    private var powerWaitWork: DispatchWorkItem?
+    private var scanIntended = false
+    private var scanLivenessWork: DispatchWorkItem?
+    private var intendedPeripheralID: UUID? = nil
 
     private struct OutboundFrame {
         var data: Data
@@ -57,7 +66,8 @@ final class WendougeeBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphe
     private var readyNotified = false
     private var subscribing = false
     private var discoveredAllServicesFallback = false
-    private var pendingCharServices = 0
+    private var pendingServiceInstances: [CBService] = []
+    private var didFallbackAllCharacteristics = false
     private var readyCallbackWorkItem: DispatchWorkItem?
 
     private var connectTimeoutWork: DispatchWorkItem?
@@ -76,6 +86,9 @@ final class WendougeeBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphe
 
     var isPoweredOn: Bool { central.state == .poweredOn }
     var isScanning: Bool { central.isScanning }
+    /// 底层是否仍持有正在连接或握手/会话中的外设（上层自动重连据此避免在握手窗口内误打断链路）。
+    var isLinkInProgress: Bool { connectedPeripheral != nil }
+    var hasPendingBleWork: Bool { pendingConnectID != nil || pendingScanRequest }
     var hasControlChannel: Bool { controlChar != nil }
     var stateDescription: String {
         switch central.state {
@@ -91,10 +104,81 @@ final class WendougeeBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphe
     // MARK: - 扫描
 
     func startScan() {
-        guard central.state == .poweredOn else { onError?(stateDescription); return }
+        let st = central.state.blePolicyState
+        if let err = BleConnectionPolicy.immediateError(for: st) {
+            pendingScanRequest = false
+            stopScanLivenessMonitor()
+            onScanningChanged?(false)
+            onError?(err)
+            return
+        }
+        if st != .poweredOn {
+            // .unknown / .resetting 过渡态：排队等 .poweredOn 后自动执行，不再立即报「蓝牙初始化中」错误黄条。
+            pendingScanRequest = true
+            pendingConnectID = nil
+            armPowerWaitWatchdog()
+            onScanningChanged?(true)
+            return
+        }
+        pendingScanRequest = false
+        pendingConnectID = nil
+        performScan()
+    }
+
+    private func performScan() {
+        guard central.state == .poweredOn else { return }
+        pendingScanRequest = false
+        powerWaitWork?.cancel()
+        powerWaitWork = nil
+        scanIntended = true
         // DATA-S / LITA 实测广播只带本地名，按 1910 服务过滤会漏掉机器；全量扫描后在 didDiscover 里严格过滤。
         central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
         onScanningChanged?(true)
+        scheduleScanLivenessCheck()
+    }
+
+    private func scheduleScanLivenessCheck() {
+        scanLivenessWork?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.scanIntended else { return }
+            guard self.central.state == .poweredOn else {
+                self.stopScanLivenessMonitor()
+                self.onScanningChanged?(false)
+                return
+            }
+            // iOS 上多个 CBCentralManager 共享扫描调度（如秤/磨豆机后台重连发起连接）时，系统可能静默停掉本 central 的扫描。
+            // 只要扫描意图仍在而底层 isScanning 已为 false，立即自动恢复扫描。
+            if !self.central.isScanning {
+                self.central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+            }
+            self.onScanningChanged?(self.central.isScanning)
+            self.scheduleScanLivenessCheck()
+        }
+        scanLivenessWork = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: item)
+    }
+
+    private func stopScanLivenessMonitor() {
+        scanIntended = false
+        scanLivenessWork?.cancel()
+        scanLivenessWork = nil
+    }
+
+    private func armPowerWaitWatchdog() {
+        powerWaitWork?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let st = self.central.state.blePolicyState
+            guard st != .poweredOn else { return }
+            guard self.pendingScanRequest || self.pendingConnectID != nil else { return }
+            self.pendingScanRequest = false
+            self.pendingConnectID = nil
+            self.powerWaitWork = nil
+            self.onScanningChanged?(false)
+            self.onError?(BleConnectionPolicy.powerWaitTimeoutError(for: st))
+        }
+        powerWaitWork = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + BleConnectionPolicy.powerOnDeferTimeoutSeconds, execute: item)
     }
 
     func startExpandedScan() {
@@ -102,6 +186,14 @@ final class WendougeeBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphe
     }
 
     func stopScan() {
+        pendingScanRequest = false
+        // stopScan 绝不清 pendingConnectID：连接弹窗关闭触发 onDisappear -> stopScan 时，
+        // 已排队等待蓝牙 .poweredOn 的用户连接意图必须继续执行。
+        if pendingConnectID == nil {
+            powerWaitWork?.cancel()
+            powerWaitWork = nil
+        }
+        stopScanLivenessMonitor()
         if central.isScanning { central.stopScan() }
         onScanningChanged?(false)
     }
@@ -109,7 +201,30 @@ final class WendougeeBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphe
     // MARK: - 连接与断开
 
     func connect(id: UUID) {
-        guard central.state == .poweredOn else { onError?(stateDescription); return }
+        let st = central.state.blePolicyState
+        if let err = BleConnectionPolicy.immediateError(for: st) {
+            pendingConnectID = nil
+            onScanningChanged?(false)
+            onError?(err)
+            return
+        }
+        if st != .poweredOn {
+            // .unknown / .resetting：排队保留连接目标，等蓝牙 .poweredOn 自动执行
+            pendingConnectID = id
+            pendingScanRequest = false
+            stopScanLivenessMonitor()
+            if central.isScanning { central.stopScan() }
+            armPowerWaitWatchdog()
+            return
+        }
+        powerWaitWork?.cancel()
+        powerWaitWork = nil
+        pendingConnectID = nil
+        performConnect(id: id)
+    }
+
+    private func performConnect(id: UUID) {
+        guard central.state == .poweredOn else { return }
         stopScan()
 
         if let old = connectedPeripheral, old.identifier != id, old.state != .disconnected {
@@ -124,18 +239,26 @@ final class WendougeeBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphe
             target = central.retrieveConnectedPeripherals(withServices: [serviceCBUUID]).first(where: { $0.identifier == id })
         }
         guard let p = target else {
-            onError?("系统缓存中未找到该设备，请点重新扫描后再连接")
+            // 自签换证书更新 / 系统清缓存后 lastPeripheralID 可能 retrieve 不到：
+            // 交给上层立即转广播扫描按名称/MAC 找回，不再只报「系统缓存中未找到该设备」后干等。
+            onConnectTargetUnavailable?(id)
             return
         }
         cleanupSession()
+        intendedPeripheralID = id
         connectedPeripheral = p
         p.delegate = self
         peripherals[p.identifier] = p
         central.connect(p, options: nil)
-        armConnectTimeout(for: p)
+        armConnectTimeout(for: p, seconds: 25.0)
     }
 
     func disconnect() {
+        pendingConnectID = nil
+        pendingScanRequest = false
+        powerWaitWork?.cancel()
+        powerWaitWork = nil
+        stopScanLivenessMonitor()
         stopScan()
         cancelConnectTimeout()
         cleanupSession()
@@ -150,15 +273,15 @@ final class WendougeeBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphe
         peripherals.removeAll()
     }
 
-    private func armConnectTimeout(for p: CBPeripheral) {
+    private func armConnectTimeout(for p: CBPeripheral, seconds: TimeInterval) {
         cancelConnectTimeout()
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.connectedPeripheral?.identifier == p.identifier, !self.readyNotified else { return }
-            self.onError?("连接握手超时：请确认已退出温豆季 E-Bar App（后台也划掉）并靠近机器")
+            self.onError?("连接握手超时：请确认已退出温豆季官方 App（后台也划掉）并靠近机器")
             self.central.cancelPeripheralConnection(p)
         }
         connectTimeoutWork = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 15.0, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
     }
 
     private func cancelConnectTimeout() {
@@ -180,7 +303,8 @@ final class WendougeeBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphe
         readyNotified = false
         subscribing = false
         discoveredAllServicesFallback = false
-        pendingCharServices = 0
+        pendingServiceInstances.removeAll()
+        didFallbackAllCharacteristics = false
         modbusChar = nil
         controlChar = nil
     }
@@ -191,9 +315,11 @@ final class WendougeeBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphe
         enqueueFrame(data, isModbus: true)
     }
 
-    func writeControl(_ data: Data) {
-        guard controlChar != nil else { return }
+    @discardableResult
+    func writeControl(_ data: Data) -> Bool {
+        guard controlChar != nil, connectedPeripheral != nil else { return false }
         enqueueFrame(data, isModbus: false)
+        return true
     }
 
     private func enqueueFrame(_ data: Data, isModbus: Bool) {
@@ -271,7 +397,40 @@ final class WendougeeBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphe
     // MARK: - CBCentralManagerDelegate
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        onCentralState?(central.state)
+        let state = central.state
+        onCentralState?(state)
+        switch state {
+        case .poweredOn:
+            powerWaitWork?.cancel()
+            powerWaitWork = nil
+            if let pid = pendingConnectID {
+                // 蓝牙就绪后优先补执行排队的连接请求
+                pendingConnectID = nil
+                pendingScanRequest = false
+                performConnect(id: pid)
+            } else if pendingScanRequest {
+                pendingScanRequest = false
+                performScan()
+            }
+        case .poweredOff, .unauthorized, .unsupported:
+            pendingScanRequest = false
+            pendingConnectID = nil
+            powerWaitWork?.cancel()
+            powerWaitWork = nil
+            stopScanLivenessMonitor()
+            onScanningChanged?(false)
+        case .unknown, .resetting:
+            // 蓝牙服务挂载/重置期间保留排队意图；若没在排队，同步真实扫描停止状态
+            if pendingScanRequest || pendingConnectID != nil {
+                onScanningChanged?(pendingScanRequest && pendingConnectID == nil)
+            } else {
+                stopScanLivenessMonitor()
+                onScanningChanged?(false)
+            }
+        @unknown default:
+            stopScanLivenessMonitor()
+            onScanningChanged?(false)
+        }
     }
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
@@ -291,10 +450,18 @@ final class WendougeeBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphe
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        if let intended = intendedPeripheralID, intended != peripheral.identifier {
+            // 用户已改连另一台机器或取消了本次连接，迟到的旧外设连接回调不得抢占会话
+            central.cancelPeripheralConnection(peripheral)
+            return
+        }
+        intendedPeripheralID = peripheral.identifier
         connectedPeripheral = peripheral
         peripheral.delegate = self
         peripherals[peripheral.identifier] = peripheral
         onConnected?(peripheral.identifier, peripheral.name ?? "WDG_Data")
+        // GATT 已连上后给服务发现 + 订阅握手一份全新的完整时间窗，避免弱信号下被 15s 一刀切拆掉
+        armConnectTimeout(for: peripheral, seconds: 20.0)
         // GeeFlow POST_CONNECT_SETTLE_MS：给链路短暂稳定时间再做服务发现
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self, weak peripheral] in
             guard let self, let peripheral, self.connectedPeripheral === peripheral else { return }
@@ -302,7 +469,13 @@ final class WendougeeBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphe
         }
     }
 
+    private func isCurrentLinkPeripheral(_ peripheral: CBPeripheral) -> Bool {
+        if let cur = connectedPeripheral { return cur.identifier == peripheral.identifier }
+        return intendedPeripheralID == peripheral.identifier
+    }
+
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard isCurrentLinkPeripheral(peripheral) else { return }
         cancelConnectTimeout()
         cleanupSession()
         if connectedPeripheral === peripheral { connectedPeripheral = nil }
@@ -310,6 +483,8 @@ final class WendougeeBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphe
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        // 切换机器/重连时旧外设的迟到断开回调绝不能清理新连接会话或触发旧 UUID 的自动重连
+        guard isCurrentLinkPeripheral(peripheral) else { return }
         cancelConnectTimeout()
         cleanupSession()
         if connectedPeripheral === peripheral { connectedPeripheral = nil }
@@ -345,14 +520,22 @@ final class WendougeeBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphe
             peripheral.discoverServices(nil)
             return
         }
-        pendingCharServices = services.count
-        for s in services {
+        let targetServices: [CBService]
+        if let s1910 = services.first(where: { $0.uuid == serviceCBUUID }) {
+            targetServices = [s1910]
+        } else {
+            targetServices = services
+        }
+        pendingServiceInstances = targetServices
+        didFallbackAllCharacteristics = false
+        for s in targetServices {
             peripheral.discoverCharacteristics([modbusUUID, controlUUID], for: s)
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        if pendingCharServices > 0 { pendingCharServices -= 1 }
+        // 按服务实例精确移除，杜绝多服务/重复服务下计数错位提前归零误断开
+        pendingServiceInstances.removeAll { $0 === service }
         if error == nil {
             for c in service.characteristics ?? [] {
                 if c.uuid == modbusUUID { modbusChar = c }
@@ -363,8 +546,18 @@ final class WendougeeBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphe
             beginSubscriptions(on: peripheral, modbus: mc)
             return
         }
-        if modbusChar == nil && pendingCharServices == 0 && !subscribing {
-            onError?("未找到 Modbus 特征 2B10（请确认连接的是温豆季 DATA / DATA-S 咖啡机）")
+        if modbusChar == nil && pendingServiceInstances.isEmpty && !subscribing {
+            // 指定 UUID 过滤发现可能在 iOS 特征缓存下漏返回：兜底做一次全量特征发现再判定
+            if !didFallbackAllCharacteristics {
+                didFallbackAllCharacteristics = true
+                let all = peripheral.services ?? [service]
+                pendingServiceInstances = all
+                for s in all {
+                    peripheral.discoverCharacteristics(nil, for: s)
+                }
+                return
+            }
+            onError?("未找到 Modbus 特征 2B10（请确认连接的是温豆季 DATA-S / LITA 咖啡机）")
             central.cancelPeripheralConnection(peripheral)
         }
     }
@@ -449,11 +642,28 @@ final class WendougeeBLETransport: NSObject, CBCentralManagerDelegate, CBPeriphe
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         if let error { return }
         let data = characteristic.value ?? Data()
-        if characteristic.uuid == modbusUUID { onModbusData?(data) }
-        else if characteristic.uuid == controlUUID { onControlData?(data) }
+        if characteristic.uuid == modbusUUID || (modbusChar != nil && characteristic === modbusChar) {
+            onModbusData?(data)
+        } else if characteristic.uuid == controlUUID || (controlChar != nil && characteristic === controlChar) {
+            onControlData?(data)
+        }
     }
 
     func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
         drainOutbox()
+    }
+}
+
+private extension CBManagerState {
+    var blePolicyState: BlePowerState {
+        switch self {
+        case .unknown: return .unknown
+        case .resetting: return .resetting
+        case .poweredOff: return .poweredOff
+        case .unauthorized: return .unauthorized
+        case .unsupported: return .unsupported
+        case .poweredOn: return .poweredOn
+        @unknown default: return .unknown
+        }
     }
 }

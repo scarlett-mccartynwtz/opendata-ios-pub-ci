@@ -224,13 +224,20 @@ public enum ModbusCodec {
         guard f[1] == expectedFC else { return false }
         switch expectedFC {
         case 0x01, 0x03:
+            let addr = (Int(r[2]) << 8) | Int(r[3])
             let count = (Int(r[4]) << 8) | Int(r[5])
             let expectedBytes = expectedFC == 0x01 ? (count + 7) / 8 : count * 2
             let actualBytes = Int(f[2])
             guard actualBytes >= 1, f.count == actualBytes + 5 else { return false }
-            if expectedFC == 0x03, ((Int(r[2]) << 8) | Int(r[3])) == WDG.telemetryBase, count == 20 {
+            if expectedFC == 0x03, addr == WDG.telemetryBase, count == 20 {
                 // 遥测固件有 20 字（40B）与扩展 22 字（44B）两种响应，避免按请求字数硬卡导致整杯轮询超时
                 return actualBytes == 40 || actualBytes == 44
+            }
+            if expectedFC == 0x03, addr == WDG.configBase, count >= 37 {
+                // 参数区固件存在多回扩展字的情况（parseConfig 已按 w.count >= 37 兼容）：
+                // 握手首帧 refreshConfig 若硬卡恰好 74B 会把多回 2 字的固件直接超时断开。
+                // 只允许偶数字节且不少于请求字数，避免把字节残片误当合法帧。
+                return actualBytes >= expectedBytes && actualBytes % 2 == 0
             }
             return actualBytes == expectedBytes
         case 0x05, 0x06, 0x10:

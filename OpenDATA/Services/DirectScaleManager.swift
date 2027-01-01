@@ -47,6 +47,14 @@ private final class ScaleBLETransport: NSObject, CBCentralManagerDelegate, CBPer
     }
 
     var isScanning: Bool { central.isScanning }
+    var isAutoSearching: Bool { autoConnectSearchTarget != nil }
+
+    func cancelAutoSearchOnly() {
+        autoConnectSearchTarget = nil
+        autoConnectSearchTimeoutTask?.cancel()
+        autoConnectSearchTimeoutTask = nil
+        stopScan()
+    }
 
     func scan() {
         guard central.state == .poweredOn else { onError?("请先开启手机蓝牙并授权蓝牙权限"); return }
@@ -538,6 +546,8 @@ final class DirectScaleManager: ObservableObject {
     private var nextReconnectAt: Date = .distantFuture
     private var reconnectFailureCount = 0
     private var reconnectSupervisorTask: Task<Void, Never>?
+    private var connectingIsAuto = false
+    private var machineBLEPauseUntil: Date = .distantFuture
     var onDirectScaleRemembered: ((DirectScaleCandidate) -> Void)? = nil
     var shouldYieldToBridgeScale: (@MainActor () -> Bool)? = nil
 
@@ -565,6 +575,7 @@ final class DirectScaleManager: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.connectAttempt += 1
+                self.connectingIsAuto = false
                 self.isConnected = false
                 self.isDemoScale = false
                 self.isScanning = false
@@ -583,7 +594,7 @@ final class DirectScaleManager: ObservableObject {
             }
         }
         transport.onReady = { [weak self] k in
-            Task { @MainActor in self?.didBecomeReady(kind: k) }
+            Task { @MainActor in self?.connectingIsAuto = false; self?.didBecomeReady(kind: k) }
         }
         transport.onValue = { [weak self] data in
             Task { @MainActor in self?.handleValue(data) }
@@ -609,6 +620,11 @@ final class DirectScaleManager: ObservableObject {
 
     private func scheduleReconnectAfterDrop() {
         guard !userManualDisconnect, autoReconnectEnabled, !isDemoScale, let target = rememberedCandidate else { return }
+        if Date() < machineBLEPauseUntil {
+            nextReconnectAt = max(nextReconnectAt, machineBLEPauseUntil)
+            statusText = "咖啡机连接/扫描优先，电子秤稍后自动重连 \(target.name)"
+            return
+        }
         reconnectFailureCount = min(8, reconnectFailureCount + 1)
         let backoff: Double
         switch reconnectFailureCount {
@@ -630,7 +646,7 @@ final class DirectScaleManager: ObservableObject {
                 guard self.autoReconnectEnabled, !self.userManualDisconnect, !self.isConnected, !self.isDemoScale,
                       let target = self.rememberedCandidate else { continue }
                 let now = Date()
-                guard now >= self.nextReconnectAt else { continue }
+                guard now >= self.nextReconnectAt, now >= self.machineBLEPauseUntil else { continue }
                 if self.shouldYieldToBridgeScale?() == true {
                     self.nextReconnectAt = now.addingTimeInterval(6.0)
                     continue
@@ -678,12 +694,33 @@ final class DirectScaleManager: ObservableObject {
         connectInternal(candidate: candidate, isAuto: false)
     }
 
+    /// 咖啡机开始扫描/连接/自动重连时调用：暂停秤的「后台自动重连」让出射频与 GATT 连接调度。
+    /// 不打断用户手动点的连秤（connectingIsAuto == false），也不断开已经连好的秤。
+    func pauseAutoConnectForMachineBLE() {
+        guard !isConnected, !isDemoScale else { return }
+        let now = Date()
+        machineBLEPauseUntil = now.addingTimeInterval(BleConnectionPolicy.scaleAutoConnectYieldSeconds)
+        nextReconnectAt = max(nextReconnectAt, machineBLEPauseUntil)
+        if connectingIsAuto {
+            connectAttempt += 1
+            connectingIsAuto = false
+            connectingCandidateID = nil
+            transport.disconnect()
+            // transport.disconnect() 同步触发 onDisconnected -> scheduleReconnectAfterDrop，已遵守 machineBLEPauseUntil
+            nextReconnectAt = machineBLEPauseUntil
+            statusText = "咖啡机连接/扫描优先，电子秤稍后自动重连"
+        } else if transport.isAutoSearching {
+            transport.cancelAutoSearchOnly()
+        }
+    }
+
     private func connectInternal(candidate: DirectScaleCandidate, isAuto: Bool) {
         disconnectDemoOnly()
         stopAcaiaSession()
         acaiaLivenessNotice = nil
         pendingAdvertisedName = candidate.name
         connectAttempt += 1
+        connectingIsAuto = isAuto
         let myAttempt = connectAttempt
         isScanning = false
         kind = candidate.kind

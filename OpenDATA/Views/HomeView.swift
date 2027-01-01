@@ -132,6 +132,15 @@ struct HomeView: View {
             if let err = machine.errorBanner, !err.isEmpty {
                 HStack(spacing: 8) {
                     Text(err).font(.caption).foregroundColor(Theme.dangerRed).frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        machine.errorBanner = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 14))
+                            .foregroundColor(Theme.muted)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭提示")
                 }
                 .padding(10)
                 .background(Theme.warningBg)
