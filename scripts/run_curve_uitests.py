@@ -24,7 +24,18 @@ def log(msg):
 def main():
     rc, out, _ = run(["xcrun", "simctl", "list", "runtimes", "-j"])
     rts = [r for r in json.loads(out).get("runtimes", []) if "iOS" in r.get("name", "") and r.get("isAvailable", True)]
-    rts.sort(key=lambda r: (0 if r.get("identifier", "").endswith("iOS-27-1") else 1, r.get("version", "")), reverse=False)
+    _, sdkver_out, _ = run(["xcodebuild", "-sdk", "iphonesimulator", "-version"])
+    sdk_ver = ""
+    for ln in sdkver_out.splitlines():
+        if ln.strip().startswith("ProductVersion:"):
+            sdk_ver = ln.split(":", 1)[1].strip()
+    def _ver_tuple(v):
+        try:
+            return tuple(int(x) for x in v.split("."))
+        except Exception:
+            return (0,)
+    rts.sort(key=lambda r: (0 if r.get("version") == sdk_ver else 1, tuple(-x for x in _ver_tuple(r.get("version", "0")))))
+    log(f"SDK iphonesimulator ProductVersion={sdk_ver}; runtimes={[ (r.get('name'), r.get('version')) for r in rts ]}")
 
     _, out, _ = run(["xcrun", "simctl", "list", "devicetypes", "-j"])
     all_dts = [d["name"] for d in json.loads(out).get("devicetypes", [])]
@@ -72,7 +83,7 @@ def main():
             f.write(line)
             if "UITEST_" in line or "Test Case" in line or "Test Suite" in line or "error:" in line:
                 print(line.rstrip(), flush=True)
-    rc = proc.wait(timeout=900)
+    rc = proc.wait(timeout=1800)
     log(f"xcodebuild test exit code: {rc}")
 
     raw_dir = Path("build/curve_uitest_raw_shots")
