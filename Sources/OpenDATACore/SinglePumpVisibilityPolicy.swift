@@ -47,6 +47,20 @@ public enum SinglePumpVisibilityPolicy {
         if copy.isPourOverSeq == true, (copy.pourOverMode ?? "machine") == "machine" {
             copy.pourOverMode = "guide"
         }
+        // 高级（液重优先）曲线：单泵机型把恒流段折算为恒压 6.0 bar，并重新编译阶段保持与 advanced 数据一致
+        if let adv = copy.advanced, adv.hasFlow {
+            let converted = AdvancedCurveSpec(stages: adv.stages.map { st in
+                var s = st
+                if s.action == .flow {
+                    s.action = .pressureConst
+                    s.targetTenths = 60
+                }
+                return s
+            })
+            var rewritten = copy
+            converted.apply(to: &rewritten)
+            copy = rewritten
+        }
         return copy
     }
 }

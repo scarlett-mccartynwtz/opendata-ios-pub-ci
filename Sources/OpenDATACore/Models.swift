@@ -152,12 +152,16 @@ public struct BrewProfile: Codable, Hashable, Identifiable, Sendable {
     public var pourOverMode: String?
     /// 曲线级总注水量自停目标（mL）：nil 表示关闭，20...300 表示本条曲线开启总注水量自停
     public var totalWaterMl: Double?
+    /// 高级（液重优先）曲线原始定义：非 nil 表示该曲线由高级编辑器创建/编辑，阶段由 AdvancedCurveSpec 编译生成
+    public var advanced: AdvancedCurveSpec?
+
+    public var isAdvancedCurve: Bool { advanced != nil }
 
     public init(id: UUID = UUID(), name: String, notes: String = "", roastTag: String = "通用",
                 brewTempC: Int = 93, finishKind: FinishKind = .weight, finishValue: Double = 36,
                 autoLink: Bool = false, stages: [BrewStage], isAI: Bool = false, updatedAt: Date = Date(),
                 recording: FreeCurveRecording? = nil, isPourOverSeq: Bool? = nil, pourOverMode: String? = nil,
-                 totalWaterMl: Double? = nil) {
+                 totalWaterMl: Double? = nil, advanced: AdvancedCurveSpec? = nil) {
         self.id = id
         self.name = name
         self.notes = notes
@@ -173,6 +177,7 @@ public struct BrewProfile: Codable, Hashable, Identifiable, Sendable {
         self.isPourOverSeq = isPourOverSeq
         self.pourOverMode = pourOverMode
         self.totalWaterMl = totalWaterMl
+        self.advanced = advanced
     }
 
     public var usesRecordingCurve: Bool {

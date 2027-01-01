@@ -74,6 +74,14 @@ private func formatAmountMl(_ v: Double) -> String {
 }
 
 private func curveRowSubtitle(_ p: BrewProfile) -> String {
+    if let adv = p.advanced {
+        var parts: [String] = ["高级 · 液重优先"]
+        for st in adv.stages {
+            let tgt = st.action.isBloom ? "闷蒸" : "\(st.action.label) \(st.targetText)"
+            parts.append("\(tgt) \(st.exitBadgeText)")
+        }
+        return parts.joined(separator: " → ")
+    }
     if p.usesRecordingCurve {
         let targetStr = p.finishKind == .weight ? "\(Int(p.finishValue))g" : "\(Int(p.finishValue))mL"
         return "无损手滑轨迹 · 原生连续曲线表 · 目标 \(targetStr)"
@@ -967,10 +975,14 @@ struct ProfileEditorView: View, Equatable {
     @State private var saved = false
     @State private var saveErrors: [String] = []
     @State private var uploadStatus = ""
+    @State private var editorMode: CurveEditorMode
+    @State private var advancedDraft: AdvancedCurveSpec
 
     init(launch: EditorLaunch) {
         self.launch = launch
         _draft = State(initialValue: launch.profile)
+        _editorMode = State(initialValue: launch.profile.advanced != nil ? .advanced : .traditional)
+        _advancedDraft = State(initialValue: launch.profile.advanced ?? AdvancedCurveSpec.fromTraditional(launch.profile))
     }
 
     private var accent: OHThemeKey { OHThemeKey.fromStored(model.settings.accentName) }
@@ -1021,8 +1033,32 @@ struct ProfileEditorView: View, Equatable {
     }
 
     var body: some View {
+        Group {
+            if editorMode == .advanced {
+                advancedEditorBody
+            } else {
+                traditionalEditorBody
+            }
+        }
+        .background(Theme.studioPage(scheme))
+        .onAppear {
+            normalizeDraftForPressureOnlyIfNeeded()
+        }
+        .onChange(of: machine.capabilities.supportsFlowControl) { _ in
+            normalizeDraftForPressureOnlyIfNeeded()
+        }
+        .onChange(of: editorMode) { newMode in handleEditorModeChange(newMode) }
+        .navigationTitle(editorMode == .advanced ? "高级曲线" : "曲线编辑器")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("放弃") { dismiss() } }
+        }
+    }
+
+    private var traditionalEditorBody: some View {
         ScrollView {
             LazyVStack(spacing: 14) {
+                HStack { Spacer(); CurveEditorModeSwitch(mode: $editorMode) }
                 if launch.sourceProposalID != nil && !saved {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "hand.raised.fill").foregroundColor(accent.accent)
@@ -1227,17 +1263,116 @@ struct ProfileEditorView: View, Equatable {
             }
             .padding(14)
         }
-        .background(Theme.studioPage(scheme))
-        .onAppear {
-            normalizeDraftForPressureOnlyIfNeeded()
+    }
+
+    // MARK: - 高级（液重优先）编辑器分支
+
+    private var advancedValidationErrors: [String] {
+        var candidate = draft
+        advancedDraft.apply(to: &candidate)
+        candidate.advanced = advancedDraft
+        var errs = advancedDraft.validationErrors()
+        let compiled = ProfileCompiler.validationErrors(candidate, maxPressure: max(10.0, model.settings.maxAutoPressure), maxFlow: 10.0)
+        for e in compiled where !errs.contains(e) { errs.append(e) }
+        return errs
+    }
+
+    private var advancedEditorBody: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                HStack { Spacer(); CurveEditorModeSwitch(mode: $editorMode) }
+                if launch.sourceProposalID != nil && !saved {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "hand.raised.fill").foregroundColor(accent.accent)
+                        Text("这是来自提案的草稿。在这里核对并点击「保存」才会入库；在此之前没有改动任何已保存曲线或咖啡机。")
+                            .font(.caption).foregroundColor(Color(hex: 0x0D0D0F))
+                    }
+                    .padding(12).background(accent.selectedBg).clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                if isPresetSource && !saved {
+                    Text("正在编辑内置预置曲线：保存将自动另存为「我的曲线」，不会修改原预置。")
+                        .font(.caption).foregroundColor(Color.orange).padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Theme.warningBg).clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+                AdvancedCurveEditorView(
+                    spec: $advancedDraft,
+                    tempC: $draft.brewTempC,
+                    name: $draft.name,
+                    roastTag: $draft.roastTag,
+                    accent: accent,
+                    supportsFlowControl: machine.capabilities.supportsFlowControl,
+                    supportsHostWeightCut: machine.supportsLiveFreeSession,
+                    errors: advancedValidationErrors,
+                    onSave: { saveAdvanced(useNow: false) },
+                    onSaveUse: { saveAdvanced(useNow: true) }
+                )
+                if saved {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.seal.fill").foregroundStyle(Theme.readyGreen)
+                        Text("已保存到我的曲线库（高级 · 液重优先）。点「保存并使用 →」可直接开萃。")
+                            .font(.caption).foregroundStyle(Theme.adaptiveMuted)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(14)
         }
-        .onChange(of: machine.capabilities.supportsFlowControl) { _ in
-            normalizeDraftForPressureOnlyIfNeeded()
+    }
+
+    private func handleEditorModeChange(_ newMode: CurveEditorMode) {
+        saved = false
+        saveErrors = []
+        if newMode == .advanced {
+            if draft.advanced == nil {
+                var converted = AdvancedCurveSpec.fromTraditional(draft)
+                if !machine.capabilities.supportsFlowControl {
+                    converted = AdvancedCurveSpec(stages: converted.stages.map { st in
+                        var s = st
+                        if s.action == .flow { s.action = .pressureConst; s.targetTenths = 60 }
+                        return s
+                    }).normalized()
+                }
+                advancedDraft = converted
+            }
+            if !machine.capabilities.supportsFlowControl {
+                advancedDraft = AdvancedCurveSpec(stages: advancedDraft.stages.map { st in
+                    var s = st
+                    if s.action == .flow { s.action = .pressureConst; s.targetTenths = 60 }
+                    return s
+                }).normalized()
+            }
+        } else if draft.advanced != nil {
+            var copy = draft
+            advancedDraft.apply(to: &copy)
+            copy.advanced = nil
+            if !machine.capabilities.supportsFlowControl { copy = SinglePumpVisibilityPolicy.pressureOnlyDraft(copy) }
+            copy.stages[copy.stages.count - 1].waitAfter = 0
+            draft = copy
         }
-        .navigationTitle("曲线编辑器")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) { Button("放弃") { dismiss() } }
+    }
+
+    private func saveAdvanced(useNow: Bool) {
+        var candidate = draft
+        let normalizedSpec = advancedDraft.normalized()
+        normalizedSpec.apply(to: &candidate)
+        candidate.advanced = normalizedSpec
+        candidate.name = candidate.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未命名高级曲线" : candidate.name
+        var errs = normalizedSpec.validationErrors()
+        let compiledErrs = ProfileCompiler.validationErrors(candidate, maxPressure: max(10.0, model.settings.maxAutoPressure), maxFlow: 10.0)
+        for e in compiledErrs where !errs.contains(e) { errs.append(e) }
+        if !errs.isEmpty { saveErrors = errs; return }
+        saveErrors = []
+        if isPresetSource { candidate.id = UUID(); candidate.isAI = false }
+        candidate.updatedAt = Date()
+        if normalizedSpec != advancedDraft { advancedDraft = normalizedSpec }
+        model.saveUserProfile(candidate, select: true)
+        if let pid = launch.sourceProposalID { model.completeProposalSource(pid) }
+        draft = candidate
+        saved = true
+        uploadStatus = "已保存到本地库（高级 · 液重优先）。"
+        if useNow {
+            dismiss()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                model.openExtraction(profile: candidate)
+            }
         }
     }
 
@@ -1287,6 +1422,7 @@ struct ProfileEditorView: View, Equatable {
 
     private func saveTapped() {
         normalizeDraftForPressureOnlyIfNeeded()
+        draft.advanced = nil
         draft.name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未命名曲线" : draft.name
         if draft.stages.last != nil { draft.stages[draft.stages.count - 1].waitAfter = 0 }
         let errs = ProfileCompiler.validationErrors(draft, maxPressure: max(10.0, model.settings.maxAutoPressure), maxFlow: 10.0)
