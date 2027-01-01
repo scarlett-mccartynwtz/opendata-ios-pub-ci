@@ -55,7 +55,7 @@ final class BeanVisionPolicyTests: XCTestCase {
         XCTAssertEqual(b?.roastLevel, "中浅烘")
     }
 
-    func testRoastNormalizationAndDefaults() {
+    func testRoastNormalizationAndDefaults() throws {
         XCTAssertEqual(BeanVisionPolicy.normalizeRoastLevel("Medium-Light"), "中浅烘")
         XCTAssertEqual(BeanVisionPolicy.normalizeRoastLevel("中深度烘焙"), "中深烘")
         XCTAssertEqual(BeanVisionPolicy.normalizeRoastLevel("浅度烘焙"), "浅烘")
@@ -63,9 +63,9 @@ final class BeanVisionPolicyTests: XCTestCase {
         XCTAssertEqual(BeanVisionPolicy.normalizeRoastLevel("", process: "厌氧发酵"), "发酵处理")
         XCTAssertEqual(BeanVisionPolicy.normalizeRoastLevel("中烘", process: "Decaf 低因"), "低因")
         // 1kg 包装净含量
-        let kgBean = BeanVisionPolicy.parseRecognizedBean(from: "{\"name\":\"深烘拼配\",\"netWeight\":\"1kg\",\"roastLevel\":\"深烘\"}")
-        XCTAssertEqual(kgBean?.remainingGrams, 1000, accuracy: 0.01)
-        XCTAssertEqual(kgBean?.roastLevel, "深烘")
+        let kgBean = try XCTUnwrap(BeanVisionPolicy.parseRecognizedBean(from: "{\"name\":\"深烘拼配\",\"netWeight\":\"1kg\",\"roastLevel\":\"深烘\"}"))
+        XCTAssertEqual(kgBean.remainingGrams, 1000, accuracy: 0.01)
+        XCTAssertEqual(kgBean.roastLevel, "深烘")
     }
 
     func testVisionModelHeuristicsAndErrorHints() {
