@@ -168,118 +168,193 @@ struct CurvesView: View {
     }
 
     var body: some View {
-        NavigationStack(path: $curveNavPath) {
-            let rows = filteredProfiles
-            let usageCounts = model.profileUsageCountMap()
-            VStack(spacing: 0) {
-                VStack(spacing: 0) {
-                    searchToolsRow
-                    filterBar.padding(.top, 8)
-                }
-                .padding(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+        curvesNavigationRoot
+    }
 
-                ScrollView {
-                    if listWidth >= 620 {
-                        LazyVGrid(
-                            columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: listWidth >= 980 ? 3 : 2),
-                            spacing: 8
-                        ) {
-                            if rows.isEmpty {
-                                Text("没有符合条件的曲线")
-                                    .font(.subheadline).foregroundColor(Theme.studioMuted(scheme))
-                                    .padding(.vertical, 40)
-                            } else {
-                                ForEach(rows) { p in
-                                    NavigationLink(value: p.id) { curveRow(p, usageCount: usageCounts[p.id] ?? 0) }
-                                        .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                        .padding(EdgeInsets(top: 4, leading: 16, bottom: 24, trailing: 16))
-                    } else {
-                        LazyVStack(spacing: 4) {
-                            if rows.isEmpty {
-                                Text("没有符合条件的曲线")
-                                    .font(.subheadline).foregroundColor(Theme.studioMuted(scheme))
-                                    .padding(.vertical, 40).frame(maxWidth: .infinity)
-                            } else {
-                                ForEach(rows) { p in
-                                    NavigationLink(value: p.id) { curveRow(p, usageCount: usageCounts[p.id] ?? 0) }
-                                        .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                        .padding(EdgeInsets(top: 4, leading: 16, bottom: 24, trailing: 16))
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(
-                    GeometryReader { g in
-                        Color.clear
-                            .onAppear { listWidth = g.size.width }
-                            .onChange(of: g.size.width) { w in listWidth = w }
-                    }
-                )
+    private var curvesNavigationRoot: some View {
+        NavigationStack(path: $curveNavPath) {
+            curvesRootContent
+        }
+        .navigationDestination(for: UUID.self) { id in
+            curvesDetailDestination(for: id)
+        }
+        .confirmationDialog("曲线库管理", isPresented: $showManageDialog, titleVisibility: .visible) {
+            manageDialogButtonsPrimary
+            manageDialogButtonsSecondary
+        }
+        .sheet(isPresented: $showOrderEditor) { orderEditorSheetContent }
+        .sheet(isPresented: $showPourOverSEQ) { pourOverSEQSheetContent }
+        .sheet(isPresented: $showQRScanner) { qrScannerSheetContent }
+        .sheet(item: $qrShareProfile) { item in qrShareSheetContent(for: item) }
+        .onAppear { handleCurvesAppear() }
+        .onChange(of: model.curveDetailToOpenID) { _ in openPendingImportedCurveIfNeeded() }
+        .alert("从机身读取到曲线", isPresented: machineReadAlertBinding) {
+            machineReadAlertButtons
+        } message: {
+            machineReadAlertMessage
+        }
+    }
+
+    private var curvesRootContent: some View {
+        let rows = filteredProfiles
+        let usageCounts = model.profileUsageCountMap()
+        return VStack(spacing: 0) {
+            VStack(spacing: 0) {
+                searchToolsRow
+                filterBar.padding(.top, 8)
             }
-            .background(Theme.studioPage(scheme))
-            .navigationBarHidden(true)
-            .navigationDestination(for: UUID.self) { id in
-                if let p = model.allProfiles.first(where: { $0.id == id }) {
-                    CurveDetailView(profile: p)
-                }
-            }
-            .confirmationDialog("曲线库管理", isPresented: $showManageDialog, titleVisibility: .visible) {
-                Button("新建本地曲线") { openNewProfile() }
-                Button("调整我的曲线顺序（自定义排序）") { showOrderEditor = true }
-                    Button("扫码导入曲线（相机扫码 / 相册识码）") { showQRScanner = true }
-                    Button("导入曲线 JSON（选文件 / 粘贴）") {
-                        model.presentCurveImport(text: "", sourceLabel: "曲线库导入")
-                    }
-                Button("手冲 SEQ 编排与 xBloom 导入") { showPourOverSEQ = true }
-                Button(isReadingMachineSlot ? "正在读取机身曲线…" : "从机身工作槽读取曲线（2048）") { readFromMachineSlot(isBinding: false) }
-                Button("从机身绑定槽读取曲线（2560）") { readFromMachineSlot(isBinding: true) }
-                Button("待确认提案收件箱") { model.inboxSheetPresented = true }
-                Button("取消", role: .cancel) {}
-            }
-            .sheet(isPresented: $showOrderEditor) { UserProfileOrderSheet() }
-            .sheet(isPresented: $showPourOverSEQ) { PourOverSEQView().environmentObject(model) }
-            .sheet(isPresented: $showQRScanner) {
-                CurveQRScannerSheet(onResult: { raw in
-                    model.presentCurveImport(text: raw, sourceLabel: "扫码 / 相册二维码导入")
-                })
-                .environmentObject(model)
-            }
-            .sheet(item: $qrShareProfile) { item in
-                CurveQRShareSheet(profile: item).environmentObject(model)
-            }
-            .onAppear {
-                openPendingImportedCurveIfNeeded()
-                #if DEBUG
-                if CommandLine.arguments.contains("-DuoDemoQRShare"), qrShareProfile == nil {
-                    qrShareProfile = model.allProfiles.first
-                }
-                #endif
-            }
-            .onChange(of: model.curveDetailToOpenID) { _ in openPendingImportedCurveIfNeeded() }
-            .alert("从机身读取到曲线", isPresented: Binding(get: { machineReadResult != nil }, set: { if !$0 { machineReadResult = nil } })) {
-                Button("取消", role: .cancel) { machineReadResult = nil }
-                Button("导入到我的曲线库") {
-                    if let p = machineReadResult {
-                        var saveP = p
-                        saveP.id = UUID()
-                        model.saveUserProfile(saveP, select: true)
-                        model.showToast("已从机身导入「\(saveP.name)」并选中")
-                    }
-                    machineReadResult = nil
-                }
-            } message: {
-                if let p = machineReadResult {
-                    Text("\(p.name)\n\(p.usesRecordingCurve ? "原生 128 点连续自由曲线表（轨迹平滑插值复刻）" : "\(p.stages.count) 段分段曲线")\n水温 \(p.brewTempC)°C · 目标 \(Int(p.finishValue))\(p.finishKind == .weight ? "g" : "mL")\n点击「导入到我的曲线库」后保存，不会自动覆盖原有曲线。")
+            .padding(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+
+            ScrollView {
+                if listWidth >= 620 {
+                    curvesWideGrid(rows: rows, usageCounts: usageCounts)
                 } else {
-                    Text("")
+                    curvesCompactList(rows: rows, usageCounts: usageCounts)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(
+                GeometryReader { g in
+                    Color.clear
+                        .onAppear { listWidth = g.size.width }
+                        .onChange(of: g.size.width) { w in listWidth = w }
+                }
+            )
+        }
+        .background(Theme.studioPage(scheme))
+        .navigationBarHidden(true)
+    }
+
+    private func curvesWideGrid(rows: [BrewProfile], usageCounts: [UUID: Int]) -> some View {
+        LazyVGrid(
+            columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: listWidth >= 980 ? 3 : 2),
+            spacing: 8
+        ) {
+            if rows.isEmpty {
+                curvesEmptyLabel
+            } else {
+                ForEach(rows) { p in
+                    NavigationLink(value: p.id) { curveRow(p, usageCount: usageCounts[p.id] ?? 0) }
+                        .buttonStyle(.plain)
                 }
             }
         }
+        .padding(EdgeInsets(top: 4, leading: 16, bottom: 24, trailing: 16))
+    }
+
+    private func curvesCompactList(rows: [BrewProfile], usageCounts: [UUID: Int]) -> some View {
+        LazyVStack(spacing: 4) {
+            if rows.isEmpty {
+                curvesEmptyLabel
+            } else {
+                ForEach(rows) { p in
+                    NavigationLink(value: p.id) { curveRow(p, usageCount: usageCounts[p.id] ?? 0) }
+                        .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(EdgeInsets(top: 4, leading: 16, bottom: 24, trailing: 16))
+    }
+
+    private var curvesEmptyLabel: some View {
+        Text("没有符合条件的曲线")
+            .font(.subheadline)
+            .foregroundColor(Theme.studioMuted(scheme))
+            .padding(.vertical, 40)
+            .frame(maxWidth: .infinity)
+    }
+
+    @ViewBuilder
+    private func curvesDetailDestination(for id: UUID) -> some View {
+        if let p = model.allProfiles.first(where: { $0.id == id }) {
+            CurveDetailView(profile: p)
+        }
+    }
+
+    private var manageDialogButtonsPrimary: some View {
+        Group {
+            Button("新建本地曲线") { openNewProfile() }
+            Button("调整我的曲线顺序（自定义排序）") { showOrderEditor = true }
+            Button("扫码导入曲线（相机扫码 / 相册识码）") { showQRScanner = true }
+            Button("导入曲线 JSON（选文件 / 粘贴）") {
+                model.presentCurveImport(text: "", sourceLabel: "曲线库导入")
+            }
+        }
+    }
+
+    private var manageDialogButtonsSecondary: some View {
+        Group {
+            Button("手冲 SEQ 编排与 xBloom 导入") { showPourOverSEQ = true }
+            Button(isReadingMachineSlot ? "正在读取机身曲线…" : "从机身工作槽读取曲线（2048）") { readFromMachineSlot(isBinding: false) }
+            Button("从机身绑定槽读取曲线（2560）") { readFromMachineSlot(isBinding: true) }
+            Button("待确认提案收件箱") { model.inboxSheetPresented = true }
+            Button("取消", role: .cancel) {}
+        }
+    }
+
+    private var orderEditorSheetContent: some View {
+        UserProfileOrderSheet()
+    }
+
+    private var pourOverSEQSheetContent: some View {
+        PourOverSEQView().environmentObject(model)
+    }
+
+    private var qrScannerSheetContent: some View {
+        CurveQRScannerSheet(onResult: { raw in
+            model.presentCurveImport(text: raw, sourceLabel: "扫码 / 相册二维码导入")
+        })
+        .environmentObject(model)
+    }
+
+    private func qrShareSheetContent(for item: BrewProfile) -> some View {
+        CurveQRShareSheet(profile: item).environmentObject(model)
+    }
+
+    private func handleCurvesAppear() {
+        openPendingImportedCurveIfNeeded()
+        #if DEBUG
+        if CommandLine.arguments.contains("-DuoDemoQRShare"), qrShareProfile == nil {
+            qrShareProfile = model.allProfiles.first
+        }
+        #endif
+    }
+
+    private var machineReadAlertBinding: Binding<Bool> {
+        Binding(get: { machineReadResult != nil }, set: { if !$0 { machineReadResult = nil } })
+    }
+
+    private var machineReadAlertButtons: some View {
+        Group {
+            Button("取消", role: .cancel) { machineReadResult = nil }
+            Button("导入到我的曲线库") { importMachineReadCurve() }
+        }
+    }
+
+    private func importMachineReadCurve() {
+        if let p = machineReadResult {
+            var saveP = p
+            saveP.id = UUID()
+            model.saveUserProfile(saveP, select: true)
+            model.showToast("已从机身导入「\(saveP.name)」并选中")
+        }
+        machineReadResultReset()
+    }
+
+    private func machineReadResultReset() {
+        machineReadResult = nil
+    }
+
+    private var machineReadAlertMessage: some View {
+        Text(machineReadAlertSummaryText)
+    }
+
+    private var machineReadAlertSummaryText: String {
+        guard let p = machineReadResult else { return "" }
+        let curveKind = p.usesRecordingCurve ? "原生 128 点连续自由曲线表（轨迹平滑插值复刻）" : "\(p.stages.count) 段分段曲线"
+        let unit = p.finishKind == .weight ? "g" : "mL"
+        let targetVal = Int(p.finishValue)
+        return "\(p.name)\n\(curveKind)\n水温 \(p.brewTempC)°C · 目标 \(targetVal)\(unit)\n点击「导入到我的曲线库」后保存，不会自动覆盖原有曲线。"
     }
 
     // MARK: searchTools + iconOnly actions
@@ -336,91 +411,116 @@ struct CurvesView: View {
 
     private var filterBar: some View {
         HStack(spacing: 8) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(StudioCurveFilter.allCases, id: \.self) { f in
-                        let chosen = filter == f
-                        Button {
-                            withAnimation(.easeOut(duration: 0.15)) { filter = f }
-                        } label: {
-                            Text(f.rawValue)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundColor(chosen ? Theme.studioOnPrimary(scheme) : Theme.studioMuted(scheme))
-                                .padding(.horizontal, 14)
-                                .frame(minHeight: 38)
-                                .background(chosen ? Theme.studioPrimary(scheme) : Theme.studioCard(scheme))
-                                .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-
-            // 扫码导入主入口（相机实时扫码 + 相册选图识码）
-            Button { showQRScanner = true } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "qrcode.viewfinder")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text("扫码导入")
-                        .font(.system(size: 11.5, weight: .semibold))
-                }
-                .foregroundColor(Theme.studioOnPrimary(scheme))
-                .padding(.horizontal, 10)
-                .frame(minHeight: 38)
-                .background(Theme.studioPrimary(scheme))
-                .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("扫码导入曲线")
-
-            // OpenHOYI 式原位下拉聚合菜单（分组：排序方式 + 范围筛选，带勾选状态）
-            Menu {
-                Section("排序方式") {
-                    ForEach(StudioCurveSort.allCases, id: \.self) { s in
-                        Button {
-                            sortMode = s
-                        } label: {
-                            if sortMode == s {
-                                Label(s.rawValue, systemImage: "checkmark")
-                            } else {
-                                Text(s.rawValue)
-                            }
-                        }
-                    }
-                }
-                Section("范围筛选") {
-                    Button {
-                        customOnly = false
-                    } label: {
-                        if !customOnly {
-                            Label("全部曲线", systemImage: "checkmark")
-                        } else {
-                            Text("全部曲线")
-                        }
-                    }
-                    Button {
-                        customOnly = true
-                    } label: {
-                        if customOnly {
-                            Label("仅看我的曲线", systemImage: "checkmark")
-                        } else {
-                            Text("仅看我的曲线")
-                        }
-                    }
-                }
-            } label: {
-                Text("\(customOnly ? "我的 · " : "")\(sortMode.rawValue) ▾")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundColor(Theme.studioInk(scheme))
-                    .lineLimit(1)
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 38)
-                    .background(Theme.studioCard(scheme))
-                    .clipShape(Capsule())
-                    .overlay(Capsule().stroke(Theme.studioBorder(scheme), lineWidth: 1))
-            }
-            .accessibilityLabel("曲线筛选与排序菜单")
+            filterCategoryScroll
+            qrScanEntryButton
+            sortFilterMenu
         }
+    }
+
+    private var filterCategoryScroll: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(StudioCurveFilter.allCases, id: \.self) { f in
+                    filterPill(for: f)
+                }
+            }
+        }
+    }
+
+    private func filterPill(for f: StudioCurveFilter) -> some View {
+        let chosen = filter == f
+        return Button {
+            withAnimation(.easeOut(duration: 0.15)) { filter = f }
+        } label: {
+            Text(f.rawValue)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(chosen ? Theme.studioOnPrimary(scheme) : Theme.studioMuted(scheme))
+                .padding(.horizontal, 14)
+                .frame(minHeight: 38)
+                .background(chosen ? Theme.studioPrimary(scheme) : Theme.studioCard(scheme))
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var qrScanEntryButton: some View {
+        Button { showQRScanner = true } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "qrcode.viewfinder")
+                    .font(.system(size: 13, weight: .semibold))
+                Text("扫码导入")
+                    .font(.system(size: 11.5, weight: .semibold))
+            }
+            .foregroundColor(Theme.studioOnPrimary(scheme))
+            .padding(.horizontal, 10)
+            .frame(minHeight: 38)
+            .background(Theme.studioPrimary(scheme))
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("扫码导入曲线")
+    }
+
+    private var sortFilterMenuLabelText: String {
+        (customOnly ? "我的 · " : "") + sortMode.rawValue + " ▾"
+    }
+
+    private var sortFilterMenu: some View {
+        Menu {
+            sortOrderSection
+            scopeFilterSection
+        } label: {
+            sortFilterMenuLabel
+        }
+        .accessibilityLabel("曲线筛选与排序菜单")
+    }
+
+    private var sortOrderSection: some View {
+        Section("排序方式") {
+            ForEach(StudioCurveSort.allCases, id: \.self) { s in
+                Button {
+                    sortMode = s
+                } label: {
+                    menuOptionLabel(title: s.rawValue, selected: sortMode == s)
+                }
+            }
+        }
+    }
+
+    private var scopeFilterSection: some View {
+        Section("范围筛选") {
+            Button {
+                customOnly = false
+            } label: {
+                menuOptionLabel(title: "全部曲线", selected: !customOnly)
+            }
+            Button {
+                customOnly = true
+            } label: {
+                menuOptionLabel(title: "仅看我的曲线", selected: customOnly)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func menuOptionLabel(title: String, selected: Bool) -> some View {
+        if selected {
+            Label(title, systemImage: "checkmark")
+        } else {
+            Text(title)
+        }
+    }
+
+    private var sortFilterMenuLabel: some View {
+        Text(sortFilterMenuLabelText)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundColor(Theme.studioInk(scheme))
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 38)
+            .background(Theme.studioCard(scheme))
+            .clipShape(Capsule())
+            .overlay(Capsule().stroke(Theme.studioBorder(scheme), lineWidth: 1))
     }
 
     // MARK: Studio list row (cover 50x50 left + marginEnd 12, words weight 1, chevron 16 right)

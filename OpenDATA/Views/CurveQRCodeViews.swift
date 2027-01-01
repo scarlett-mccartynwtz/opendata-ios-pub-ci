@@ -1,4 +1,5 @@
 import SwiftUI
+import OpenDATACore
 import UIKit
 import CoreImage
 import AVFoundation
@@ -384,6 +385,27 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleCameraAuthorizedNotification), name: Notification.Name("OpenDATACameraAuthorized"), object: nil)
+        configureAndStartSessionIfNeeded()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        configureAndStartSessionIfNeeded()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func handleCameraAuthorizedNotification() {
+        DispatchQueue.main.async { [weak self] in
+            self?.configureAndStartSessionIfNeeded()
+        }
+    }
+
+    private func configureAndStartSessionIfNeeded() {
+        configureSessionIfNeeded()
         startSession()
     }
 
@@ -620,31 +642,36 @@ struct CurveQRScannerSheet: View {
                 requestCameraAccess()
             }
             .onChange(of: pickedItem) { item in
-                guard let item else { return }
-                Task {
-                    let data = try? await item.loadTransferable(type: Data.self)
-                    guard let data, let img = UIImage(data: data) else {
-                        await MainActor.run {
-                            model.showToast("未能读取该图片")
-                            pickedItem = nil
-                        }
-                        return
-                    }
-                    await MainActor.run {
-                        let codes = AlbumQRDecoder.decodeStrings(from: img)
-                        pickedItem = nil
-                        if codes.isEmpty {
-                            hintText = "未在这张图里识别到二维码，换一张更清晰的试试"
-                            model.showToast("未识别到二维码")
-                            multiResults = []
-                        } else if codes.count == 1 {
-                            handleScanned(codes[0], autoClose: true)
-                        } else {
-                            multiResults = codes
-                        }
-                    }
-                }
+                handlePickedPhotoItem(item)
             }
+        }
+    }
+
+    private func handlePickedPhotoItem(_ item: PhotosPickerItem?) {
+        guard let item else { return }
+        Task { @MainActor in
+            await decodeSelectedPhoto(item)
+        }
+    }
+
+    @MainActor
+    private func decodeSelectedPhoto(_ item: PhotosPickerItem) async {
+        let data = try? await item.loadTransferable(type: Data.self)
+        guard let imgData = data, let img = UIImage(data: imgData) else {
+            model.showToast("未能读取该图片")
+            pickedItem = nil
+            return
+        }
+        let codes = AlbumQRDecoder.decodeStrings(from: img)
+        pickedItem = nil
+        if codes.isEmpty {
+            hintText = "未在这张图里识别到二维码，换一张更清晰的试试"
+            model.showToast("未识别到二维码")
+            multiResults = []
+        } else if codes.count == 1 {
+            handleScanned(codes[0], autoClose: true)
+        } else {
+            multiResults = codes
         }
     }
 
@@ -652,10 +679,14 @@ struct CurveQRScannerSheet: View {
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             cameraDenied = false
+            NotificationCenter.default.post(name: Notification.Name("OpenDATACameraAuthorized"), object: nil)
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { granted in
                 DispatchQueue.main.async {
                     cameraDenied = !granted
+                    if granted {
+                        NotificationCenter.default.post(name: Notification.Name("OpenDATACameraAuthorized"), object: nil)
+                    }
                 }
             }
         default:
