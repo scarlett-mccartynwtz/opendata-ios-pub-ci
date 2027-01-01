@@ -1118,7 +1118,7 @@ struct RootView: View {
     @ViewBuilder
     private func liquidGlassBottomItemLabel(item: OHDest, isActive: Bool, tint: Color) -> some View {
         let base = VStack(spacing: 2) {
-            StudioNavIcon(dest: item, color: tint).frame(width: 20, height: 20)
+            StudioNavIcon(dest: item, color: tint).frame(width: 24, height: 24)
             Text(item.label)
                 .font(.system(size: 11, weight: isActive ? .bold : .medium))
                 .foregroundColor(tint)
@@ -1131,10 +1131,10 @@ struct RootView: View {
             if isActive {
                 base
                     .padding(.horizontal, 2)
-                    .glassEffect(.regular.tint(Theme.shellInk(scheme)).interactive(), in: RoundedRectangle(cornerRadius: 17, style: .continuous))
+                    .glassEffect(.regular.tint(Theme.shellInk(scheme)).interactive(), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             } else {
                 base
-                    .glassEffect(.identity, in: RoundedRectangle(cornerRadius: 17, style: .continuous))
+                    .glassEffect(.identity, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
         } else {
             base
@@ -1151,7 +1151,7 @@ struct RootView: View {
                     tapDestination(item)
                 } label: {
                     VStack(spacing: 2) {
-                        StudioNavIcon(dest: item, color: tint).frame(width: 20, height: 20)
+                        StudioNavIcon(dest: item, color: tint).frame(width: 24, height: 24)
                         Text(item.label)
                             .font(.system(size: 11, weight: isActive ? .bold : .medium))
                             .foregroundColor(tint)

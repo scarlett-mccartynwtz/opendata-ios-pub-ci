@@ -14,7 +14,7 @@ struct StudioNavIcon: View {
             var c = ctx
             c.translateBy(x: (size.width - 24 * s) / 2, y: (size.height - 24 * s) / 2)
             c.scaleBy(x: s, y: s)
-            let style = StrokeStyle(lineWidth: 2.4, lineCap: .round, lineJoin: .round)
+            let style = StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round)
 
             switch dest {
             case .home:

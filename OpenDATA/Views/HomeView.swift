@@ -36,8 +36,8 @@ struct HomeView: View {
                     homeViewMode = "machine"
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: "gauge.medium").font(.system(size: isPad ? 15 : 13, weight: .semibold))
-                        Text("机器仪表盘").font(.system(size: isPad ? 15 : 13, weight: .semibold))
+                        Image(systemName: "gauge.medium").font(.system(size: isPad ? 15 : 14, weight: .semibold))
+                        Text("机器仪表盘").font(.system(size: isPad ? 15 : 13.5, weight: .semibold)).lineLimit(1)
                     }
                     .foregroundColor(homeViewMode == "machine" ? Theme.studioOnPrimary(scheme) : Theme.studioMuted(scheme))
                     .padding(.horizontal, isPad ? 14 : 12).padding(.vertical, isPad ? 6 : 6)
@@ -49,8 +49,8 @@ struct HomeView: View {
                     homeViewMode = "curves"
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: "waveform.path.ecg").font(.system(size: isPad ? 15 : 13, weight: .semibold))
-                        Text("实时曲线图").font(.system(size: isPad ? 15 : 13, weight: .semibold))
+                        Image(systemName: "waveform.path.ecg").font(.system(size: isPad ? 15 : 14, weight: .semibold))
+                        Text("实时曲线图").font(.system(size: isPad ? 15 : 13.5, weight: .semibold)).lineLimit(1)
                     }
                     .foregroundColor(homeViewMode == "curves" ? Theme.studioOnPrimary(scheme) : Theme.studioMuted(scheme))
                     .padding(.horizontal, isPad ? 14 : 12).padding(.vertical, isPad ? 6 : 6)
@@ -65,12 +65,7 @@ struct HomeView: View {
             .background(Theme.studioCard(scheme))
             .clipShape(Capsule())
             .overlay(Capsule().stroke(Theme.studioBorder(scheme), lineWidth: 1))
-            Spacer()
-            if !isPad {
-                Text(homeViewMode == "machine" ? "点预设卡进曲线工作台 · 开泵自动出曲线图" : "")
-                    .font(.system(size: 10)).foregroundColor(Theme.studioMuted(scheme))
-                    .lineLimit(1).minimumScaleFactor(0.8)
-            }
+            Spacer(minLength: 0)
         }
         .padding(.horizontal, isPad ? 28 : 14).padding(.top, isPad ? 10 : 6).padding(.bottom, isPad ? 4 : 2)
     }
@@ -189,7 +184,7 @@ struct HomeView: View {
         return AnyView(
             VStack(spacing: 0) {
                 machineHeroView(compact: false)
-                    .frame(height: stackBoilers ? 330 : 340)
+                    .frame(height: stackBoilers ? 246 : 254)
                     .overlay(alignment: .topTrailing) {
                         todayMenuButton.padding(4)
                     }
@@ -705,7 +700,7 @@ struct HomeView: View {
                                 .resizable()
                                 .scaledToFit()
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .padding(EdgeInsets(top: 20, leading: 6, bottom: 36, trailing: 6))
+                                .padding(EdgeInsets(top: 18, leading: 6, bottom: 34, trailing: 6))
 
                             VStack {
                                 HStack {
@@ -731,7 +726,7 @@ struct HomeView: View {
                                     .overlay(Capsule().stroke(Theme.studioBorder(scheme), lineWidth: 1))
                             }
                         }
-                        .padding(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
+                        .padding(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
                     } else {
                 VStack(spacing: 0) {
                     HStack {
