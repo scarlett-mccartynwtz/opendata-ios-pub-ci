@@ -74,14 +74,6 @@ private func formatAmountMl(_ v: Double) -> String {
 }
 
 private func curveRowSubtitle(_ p: BrewProfile) -> String {
-    if let adv = p.advanced {
-        var parts: [String] = ["高级 · 液重优先"]
-        for st in adv.stages {
-            let tgt = st.action.isBloom ? "闷蒸" : "\(st.action.label) \(st.targetText)"
-            parts.append("\(tgt) \(st.exitBadgeText)")
-        }
-        return parts.joined(separator: " → ")
-    }
     if p.usesRecordingCurve {
         let targetStr = p.finishKind == .weight ? "\(Int(p.finishValue))g" : "\(Int(p.finishValue))mL"
         return "无损手滑轨迹 · 原生连续曲线表 · 目标 \(targetStr)"
@@ -124,6 +116,7 @@ struct CurvesView: View {
     @State private var listWidth: CGFloat = 0
     @State private var showQRScanner = false
     @State private var qrShareProfile: BrewProfile? = nil
+    @State private var didAutoOpenDemoDetail = false
 
     private func openPendingImportedCurveIfNeeded() {
         guard let id = model.curveDetailToOpenID else { return }
@@ -132,15 +125,24 @@ struct CurvesView: View {
             return
         }
         model.curveDetailToOpenID = nil
+        pushCurveDetail(id)
+    }
+
+    private func pushCurveDetail(_ id: UUID) {
+        guard model.allProfiles.contains(where: { $0.id == id }) else {
+            model.showToast("这条曲线不在曲线库中")
+            return
+        }
         filter = .all
         customOnly = false
         searchText = ""
-        if !curveNavPath.isEmpty { curveNavPath.removeLast(curveNavPath.count) }
-        curveNavPath.append(id)
+        var p = NavigationPath()
+        p.append(id)
+        curveNavPath = p
     }
 
     private var filteredProfiles: [BrewProfile] {
-        var list = SinglePumpVisibilityPolicy.visibleProfiles(model.allProfiles, supportsFlowControl: model.machine.capabilities.supportsFlowControl).filter { filter.matches($0) }
+        var list = model.allProfiles.filter { filter.matches($0) }
         if customOnly {
             let userIDs = Set(model.userProfiles.map { $0.id })
             list = list.filter { userIDs.contains($0.id) }
@@ -182,9 +184,9 @@ struct CurvesView: View {
     private var curvesNavigationRoot: some View {
         NavigationStack(path: $curveNavPath) {
             curvesRootContent
-        }
-        .navigationDestination(for: UUID.self) { id in
-            curvesDetailDestination(for: id)
+                .navigationDestination(for: UUID.self) { id in
+                    curvesDetailDestination(for: id)
+                }
         }
         .confirmationDialog("曲线库管理", isPresented: $showManageDialog, titleVisibility: .visible) {
             manageDialogButtonsPrimary
@@ -242,8 +244,13 @@ struct CurvesView: View {
                 curvesEmptyLabel
             } else {
                 ForEach(rows) { p in
-                    NavigationLink(value: p.id) { curveRow(p, usageCount: usageCounts[p.id] ?? 0) }
-                        .buttonStyle(.plain)
+                    Button {
+                        pushCurveDetail(p.id)
+                    } label: {
+                        curveRow(p, usageCount: usageCounts[p.id] ?? 0)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("curve_row_\(p.id.uuidString)")
                 }
             }
         }
@@ -256,8 +263,13 @@ struct CurvesView: View {
                 curvesEmptyLabel
             } else {
                 ForEach(rows) { p in
-                    NavigationLink(value: p.id) { curveRow(p, usageCount: usageCounts[p.id] ?? 0) }
-                        .buttonStyle(.plain)
+                    Button {
+                        pushCurveDetail(p.id)
+                    } label: {
+                        curveRow(p, usageCount: usageCounts[p.id] ?? 0)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("curve_row_\(p.id.uuidString)")
                 }
             }
         }
@@ -275,7 +287,15 @@ struct CurvesView: View {
     @ViewBuilder
     private func curvesDetailDestination(for id: UUID) -> some View {
         if let p = model.allProfiles.first(where: { $0.id == id }) {
-            CurveDetailView(profile: p)
+            CurveDetailView(profile: p, onBack: { curveNavPath = NavigationPath() })
+        } else {
+            VStack(spacing: 14) {
+                Text("这条曲线不在当前列表中").font(.headline)
+                Button("返回曲线列表") { curveNavPath = NavigationPath() }
+                    .buttonStyle(.borderedProminent)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Theme.studioPage(scheme))
         }
     }
 
@@ -324,6 +344,10 @@ struct CurvesView: View {
         #if DEBUG
         if CommandLine.arguments.contains("-DuoDemoQRShare"), qrShareProfile == nil {
             qrShareProfile = model.allProfiles.first
+        }
+        if CommandLine.arguments.contains("-DuiCurveDetail"), !didAutoOpenDemoDetail, let first = model.allProfiles.first {
+            didAutoOpenDemoDetail = true
+            pushCurveDetail(first.id)
         }
         #endif
     }
@@ -629,17 +653,22 @@ struct CurvesView: View {
 // MARK: - Studio Curve Detail (CurveRecipePlanView STUDIO branch)
 struct CurveDetailView: View {
     let profile: BrewProfile
+    var onBack: (() -> Void)? = nil
 
     @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
     private var machine: MachineManager { model.machine }
     @Environment(\.colorScheme) private var scheme
-    @State private var planExpanded = false
+    @State private var planExpanded = true
     @State private var showBindConfirm = false
     @State private var previewFocus: CurveMetric = .pressure
     @State private var showQRShareSheet = false
+    @State private var editingStageIndex: Int? = nil
+    @State private var showPressureConvertAlert = false
+    @State private var localOverride: BrewProfile? = nil
 
     private var liveProfile: BrewProfile {
-        model.allProfiles.first(where: { $0.id == profile.id }) ?? profile
+        localOverride ?? model.allProfiles.first(where: { $0.id == profile.id }) ?? profile
     }
 
     var body: some View {
@@ -649,6 +678,7 @@ struct CurveDetailView: View {
         let isPreset = BrewProfile.presets.contains(where: { $0.id == p.id })
 
         VStack(spacing: 0) {
+            detailTopBar(p)
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     // Hero (bottomMargin 12)
@@ -775,7 +805,11 @@ struct CurveDetailView: View {
                         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.studioBorder(scheme)))
                     }
                     Button {
-                        model.openExtraction(profile: p)
+                        if machine.capabilities.profileBlocker(p) != nil {
+                            showPressureConvertAlert = true
+                        } else {
+                            model.openExtraction(profile: p)
+                        }
                     } label: {
                         Text("使用此曲线")
                             .font(.system(size: 17, weight: .semibold))
@@ -786,9 +820,8 @@ struct CurveDetailView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("detail_use_curve_btn")
                 }
-                .disabled(machine.capabilities.profileBlocker(p) != nil)
-                .opacity(machine.capabilities.profileBlocker(p) == nil ? 1.0 : 0.45)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
             }
@@ -832,7 +865,9 @@ struct CurveDetailView: View {
                     Button {
                         model.editorLaunch = EditorLaunch(profile: p)
                     } label: {
-                        StudioGlyph(kind: "edit", color: Theme.studioInk(scheme)).frame(width: 22, height: 22)
+                        Image(systemName: "square.and.pencil")
+                            .font(.system(size: 16.5, weight: .medium))
+                            .foregroundColor(Theme.studioInk(scheme))
                     }
                     .accessibilityLabel(isPreset ? "另存参数草稿" : "编辑草稿")
                 }
@@ -841,6 +876,94 @@ struct CurveDetailView: View {
         .sheet(isPresented: $showQRShareSheet) {
             CurveQRShareSheet(profile: liveProfile).environmentObject(model)
         }
+        .sheet(isPresented: Binding(
+            get: { editingStageIndex != nil },
+            set: { if !$0 { editingStageIndex = nil } }
+        )) {
+            if let idx = editingStageIndex, liveProfile.stages.indices.contains(idx) {
+                StageQuickEditSheet(profile: liveProfile, stageIndex: idx) { updated in
+                    localOverride = updated
+                }
+                .environmentObject(model)
+            }
+        }
+        .confirmationDialog("当前机型需转换后运行", isPresented: $showPressureConvertAlert, titleVisibility: .visible) {
+            Button("转为压力版副本并使用") {
+                var cp = SinglePumpVisibilityPolicy.pressureOnlyDraft(liveProfile)
+                cp.id = UUID()
+                cp.name = liveProfile.name + "（压力版）"
+                cp.advanced = nil
+                cp.updatedAt = Date()
+                model.saveUserProfile(cp, select: true)
+                dismiss()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    model.openExtraction(profile: cp)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(machine.capabilities.profileBlocker(liveProfile) ?? "当前曲线含流量主控段，单泵机型可一键转为压力主控副本运行。")
+        }
+    }
+
+    private func detailTopBar(_ p: BrewProfile) -> some View {
+        HStack(spacing: 8) {
+            Button { if let onBack = onBack { onBack() } else { dismiss() } } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "chevron.left").font(.system(size: 14, weight: .bold))
+                    Text("曲线库").font(.system(size: 14, weight: .medium))
+                }
+                .foregroundColor(Theme.studioInk(scheme))
+                .padding(.horizontal, 12).frame(minHeight: 40)
+                .background(Theme.studioCard(scheme))
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(Theme.studioBorder(scheme), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("detail_back_btn")
+
+            Spacer(minLength: 4)
+
+            Button { showQRShareSheet = true } label: {
+                Label("分享", systemImage: "square.and.arrow.up")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(Theme.studioInk(scheme))
+                    .padding(.horizontal, 11).frame(minHeight: 40)
+                    .background(Theme.studioCard(scheme))
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(Theme.studioBorder(scheme), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("detail_share_btn")
+
+            Button {
+                model.editorLaunch = EditorLaunch(profile: p)
+            } label: {
+                Label("编辑", systemImage: "square.and.pencil")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(Theme.studioOnPrimary(scheme))
+                    .padding(.horizontal, 11).frame(minHeight: 40)
+                    .background(Theme.studioPrimary(scheme))
+                    .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("detail_edit_btn")
+
+            Button { model.toggleFavorite(p.id) } label: {
+                Image(systemName: model.isFavorite(p.id) ? "star.fill" : "star")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundColor(model.isFavorite(p.id) ? .orange : Theme.studioInk(scheme))
+                    .frame(width: 40, height: 40)
+                    .background(Theme.studioCard(scheme))
+                    .clipShape(Circle())
+                    .overlay(Circle().stroke(Theme.studioBorder(scheme), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("收藏曲线")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .background(Theme.studioPage(scheme))
     }
 
     private func heroSummary(_ p: BrewProfile, waters: [Double]) -> String {
@@ -924,38 +1047,167 @@ struct CurveDetailView: View {
         let value = isFlow ? st.flow : st.pressure
         let unit = isFlow ? "mL/s" : "bar"
 
-        return VStack(alignment: .leading, spacing: 8) {
-            Text(String(format: "%02d  ", idx + 1) + (isFlow ? "流量控制" : "压力控制") + (st.limitShortBadgeText != nil && machine.capabilities.supportsFlowControl ? (isFlow ? "·限压" : "·限流") : ""))
-                .font(.system(size: 14, weight: .medium))
-                .foregroundColor(accentColor)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-            HStack(alignment: .lastTextBaseline, spacing: 6) {
-                Text(String(format: "%.1f", value))
-                    .font(.system(size: 32, weight: .bold))
-                    .foregroundColor(Theme.studioInk(scheme))
-                Text(unit).font(.system(size: 14)).foregroundColor(accentColor)
-                if let limTxt = st.limitShortBadgeText, machine.capabilities.supportsFlowControl {
+        return Button {
+            editingStageIndex = idx
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(String(format: "%02d  ", idx + 1) + (isFlow ? "流量控制" : "压力控制") + (st.limitShortBadgeText != nil && machine.capabilities.supportsFlowControl ? (isFlow ? "·限压" : "·限流") : ""))
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(accentColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                HStack(alignment: .lastTextBaseline, spacing: 6) {
+                    Text(String(format: "%.1f", value))
+                        .font(.system(size: 32, weight: .bold))
+                        .foregroundColor(Theme.studioInk(scheme))
+                    Text(unit).font(.system(size: 14)).foregroundColor(accentColor)
                     Spacer(minLength: 0)
-                    Text(limTxt)
-                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                        .foregroundColor(Color.orange)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(Theme.studioMuted(scheme))
+                }
+                Text("阶段注水量  \(formatAmountMl(water))")
+                    .font(.system(size: 13))
+                    .foregroundColor(accentColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Text((st.effectiveStageWeightG.map { String(format: "液重 %.0fg / %ds", $0, st.duration) } ?? "运行 \(Int(st.duration))s") + (st.waitAfter > 0 ? " · 浸泡 \(Int(st.waitAfter))s" : ""))
+                    .font(.system(size: 12))
+                    .foregroundColor(Theme.studioMuted(scheme))
+                Text("点击调整此段")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(Theme.studioMuted(scheme))
+            }
+            .padding(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .studioCardStyle(scheme: scheme, radius: 14)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("detail_stage_card_\(idx)")
+    }
+}
+
+struct StageQuickEditSheet: View {
+    let profile: BrewProfile
+    let stageIndex: Int
+    let onSaved: (BrewProfile) -> Void
+
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var label: String
+    @State private var isFlow: Bool
+    @State private var pressure: Double
+    @State private var flow: Double
+    @State private var duration: Double
+    @State private var waitAfter: Double
+    @State private var errors: [String] = []
+
+    init(profile: BrewProfile, stageIndex: Int, onSaved: @escaping (BrewProfile) -> Void) {
+        self.profile = profile
+        self.stageIndex = stageIndex
+        self.onSaved = onSaved
+        let st = profile.stages[stageIndex]
+        _label = State(initialValue: st.label)
+        _isFlow = State(initialValue: st.priority == .flow)
+        _pressure = State(initialValue: max(0.5, st.pressure > 0 ? st.pressure : 8.0))
+        _flow = State(initialValue: max(0.5, st.flow > 0 ? st.flow : 3.0))
+        _duration = State(initialValue: max(1, st.duration))
+        _waitAfter = State(initialValue: st.waitAfter)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("第 \(stageIndex + 1) 段参数") {
+                    TextField("阶段名称", text: $label)
+                    if model.machine.capabilities.supportsFlowControl {
+                        Picker("主控维度", selection: $isFlow) {
+                            Text("压力主控").tag(false)
+                            Text("流量主控").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    if isFlow {
+                        VStack(alignment: .leading) {
+                            Text(String(format: "目标流量：%.1f mL/s", flow))
+                            Slider(value: $flow, in: 1.0...10.0, step: 0.1)
+                        }
+                        VStack(alignment: .leading) {
+                            Text(String(format: "限压参考：%.1f bar", pressure))
+                            Slider(value: $pressure, in: 0.0...12.0, step: 0.5)
+                        }
+                    } else {
+                        VStack(alignment: .leading) {
+                            Text(String(format: "目标压力：%.1f bar", pressure))
+                            Slider(value: $pressure, in: 0.5...12.0, step: 0.1)
+                        }
+                    }
+                    VStack(alignment: .leading) {
+                        Text("运行时间：\(Int(duration)) 秒")
+                        Slider(value: $duration, in: 1...120, step: 1)
+                    }
+                    if stageIndex < profile.stages.count - 1 {
+                        VStack(alignment: .leading) {
+                            Text("段后浸泡等待：\(Int(waitAfter)) 秒")
+                            Slider(value: $waitAfter, in: 0...60, step: 1)
+                        }
+                    }
+                }
+                if !errors.isEmpty {
+                    Section {
+                        ForEach(errors, id: \.self) { e in
+                            Text("· " + e).font(.caption).foregroundStyle(.red)
+                        }
+                    }
+                }
+                Section {
+                    Button("保存此段参数") { saveStage() }
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
                 }
             }
-            Text("阶段注水量  \(formatAmountMl(water))")
-                .font(.system(size: 13))
-                .foregroundColor(accentColor)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-            Text((st.effectiveStageWeightG.map { String(format: "液重 %.0fg / %ds", $0, st.duration) } ?? "运行 \(Int(st.duration))s") + (st.waitAfter > 0 ? " · 浸泡 \(Int(st.waitAfter))s" : ""))
-                .font(.system(size: 12))
-                .foregroundColor(Theme.studioMuted(scheme))
+            .navigationTitle("调整第 \(stageIndex + 1) 段")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
         }
-        .padding(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .studioCardStyle(scheme: scheme, radius: 14)
+    }
+
+    private func saveStage() {
+        guard profile.stages.indices.contains(stageIndex) else { return }
+        var updated = profile
+        var st = profile.stages[stageIndex]
+        st.label = label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "阶段 \(stageIndex + 1)" : label
+        if isFlow && model.machine.capabilities.supportsFlowControl {
+            st.priority = .flow
+            st.flow = flow
+            st.pressure = pressure
+        } else {
+            st.priority = .pressure
+            st.pressure = pressure
+            st.flow = model.machine.capabilities.supportsFlowControl ? st.flow : 0
+        }
+        st.duration = Int(duration.rounded())
+        st.waitAfter = stageIndex < profile.stages.count - 1 ? Int(waitAfter.rounded()) : 0
+        updated.stages[stageIndex] = st
+        updated.advanced = nil
+        updated.updatedAt = Date()
+        if BrewProfile.presets.contains(where: { $0.id == updated.id }) || updated.isAI == false && model.userProfiles.contains(where: { $0.id == updated.id }) == false {
+            updated.id = UUID()
+            if !updated.name.contains("（调）") { updated.name = updated.name + "（调）" }
+        }
+        let errs = ProfileCompiler.validationErrors(updated, maxPressure: max(10.0, model.settings.maxAutoPressure), maxFlow: 10.0)
+        if !errs.isEmpty {
+            errors = errs
+            return
+        }
+        model.saveUserProfile(updated, select: true)
+        onSaved(updated)
+        model.showToast("已保存第 \(stageIndex + 1) 段参数")
+        dismiss()
     }
 }
 
@@ -975,14 +1227,18 @@ struct ProfileEditorView: View, Equatable {
     @State private var saved = false
     @State private var saveErrors: [String] = []
     @State private var uploadStatus = ""
-    @State private var editorMode: CurveEditorMode
-    @State private var advancedDraft: AdvancedCurveSpec
 
     init(launch: EditorLaunch) {
         self.launch = launch
-        _draft = State(initialValue: launch.profile)
-        _editorMode = State(initialValue: launch.profile.advanced != nil ? .advanced : .traditional)
-        _advancedDraft = State(initialValue: launch.profile.advanced ?? AdvancedCurveSpec.fromTraditional(launch.profile))
+        var initial = launch.profile
+        if let adv = initial.advanced {
+            let compiled = adv.compiledStages()
+            if !compiled.isEmpty { initial.stages = compiled }
+            initial.advanced = nil
+            initial.recording = nil
+            if !initial.stages.isEmpty { initial.stages[initial.stages.count - 1].waitAfter = 0 }
+        }
+        _draft = State(initialValue: initial)
     }
 
     private var accent: OHThemeKey { OHThemeKey.fromStored(model.settings.accentName) }
@@ -1033,32 +1289,24 @@ struct ProfileEditorView: View, Equatable {
     }
 
     var body: some View {
-        Group {
-            if editorMode == .advanced {
-                advancedEditorBody
-            } else {
-                traditionalEditorBody
+        traditionalEditorBody
+            .background(Theme.studioPage(scheme))
+            .onAppear {
+                normalizeDraftForPressureOnlyIfNeeded()
             }
-        }
-        .background(Theme.studioPage(scheme))
-        .onAppear {
-            normalizeDraftForPressureOnlyIfNeeded()
-        }
-        .onChange(of: machine.capabilities.supportsFlowControl) { _ in
-            normalizeDraftForPressureOnlyIfNeeded()
-        }
-        .onChange(of: editorMode) { newMode in handleEditorModeChange(newMode) }
-        .navigationTitle(editorMode == .advanced ? "高级曲线" : "曲线编辑器")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) { Button("放弃") { dismiss() } }
-        }
+            .onChange(of: machine.capabilities.supportsFlowControl) { _ in
+                normalizeDraftForPressureOnlyIfNeeded()
+            }
+            .navigationTitle("曲线编辑器")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("放弃") { dismiss() } }
+            }
     }
 
     private var traditionalEditorBody: some View {
         ScrollView {
             LazyVStack(spacing: 14) {
-                HStack { Spacer(); CurveEditorModeSwitch(mode: $editorMode) }
                 if launch.sourceProposalID != nil && !saved {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "hand.raised.fill").foregroundColor(accent.accent)
@@ -1262,117 +1510,6 @@ struct ProfileEditorView: View, Equatable {
                 }.buttonStyle(.plain)
             }
             .padding(14)
-        }
-    }
-
-    // MARK: - 高级（液重优先）编辑器分支
-
-    private var advancedValidationErrors: [String] {
-        var candidate = draft
-        advancedDraft.apply(to: &candidate)
-        candidate.advanced = advancedDraft
-        var errs = advancedDraft.validationErrors()
-        let compiled = ProfileCompiler.validationErrors(candidate, maxPressure: max(10.0, model.settings.maxAutoPressure), maxFlow: 10.0)
-        for e in compiled where !errs.contains(e) { errs.append(e) }
-        return errs
-    }
-
-    private var advancedEditorBody: some View {
-        ScrollView {
-            VStack(spacing: 12) {
-                HStack { Spacer(); CurveEditorModeSwitch(mode: $editorMode) }
-                if launch.sourceProposalID != nil && !saved {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "hand.raised.fill").foregroundColor(accent.accent)
-                        Text("这是来自提案的草稿。在这里核对并点击「保存」才会入库；在此之前没有改动任何已保存曲线或咖啡机。")
-                            .font(.caption).foregroundColor(Color(hex: 0x0D0D0F))
-                    }
-                    .padding(12).background(accent.selectedBg).clipShape(RoundedRectangle(cornerRadius: 12))
-                }
-                if isPresetSource && !saved {
-                    Text("正在编辑内置预置曲线：保存将自动另存为「我的曲线」，不会修改原预置。")
-                        .font(.caption).foregroundColor(Color.orange).padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Theme.warningBg).clipShape(RoundedRectangle(cornerRadius: 10))
-                }
-                AdvancedCurveEditorView(
-                    spec: $advancedDraft,
-                    tempC: $draft.brewTempC,
-                    name: $draft.name,
-                    roastTag: $draft.roastTag,
-                    accent: accent,
-                    supportsFlowControl: machine.capabilities.supportsFlowControl,
-                    supportsHostWeightCut: machine.supportsLiveFreeSession,
-                    errors: advancedValidationErrors,
-                    onSave: { saveAdvanced(useNow: false) },
-                    onSaveUse: { saveAdvanced(useNow: true) }
-                )
-                if saved {
-                    HStack(spacing: 8) {
-                        Image(systemName: "checkmark.seal.fill").foregroundStyle(Theme.readyGreen)
-                        Text("已保存到我的曲线库（高级 · 液重优先）。点「保存并使用 →」可直接开萃。")
-                            .font(.caption).foregroundStyle(Theme.adaptiveMuted)
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-            .padding(14)
-        }
-    }
-
-    private func handleEditorModeChange(_ newMode: CurveEditorMode) {
-        saved = false
-        saveErrors = []
-        if newMode == .advanced {
-            if draft.advanced == nil {
-                var converted = AdvancedCurveSpec.fromTraditional(draft)
-                if !machine.capabilities.supportsFlowControl {
-                    converted = AdvancedCurveSpec(stages: converted.stages.map { st in
-                        var s = st
-                        if s.action == .flow { s.action = .pressureConst; s.targetTenths = 60 }
-                        return s
-                    }).normalized()
-                }
-                advancedDraft = converted
-            }
-            if !machine.capabilities.supportsFlowControl {
-                advancedDraft = AdvancedCurveSpec(stages: advancedDraft.stages.map { st in
-                    var s = st
-                    if s.action == .flow { s.action = .pressureConst; s.targetTenths = 60 }
-                    return s
-                }).normalized()
-            }
-        } else if draft.advanced != nil {
-            var copy = draft
-            advancedDraft.apply(to: &copy)
-            copy.advanced = nil
-            if !machine.capabilities.supportsFlowControl { copy = SinglePumpVisibilityPolicy.pressureOnlyDraft(copy) }
-            copy.stages[copy.stages.count - 1].waitAfter = 0
-            draft = copy
-        }
-    }
-
-    private func saveAdvanced(useNow: Bool) {
-        var candidate = draft
-        let normalizedSpec = advancedDraft.normalized()
-        normalizedSpec.apply(to: &candidate)
-        candidate.advanced = normalizedSpec
-        candidate.name = candidate.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未命名高级曲线" : candidate.name
-        var errs = normalizedSpec.validationErrors()
-        let compiledErrs = ProfileCompiler.validationErrors(candidate, maxPressure: max(10.0, model.settings.maxAutoPressure), maxFlow: 10.0)
-        for e in compiledErrs where !errs.contains(e) { errs.append(e) }
-        if !errs.isEmpty { saveErrors = errs; return }
-        saveErrors = []
-        if isPresetSource { candidate.id = UUID(); candidate.isAI = false }
-        candidate.updatedAt = Date()
-        if normalizedSpec != advancedDraft { advancedDraft = normalizedSpec }
-        model.saveUserProfile(candidate, select: true)
-        if let pid = launch.sourceProposalID { model.completeProposalSource(pid) }
-        draft = candidate
-        saved = true
-        uploadStatus = "已保存到本地库（高级 · 液重优先）。"
-        if useNow {
-            dismiss()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                model.openExtraction(profile: candidate)
-            }
         }
     }
 

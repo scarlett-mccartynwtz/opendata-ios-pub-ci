@@ -320,6 +320,22 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Run curve tap and share XCUITests (non-blocking)
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 20
+        run: python3 scripts/run_curve_uitests.py
+
+      - name: Upload curve XCUITest screenshots (non-blocking)
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenDATA-Curve-UITest-Screenshots
+          path: build/curve-uitest-shots/
+          if-no-files-found: warn
+          retention-days: 7
+
       - name: Upload build/test logs on failure
         if: failure()
         uses: actions/upload-artifact@v4

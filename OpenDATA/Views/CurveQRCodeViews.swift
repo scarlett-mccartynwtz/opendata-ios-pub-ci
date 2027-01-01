@@ -36,132 +36,354 @@ enum CurveQRImageRenderer {
     }
 }
 
-// MARK: - 曲线分享卡片画布（屏幕展示与 ImageRenderer 出图共用）
+// MARK: - 官方风格曲线分享卡片画布（浅瓷 / 暗夜双主题，对标 OpenHOYI 食谱卡）
+
+enum CurveCardStyle: String, CaseIterable {
+    case porcelain
+    case obsidian
+
+    var label: String {
+        self == .porcelain ? "浅瓷" : "暗夜"
+    }
+
+    var bgTop: Color { self == .porcelain ? Color(hex: 0xFCFBF8) : Color(hex: 0x13191D) }
+    var bgBottom: Color { self == .porcelain ? Color(hex: 0xF1F4F1) : Color(hex: 0x1B242B) }
+    var cardFill: Color { self == .porcelain ? Color(hex: 0xFFFFFF) : Color(hex: 0x1C252C) }
+    var kpiFill: Color { self == .porcelain ? Color(hex: 0xF3F6F4) : Color(hex: 0x25313A) }
+    var border: Color { self == .porcelain ? Color(hex: 0xE2E8E4) : Color(hex: 0x2E3B45) }
+    var ink: Color { self == .porcelain ? Color(hex: 0x13181C) : Color(hex: 0xF1F5F7) }
+    var subInk: Color { self == .porcelain ? Color(hex: 0x354047) : Color(hex: 0xC5CFD6) }
+    var muted: Color { self == .porcelain ? Color(hex: 0x6A767F) : Color(hex: 0x8E9BA5) }
+    var pillFill: Color { self == .porcelain ? Color(hex: 0xE6F3EF) : Color(hex: 0x14394B) }
+    var pillInk: Color { self == .porcelain ? Color(hex: 0x0B6A61) : Color(hex: 0x7FD8CE) }
+    var pressureLine: Color { self == .porcelain ? Color(hex: 0x0E7C72) : Color(hex: 0x5AC8BE) }
+    var flowLine: Color { self == .porcelain ? Color(hex: 0x3A6FD8) : Color(hex: 0x6FA8FF) }
+}
 
 struct CurveShareCardCanvas: View {
     let profile: BrewProfile
     let qrImage: UIImage?
-    var qrSide: CGFloat = 204
+    var style: CurveCardStyle = .porcelain
+    var includeQR: Bool = true
+    var noteText: String = ""
 
-    private var cardWidth: CGFloat { 340 }
+    private let cardWidth: CGFloat = 340
+
+    private var modeBadgeText: String {
+        if profile.isPourOverSeq { return "手冲 SEQ" }
+        if profile.stages.contains(where: { $0.priority == .flow }) { return "变压变流" }
+        return "恒压萃取"
+    }
+
+    private var totalWaterValue: String {
+        if let wm = profile.totalWaterMl, wm > 0 {
+            return "\(Int(wm.rounded()))"
+        }
+        let sum = profile.stages.map { $0.targetWaterMl }.reduce(0, +)
+        if sum > 0 { return "\(Int(sum.rounded()))" }
+        return "—"
+    }
+
+    private var targetWeightValue: String {
+        let v = profile.finishValue
+        return abs(v - v.rounded()) < 0.05 ? "\(Int(v.rounded()))" : String(format: "%.1f", v)
+    }
+
+    private var targetWeightUnit: String {
+        profile.finishKind == .weight ? "g" : "mL"
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                HStack(spacing: 5) {
-                    Image(systemName: "qrcode")
-                        .font(.system(size: 12, weight: .bold))
-                    Text("曲线配方卡")
-                        .font(.system(size: 12, weight: .semibold))
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color.black.opacity(0.07))
-                .clipShape(Capsule())
-
-                Spacer()
-
-                Text("温豆季 · OpenDATA")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Color.secondary)
+        VStack(spacing: 0) {
+            headerBlock
+            kpiRow
+            curveChartCard
+            stagesListBlock
+            if !noteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                noteBlock
             }
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text(profile.name)
-                    .font(.system(size: 21, weight: .bold))
-                    .foregroundStyle(Color.black)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(CurveQRShareCodec.summaryLine(for: profile))
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Color.secondary)
-            }
-
-            HStack(spacing: 8) {
-                metricBox(title: "水温", value: "\(profile.brewTempC)°C")
-                metricBox(title: profile.finishKind == .weight ? "目标液重" : "目标水量",
-                          value: finishValueText)
-                metricBox(title: "阶段 / 类型", value: segmentLabel)
-            }
-
-            HStack {
-                Spacer(minLength: 0)
-                ZStack {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color.white)
-                        .frame(width: qrSide + 20, height: qrSide + 20)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .stroke(Color.black.opacity(0.08), lineWidth: 1)
-                        )
-                    if let qr = qrImage {
-                        Image(uiImage: qr)
-                            .interpolation(.none)
-                            .resizable()
-                            .frame(width: qrSide, height: qrSide)
-                    } else {
-                        ProgressView()
-                            .frame(width: qrSide, height: qrSide)
-                    }
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.vertical, 2)
-
-            VStack(spacing: 3) {
-                Text("微信扫一扫 / App「曲线 → 扫码导入」")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(Color.black)
-                Text("支持曲线二维码识别一键导入 · 也可长按识别分享链接")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(Color.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .center)
+            footerBlock
         }
-        .padding(20)
-        .frame(width: cardWidth)
+        .padding(14)
         .background(
             LinearGradient(
-                colors: [Color(red: 0.985, green: 0.984, blue: 0.98), Color(red: 0.95, green: 0.95, blue: 0.94)],
-                startPoint: .top, endPoint: .bottom
+                colors: [style.bgTop, style.bgBottom],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
             )
         )
-        .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .stroke(style.border, lineWidth: 1)
+        )
+        .frame(width: cardWidth)
     }
 
-    private var finishValueText: String {
-        let u = profile.finishKind == .weight ? "g" : "mL"
-        if profile.finishKind == .weight {
-            let v = profile.finishValue.truncatingRemainder(dividingBy: 1) == 0 ? String(Int(profile.finishValue)) : String(format: "%.1f", profile.finishValue)
-            return "\(v)\(u)"
+    private var headerBlock: some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("RECIPE PROFILE · OPENDATA")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundColor(style.muted)
+                Text(profile.name.isEmpty ? "未命名曲线" : profile.name)
+                    .font(.system(size: 21, weight: .bold))
+                    .foregroundColor(style.ink)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 6)
+            Text(modeBadgeText)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(style.pillInk)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(style.pillFill)
+                .clipShape(Capsule())
         }
-        return "\(Int(profile.finishValue.rounded()))\(u)"
+        .padding(.bottom, 10)
     }
 
-    private var segmentLabel: String {
-        if profile.usesRecordingCurve { return "手滑轨迹" }
-        return "\(profile.stages.count) 段" + (profile.isPourOverSeq == true ? "手冲" : "")
+    private var kpiRow: some View {
+        HStack(spacing: 8) {
+            kpiTile(value: "\(Int(profile.brewTempC.rounded()))", unit: "°C", title: "水温")
+            kpiTile(value: targetWeightValue, unit: targetWeightUnit, title: profile.finishKind == .weight ? "目标液重" : "目标水量")
+            kpiTile(value: totalWaterValue, unit: totalWaterValue == "—" ? "" : "ml", title: "总水量上限")
+        }
+        .padding(.bottom, 10)
     }
 
-    private func metricBox(title: String, value: String) -> some View {
-        VStack(spacing: 3) {
+    private func kpiTile(value: String, unit: String, title: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
             Text(title)
-                .font(.system(size: 10.5))
-                .foregroundStyle(Color.secondary)
-            Text(value)
-                .font(.system(size: 13.5, weight: .bold))
-                .foregroundStyle(Color.black)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .font(.system(size: 10))
+                .foregroundColor(style.muted)
+            HStack(alignment: .lastTextBaseline, spacing: 2) {
+                Text(value)
+                    .font(.system(size: 20, weight: .bold).monospacedDigit())
+                    .foregroundColor(style.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                if !unit.isEmpty {
+                    Text(unit)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(style.muted)
+                }
+            }
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 9)
-        .background(Color.white.opacity(0.85))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: 58)
+        .background(style.kpiFill)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private var curveChartCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("目标曲线")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundColor(style.muted)
+                Spacer()
+                HStack(spacing: 10) {
+                    legendItem(color: style.pressureLine, label: "压力")
+                    if profile.stages.contains(where: { $0.priority == .flow }) {
+                        legendItem(color: style.flowLine, label: "流量")
+                    }
+                }
+            }
+            GeometryReader { geo in
+                ZStack(alignment: .topLeading) {
+                    ForEach(1..<4, id: \.self) { i in
+                        Rectangle()
+                            .fill(style.border)
+                            .frame(height: 0.6)
+                            .position(x: geo.size.width / 2, y: geo.size.height * CGFloat(i) / 4.0)
+                    }
+                    pressureAreaPath(in: geo.size)
+                        .fill(style.pressureLine.opacity(0.12))
+                    pressureStepPath(in: geo.size)
+                        .stroke(style.pressureLine, style: StrokeStyle(lineWidth: 2.2, lineJoin: .round))
+                    if profile.stages.contains(where: { $0.priority == .flow }) {
+                        flowStepPath(in: geo.size)
+                            .stroke(style.flowLine, style: StrokeStyle(lineWidth: 1.6, dash: [4, 3]))
+                    }
+                    HStack(spacing: 0) {
+                        ForEach(Array(profile.stages.enumerated()), id: \.offset) { idx, _ in
+                            Text("\(idx + 1)")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundColor(style.muted)
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .frame(maxHeight: .infinity, alignment: .bottom)
+                }
+            }
+            .frame(height: 86)
+        }
+        .padding(10)
+        .background(style.kpiFill)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.bottom, 10)
+    }
+
+    private func legendItem(color: Color, label: String) -> some View {
+        HStack(spacing: 3) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text(label).font(.system(size: 9)).foregroundColor(style.muted)
+        }
+    }
+
+    private func pressureStepPath(in size: CGSize) -> Path {
+        stepPath(in: size, useFlow: false)
+    }
+
+    private func flowStepPath(in size: CGSize) -> Path {
+        stepPath(in: size, useFlow: true)
+    }
+
+    private func stepPath(in size: CGSize, useFlow: Bool) -> Path {
+        var path = Path()
+        let stages = profile.stages
+        guard !stages.isEmpty else { return path }
+        let plotH = size.height - 14
+        let totalSec = max(1.0, stages.map { max(1.0, $0.duration) }.reduce(0, +))
+        let maxP = max(10.0, stages.map { $0.pressure }.max() ?? 10.0)
+        let maxF = max(6.0, stages.map { $0.flow }.max() ?? 6.0)
+        var curX: CGFloat = 0
+        for (idx, st) in stages.enumerated() {
+            let w = size.width * CGFloat(max(1.0, st.duration)) / CGFloat(totalSec)
+            let val = useFlow ? min(1.0, max(0.0, st.flow / maxF)) : min(1.0, max(0.0, st.pressure / maxP))
+            let y = plotH * (1.0 - CGFloat(val)) + 4
+            if idx == 0 {
+                path.move(to: CGPoint(x: 0, y: y))
+            } else {
+                path.addLine(to: CGPoint(x: curX, y: y))
+            }
+            path.addLine(to: CGPoint(x: min(size.width, curX + w), y: y))
+            curX += w
+        }
+        return path
+    }
+
+    private func pressureAreaPath(in size: CGSize) -> Path {
+        var path = stepPath(in: size, useFlow: false)
+        path.addLine(to: CGPoint(x: size.width, y: size.height - 10))
+        path.addLine(to: CGPoint(x: 0, y: size.height - 10))
+        path.closeSubpath()
+        return path
+    }
+
+    private var stagesListBlock: some View {
+        VStack(spacing: 0) {
+            ForEach(Array(profile.stages.prefix(8).enumerated()), id: \.offset) { idx, st in
+                HStack(spacing: 8) {
+                    Text(String(format: "%02d", idx + 1))
+                        .font(.system(size: 10, weight: .bold).monospacedDigit())
+                        .foregroundColor(style.pillInk)
+                        .frame(width: 24, height: 20)
+                        .background(style.pillFill)
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                    Text(st.label.isEmpty ? (st.priority == .flow ? "流量段" : "压力段") : st.label)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(style.subInk)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(stageValueText(st))
+                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                        .foregroundColor(style.ink)
+                    Text(stageTimeText(st, isLast: idx == profile.stages.count - 1))
+                        .font(.system(size: 10).monospacedDigit())
+                        .foregroundColor(style.muted)
+                        .frame(minWidth: 34, alignment: .trailing)
+                }
+                .padding(.vertical, 4)
+            }
+            if profile.stages.count > 8 {
+                Text("其余 \(profile.stages.count - 8) 段已完整写入二维码与链接")
+                    .font(.system(size: 10))
+                    .foregroundColor(style.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 3)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(style.cardFill)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(style.border, lineWidth: 1))
+    }
+
+    private func stageValueText(_ st: BrewStage) -> String {
+        if st.priority == .flow {
+            return String(format: "%.1f mL/s", st.flow)
+        }
+        return String(format: "%.1f bar", st.pressure)
+    }
+
+    private func stageTimeText(_ st: BrewStage, isLast: Bool) -> String {
+        if let wg = st.effectiveStageWeightG {
+            return String(format: "%.0fg", wg)
+        }
+        return "\(Int(st.duration))s"
+    }
+
+    private var noteBlock: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("冲煮备注")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundColor(style.muted)
+            Text(noteText)
+                .font(.system(size: 11))
+                .foregroundColor(style.subInk)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(style.kpiFill)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.top, 8)
+    }
+
+    private var footerBlock: some View {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("OpenDATA · 咖啡萃取配方")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(style.ink)
+                Text(includeQR ? "扫码或粘贴口令链接一键导入" : "OpenHOYI 兼容配方 · 链接导入")
+                    .font(.system(size: 9))
+                    .foregroundColor(style.muted)
+            }
+            Spacer(minLength: 6)
+            if includeQR, let qr = qrImage {
+                Image(uiImage: qr)
+                    .interpolation(.none)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 54, height: 54)
+                    .padding(3)
+                    .background(Color.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(style.border, lineWidth: 0.8))
+            } else {
+                Text("RECIPE")
+                    .font(.system(size: 10, weight: .heavy))
+                    .tracking(1.5)
+                    .foregroundColor(style.pillInk)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(style.pillFill)
+                    .clipShape(Capsule())
+            }
+        }
+        .padding(.top, 10)
     }
 }
 
-// MARK: - 曲线二维码分享弹窗
+// MARK: - 曲线分享工作台（对标 OpenHOYI CurveShareActivity，精简不臃肿）
 
 struct CurveQRShareSheet: View {
     @EnvironmentObject private var model: AppModel
@@ -169,95 +391,49 @@ struct CurveQRShareSheet: View {
 
     let profile: BrewProfile
 
+    @AppStorage("curve_share_card_style") private var styleRaw: String = CurveCardStyle.porcelain.rawValue
+    @State private var includeQR: Bool = true
+    @State private var includeNote: Bool = false
+    @State private var noteText: String = ""
     @State private var qrImage: UIImage? = nil
     @State private var showActivitySheet = false
     @State private var activityItems: [Any] = []
-    @State private var savedToast = false
+    @State private var showFullPreview = false
+    @State private var moreExpanded = false
+    @State private var detailExpanded = false
+    @State private var savedFeedback = false
+
+    private var cardStyle: CurveCardStyle {
+        CurveCardStyle(rawValue: styleRaw) ?? .porcelain
+    }
+
+    private var effectiveNote: String {
+        includeNote ? String(noteText.prefix(120)) : ""
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 18) {
-                    CurveShareCardCanvas(profile: profile, qrImage: qrImage, qrSide: 186)
-                        .shadow(color: Color.black.opacity(0.10), radius: 16, x: 0, y: 8)
-                        .padding(.top, 10)
-
-                    VStack(spacing: 10) {
-                        Button {
-                            renderAndShareCard()
-                        } label: {
-                            Label("分享二维码卡片图", systemImage: "square.and.arrow.up")
-                                .font(.subheadline.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 13)
-                                .background(Theme.accent(model.settings.accentName))
-                                .foregroundStyle(Color.white)
-                                .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-
-                        HStack(spacing: 10) {
-                            Button {
-                                saveToAlbum()
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: savedToast ? "checkmark.circle.fill" : "arrow.down.to.line.compact")
-                                        .font(.system(size: 13, weight: .semibold))
-                                    Text(savedToast ? "已保存" : "存相册")
-                                        .font(.caption.weight(.semibold))
-                                }
-                                .foregroundStyle(Color.primary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 11)
-                                .background(Color(uiColor: .secondarySystemBackground))
-                                .clipShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                UIPasteboard.general.string = CurveQRShareCodec.shareMessage(profile: profile)
-                                model.showToast("已复制分享文案与导入链接")
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "doc.on.doc")
-                                        .font(.system(size: 12, weight: .semibold))
-                                    Text("复制链接")
-                                        .font(.caption.weight(.semibold))
-                                }
-                                .foregroundStyle(Color.primary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 11)
-                                .background(Color(uiColor: .secondarySystemBackground))
-                                .clipShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        if let jsonURL = model.cachedProfileShareURL(profile) {
-                            ShareLink(item: jsonURL) {
-                                Label("分享完整 JSON 原文件（含完整备注）", systemImage: "doc.badge.arrow.up")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.top, 4)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 20)
-
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("导入方式：")
-                            .font(.caption2.weight(.semibold)).foregroundStyle(Theme.muted)
-                        Text("对方用微信扫一扫识别后打开链接，或在本 App「曲线」页点「扫码导入」扫描/选择这张图片，即可弹出预览确认导入。原 JSON 导入不受影响。")
-                            .font(.caption2)
-                            .foregroundStyle(Theme.muted)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 24)
+                VStack(alignment: .leading, spacing: 0) {
+                    previewHeader
+                    cardPreview
+                    styleSection
+                    contentSection
+                    Divider()
+                        .padding(.vertical, 14)
+                    primaryActions
+                    moreDisclosure
+                    Text("对方可用相机或本 App 曲线页「扫码导入」扫描卡片上的二维码，也可直接粘贴你复制的口令链接导入。兼容 OpenHOYI 官方分享格式。")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 12)
+                        .padding(.bottom, 24)
                 }
+                .padding(.horizontal, 16)
             }
-            .background(Theme.adaptivePageBg.ignoresSafeArea())
-            .navigationTitle("二维码分享曲线")
+            .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+            .navigationTitle("分享曲线")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -267,28 +443,311 @@ struct CurveQRShareSheet: View {
             .sheet(isPresented: $showActivitySheet) {
                 ActivityShareSheet(activityItems: activityItems)
             }
+            .sheet(isPresented: $showFullPreview) {
+                fullPreviewSheet
+            }
             .onAppear {
+                if noteText.isEmpty { noteText = String(profile.notes.prefix(120)) }
                 let link = CurveQRShareCodec.encodeShareURL(profile: profile)
-                qrImage = CurveQRImageRenderer.qrImage(for: link, side: 480)
+                qrImage = CurveQRImageRenderer.qrImage(for: link, side: 420)
             }
         }
+    }
+
+    private var previewHeader: some View {
+        HStack {
+            Text("成品实时预览 · 点击看大图")
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
+            Spacer()
+            Text("\(cardStyle.label) · \(includeQR ? "含二维码" : "无二维码")")
+                .font(.system(size: 10))
+                .foregroundColor(.secondary)
+        }
+        .padding(.top, 8)
+        .padding(.bottom, 8)
+    }
+
+    private var cardPreview: some View {
+        CurveShareCardCanvas(
+            profile: profile,
+            qrImage: qrImage,
+            style: cardStyle,
+            includeQR: includeQR,
+            noteText: effectiveNote
+        )
+        .shadow(color: Color.black.opacity(0.08), radius: 12, x: 0, y: 6)
+        .frame(maxWidth: .infinity)
+        .onTapGesture { showFullPreview = true }
+        .accessibilityIdentifier("share_card_preview")
+    }
+
+    private var styleSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("卡片风格")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(.secondary)
+                .padding(.top, 14)
+            HStack(spacing: 10) {
+                styleButton(for: .porcelain, swatchTop: Color(hex: 0xFCFBF8), swatchBottom: Color(hex: 0xE6F3EF))
+                styleButton(for: .obsidian, swatchTop: Color(hex: 0x1C252C), swatchBottom: Color(hex: 0x58A6FF))
+            }
+        }
+    }
+
+    private func styleButton(for target: CurveCardStyle, swatchTop: Color, swatchBottom: Color) -> some View {
+        let selected = cardStyle == target
+        return Button {
+            styleRaw = target.rawValue
+        } label: {
+            HStack(spacing: 8) {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(LinearGradient(colors: [swatchTop, swatchBottom], startPoint: .top, endPoint: .bottom))
+                    .frame(width: 24, height: 24)
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25), lineWidth: 1))
+                Text(target.label)
+                    .font(.system(size: 14, weight: selected ? .semibold : .medium))
+                    .foregroundColor(.primary)
+                Spacer()
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(Theme.accent(model.settings.accentName))
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity)
+            .frame(height: 46)
+            .background(Color(uiColor: .secondarySystemGroupedBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(selected ? Theme.accent(model.settings.accentName) : Color.clear, lineWidth: 1.5)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(target == .porcelain ? "share_style_porcelain" : "share_style_obsidian")
+    }
+
+    private var contentSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("展示内容")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(.secondary)
+                .padding(.top, 14)
+            HStack(spacing: 10) {
+                toggleChip(title: "导入二维码", icon: "qrcode", on: $includeQR)
+                    .accessibilityIdentifier("share_chip_qr")
+                toggleChip(title: "冲煮备注", icon: "text.alignleft", on: $includeNote)
+                    .accessibilityIdentifier("share_chip_note")
+            }
+            if includeNote {
+                VStack(alignment: .trailing, spacing: 4) {
+                    TextField("例如：适合浅烘水洗 · 18g粉 · 28s 出杯", text: $noteText, axis: .vertical)
+                        .font(.system(size: 13))
+                        .lineLimit(2...4)
+                        .padding(10)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .onChange(of: noteText) { val in
+                            if val.count > 120 {
+                                noteText = String(val.prefix(120))
+                            }
+                        }
+                    Text("\(noteText.count)/120")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+    }
+
+    private func toggleChip(title: String, icon: String, on: Binding<Bool>) -> some View {
+        Button {
+            on.wrappedValue.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: icon).font(.system(size: 12, weight: .semibold))
+                Text(title).font(.system(size: 13, weight: .semibold))
+            }
+            .foregroundColor(on.wrappedValue ? Color.white : Color.primary)
+            .frame(maxWidth: .infinity)
+            .frame(height: 38)
+            .background(on.wrappedValue ? Theme.accent(model.settings.accentName) : Color(uiColor: .secondarySystemGroupedBackground))
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var primaryActions: some View {
+        VStack(spacing: 10) {
+            Button {
+                shareCardImage()
+            } label: {
+                Label("分享配方卡片", systemImage: "square.and.arrow.up")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 48)
+                    .background(Theme.accent(model.settings.accentName))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("share_action_card")
+
+            HStack(spacing: 10) {
+                Button {
+                    saveCardToAlbum()
+                } label: {
+                    Label(savedFeedback ? "已保存" : "存相册", systemImage: savedFeedback ? "checkmark" : "arrow.down.to.line")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.primary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.2), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("share_action_save_album")
+
+                Button {
+                    copyPassphrase()
+                } label: {
+                    Label("复制口令链接", systemImage: "link")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.primary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.2), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("share_action_copy_link")
+            }
+        }
+    }
+
+    private var moreDisclosure: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) { moreExpanded.toggle() }
+            } label: {
+                HStack {
+                    Text("更多方式 / 专业输出")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Image(systemName: moreExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                }
+                .padding(.vertical, 12)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("share_more_toggle")
+
+            if moreExpanded {
+                VStack(spacing: 8) {
+                    if let url = model.cachedProfileShareURL(profile) {
+                        ShareLink(item: url) {
+                            Label("直接分享 JSON 文件", systemImage: "doc.badge.arrow.up")
+                                .font(.system(size: 13))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(11)
+                                .background(Color(uiColor: .secondarySystemGroupedBackground))
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                    }
+                    Button {
+                        detailExpanded.toggle()
+                    } label: {
+                        Label(detailExpanded ? "收起完整参数" : "查看完整参数详情", systemImage: "list.bullet.rectangle")
+                            .font(.system(size: 13))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(11)
+                            .background(Color(uiColor: .secondarySystemGroupedBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                    .buttonStyle(.plain)
+                    if detailExpanded {
+                        Text(fullDetailText())
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color(uiColor: .tertiarySystemGroupedBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+                .padding(.bottom, 4)
+            }
+        }
+    }
+
+    private var fullPreviewSheet: some View {
+        ZStack {
+            Color.black.opacity(0.92).ignoresSafeArea()
+            ScrollView {
+                VStack(spacing: 20) {
+                    CurveShareCardCanvas(
+                        profile: profile,
+                        qrImage: qrImage,
+                        style: cardStyle,
+                        includeQR: includeQR,
+                        noteText: effectiveNote
+                    )
+                    .scaleEffect(1.04)
+                    .padding(.top, 48)
+                    Button("关闭大图") { showFullPreview = false }
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 28)
+                        .padding(.vertical, 12)
+                        .background(Color.white.opacity(0.18))
+                        .clipShape(Capsule())
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.bottom, 40)
+            }
+        }
+    }
+
+    private func fullDetailText() -> String {
+        var lines: [String] = ["\(profile.name) · \(Int(profile.brewTempC))°C · \(targetSummaryText())"]
+        for (i, st) in profile.stages.enumerated() {
+            let v = st.priority == .flow ? String(format: "%.1f mL/s", st.flow) : String(format: "%.1f bar", st.pressure)
+            lines.append("第\(i + 1)段 \(st.label)：\(v) · \(Int(st.duration))s" + (st.waitAfter > 0 ? " + 浸\(Int(st.waitAfter))s" : ""))
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func targetSummaryText() -> String {
+        profile.finishKind == .weight
+            ? String(format: "目标液重 %.0fg", profile.finishValue)
+            : String(format: "目标泵水量 %.0fmL", profile.finishValue)
     }
 
     @MainActor
     private func renderCardImage() -> UIImage? {
         let link = CurveQRShareCodec.encodeShareURL(profile: profile)
-        let qr = CurveQRImageRenderer.qrImage(for: link, side: 620) ?? qrImage
-        let canvas = CurveShareCardCanvas(profile: profile, qrImage: qr, qrSide: 236)
-            .padding(24)
-            .background(Color.white)
+        let qr = CurveQRImageRenderer.qrImage(for: link, side: 540) ?? qrImage
+        let canvas = CurveShareCardCanvas(
+            profile: profile,
+            qrImage: qr,
+            style: cardStyle,
+            includeQR: includeQR,
+            noteText: effectiveNote
+        )
         let renderer = ImageRenderer(content: canvas)
         renderer.scale = 3.0
         return renderer.uiImage
     }
 
-    private func renderAndShareCard() {
+    private func shareCardImage() {
         if let img = renderCardImage() {
-            activityItems = [img, CurveQRShareCodec.shareMessage(profile: profile)]
+            activityItems = [img]
             showActivitySheet = true
         } else {
             activityItems = [CurveQRShareCodec.shareMessage(profile: profile)]
@@ -296,14 +755,22 @@ struct CurveQRShareSheet: View {
         }
     }
 
-    private func saveToAlbum() {
+    private func saveCardToAlbum() {
         guard let img = renderCardImage() else {
             model.showToast("卡片生成中，请稍后再试")
             return
         }
         UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
-        savedToast = true
-        model.showToast("曲线二维码卡片已保存到相册")
+        savedFeedback = true
+        model.showToast("配方卡片已保存到相册")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            savedFeedback = false
+        }
+    }
+
+    private func copyPassphrase() {
+        UIPasteboard.general.string = CurveQRShareCodec.shareMessage(profile: profile)
+        model.showToast("口令链接已复制，对方粘贴即可导入")
     }
 }
 

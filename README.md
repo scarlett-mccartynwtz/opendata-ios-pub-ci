@@ -1,4 +1,4 @@
-# OpenDATA 联合版（v0.13.1）
+# OpenDATA 联合版（v0.13.2）
 
 ## v0.13.1（构建号 90）应用名改为 OpenDATA
 

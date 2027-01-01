@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+LOG_DIR = Path("build/curve-uitest-shots")
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+LOG_PATH = LOG_DIR / "curve-uitest.log"
+LOG_PATH.write_text("", encoding="utf-8")
+
+
+def run(args, timeout=120):
+    p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    return p.returncode, p.stdout, p.stderr
+
+
+def log(msg):
+    print(msg, flush=True)
+    with LOG_PATH.open("a", encoding="utf-8") as f:
+        f.write(str(msg) + "\n")
+
+
+def main():
+    rc, out, _ = run(["xcrun", "simctl", "list", "runtimes", "-j"])
+    rts = [r for r in json.loads(out).get("runtimes", []) if "iOS" in r.get("name", "") and r.get("isAvailable", True)]
+    rts.sort(key=lambda r: (0 if r.get("identifier", "").endswith("iOS-27-1") else 1, r.get("version", "")), reverse=False)
+
+    _, out, _ = run(["xcrun", "simctl", "list", "devicetypes", "-j"])
+    all_dts = [d["name"] for d in json.loads(out).get("devicetypes", [])]
+    cand_names = sorted([n for n in all_dts if "iPhone" in n and "Pro Max" in n], reverse=True)
+
+    udid = ""
+    for rt in rts:
+        sdt = [x["name"] for x in rt.get("supportedDeviceTypes", [])]
+        tried = [n for n in cand_names if not sdt or n in sdt]
+        for name in tried[:5]:
+            rc, out, err = run(["xcrun", "simctl", "create", "ci-uitest-iphone", name, rt["identifier"]])
+            if rc == 0 and out.strip():
+                udid = out.strip()
+                log(f"Created simulator {name} -> {udid}")
+                break
+        if udid:
+            break
+
+    if not udid:
+        log("Failed to create simulator")
+        return
+
+    run(["xcrun", "simctl", "boot", udid])
+    run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=180)
+
+    cmd = [
+        "xcodebuild", "test",
+        "-project", "OpenDATA.xcodeproj",
+        "-scheme", "OpenDATA",
+        "-configuration", "Debug",
+        "-destination", f"platform=iOS Simulator,id={udid}",
+        "CODE_SIGNING_ALLOWED=NO",
+        "CODE_SIGNING_REQUIRED=NO",
+        "-derivedDataPath", "build/DuoSimDD",
+        "-only-testing:OpenDATAUITests/CurveLibraryTapUITests",
+        "-resultBundlePath", "build/CurveUITest.xcresult",
+        "test",
+    ]
+    log("Running: " + " ".join(cmd))
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    with LOG_PATH.open("a", encoding="utf-8") as f:
+        for line in proc.stdout:
+            f.write(line)
+            if "UITEST_" in line or "Test Case" in line or "Test Suite" in line or "error:" in line:
+                print(line.rstrip(), flush=True)
+    rc = proc.wait(timeout=900)
+    log(f"xcodebuild test exit code: {rc}")
+
+    raw_dir = Path("build/curve_uitest_raw_shots")
+    if raw_dir.exists():
+        shutil.rmtree(raw_dir)
+    rc_exp, out_exp, err_exp = run([
+        "xcrun", "xcresulttool", "export", "attachments",
+        "--path", "build/CurveUITest.xcresult",
+        "--output-path", str(raw_dir),
+    ], timeout=120)
+    log(f"xcresulttool export attachments rc={rc_exp} out={out_exp[:300]} err={err_exp[:300]}")
+
+    if raw_dir.is_dir():
+        pngs = sorted([p for p in raw_dir.rglob("*") if p.suffix.lower() == ".png"])
+        for idx, src in enumerate(pngs, 1):
+            dst = LOG_DIR / f"attachment_{idx:02d}_{src.name[:8]}.png"
+            shutil.copy2(src, dst)
+        log(f"Copied {len(pngs)} screenshot attachments to {LOG_DIR}")
+
+    log(f"UITEST_SUITE_PASSED={rc == 0}")
+    run(["xcrun", "simctl", "shutdown", udid], timeout=30)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        log(f"script exception: {e}")

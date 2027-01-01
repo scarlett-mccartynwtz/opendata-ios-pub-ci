@@ -237,7 +237,7 @@ public enum CurveImportParser {
             }
         }
 
-        if map["stages"] != nil || map["recording"] != nil {
+        if map["stages"] != nil || map["recording"] != nil || isOpenHoyiSequenceMap(map) {
             acc.append(map)
             return
         }
@@ -257,6 +257,12 @@ public enum CurveImportParser {
     // ==================== 单条曲线构建与清洗 ====================
 
     private static func buildCurve(from map: [String: JSONValue]) throws -> (BrewProfile, [String]) {
+        if isOpenHoyiSequenceMap(map) {
+            return try buildOpenHoyiSequence(from: map)
+        }
+        if isOpenHoyiLocalMap(map) {
+            return try buildOpenHoyiLocalCurve(from: map)
+        }
         var warnings: [String] = []
         let rawStagesArr = map["stages"]?.arrayValue ?? []
         let recordingObj = map["recording"]?.objectValue
@@ -644,5 +650,364 @@ public enum CurveImportParser {
             }
         }
         return nil
+    }
+}
+
+// MARK: - OpenHOYI 官方导出格式兼容解析（CustomCurveDocument schema 1–4 / CurveSequenceDocument）
+
+extension CurveImportParser {
+    private static func isOpenHoyiSequenceMap(_ map: [String: JSONValue]) -> Bool {
+        if map["kind"]?.stringValue == "openhoyi.curve-sequence" { return true }
+        if map["autoPour"]?.objectValue != nil || map["customGroup"]?.objectValue != nil { return true }
+        return false
+    }
+
+    private static func isOpenHoyiLocalMap(_ map: [String: JSONValue]) -> Bool {
+        if map["brewTempC"] != nil || map["finishKind"] != nil { return false }
+        if map["kind"]?.stringValue == "openhoyi.local-curve" { return true }
+        if map["temperatureC"] != nil && (map["targetHundredthsGram"] != nil || map["advancedProfile"] != nil) {
+            return map["stages"] != nil || map["advancedProfile"] != nil
+        }
+        if let firstStage = map["stages"]?.arrayValue?.first?.objectValue,
+           firstStage["target"] != nil, firstStage["duration"] == nil && firstStage["pressure"] == nil {
+            return true
+        }
+        return false
+    }
+
+    private static func clampWallTime(_ stages: [BrewStage], maxTotal: Double = 175.0) -> [BrewStage] {
+        var out = stages
+        guard !out.isEmpty else { return out }
+        let total = out.map { Double($0.duration + $0.waitAfter) }.reduce(0, +)
+        if total > maxTotal {
+            let scale = (maxTotal - 5.0) / max(total, 1.0)
+            for i in out.indices {
+                let newDur = max(1, Int((Double(out[i].duration) * scale).rounded()))
+                let newWait = Int((Double(out[i].waitAfter) * scale).rounded())
+                out[i].duration = min(120, newDur)
+                out[i].waitAfter = min(120, newWait)
+            }
+        }
+        return out
+    }
+
+    private static func clampStageList(_ stages: [BrewStage], warnings: inout [String], origin: String) -> [BrewStage] {
+        var list = stages
+        if list.count > 12 {
+            list = Array(list.prefix(12))
+            warnings.append("\(origin)分段超过 12 段，已保留前 12 段")
+        }
+        if list.isEmpty {
+            list = [BrewStage(label: "预浸", duration: 8, priority: .pressure, pressure: 3.0, flow: 0, waitAfter: 5),
+                    BrewStage(label: "萃取", duration: 22, priority: .pressure, pressure: 9.0, flow: 0, waitAfter: 0)]
+            warnings.append("未识别到有效分段，已补默认两段压力曲线，请在详情核对")
+        }
+        for i in list.indices {
+            list[i].duration = min(120, max(1, list[i].duration))
+            list[i].waitAfter = min(120, max(0, list[i].waitAfter))
+            if i == list.count - 1 { list[i].waitAfter = 0 }
+            list[i].pressure = min(12.0, max(0.0, list[i].pressure))
+            list[i].flow = min(10.0, max(0.0, list[i].flow))
+            list[i].stageWeightG = nil
+        }
+        return clampWallTime(list)
+    }
+
+    private static func openHoyiLocalStages(from map: [String: JSONValue], warnings: inout [String]) -> [BrewStage] {
+        let cfg = map["configuration"]?.objectValue
+        let controlMode = (map["controlMode"]?.stringValue ?? "pressure").lowercased()
+        let varFlow = cfg.flatMap { firstBool($0, ["variableFlowLogic", "flowLogic"]) } ?? false
+        let firstFlow = cfg.flatMap { firstBool($0, ["firstSegmentFlowMode", "firstSegmentFlow"]) } ?? false
+        let preInfSec = cfg.flatMap { firstDouble($0, ["preinfusionSeconds", "preInfusionSeconds"]) } ?? 0
+        let firstDurLimit = cfg.flatMap { firstDouble($0, ["firstDurationSeconds"]) } ?? 0
+
+        var rawBuilt: [BrewStage] = []
+
+        if let adv = map["advancedProfile"]?.objectValue, let advStages = adv["stages"]?.arrayValue, !advStages.isEmpty {
+            for (i, item) in advStages.enumerated() {
+                guard let sm = item.objectValue else { continue }
+                let action = (firstString(sm, ["action", "type"]) ?? "pressure_constant").lowercased()
+                let targetTenths = firstDouble(sm, ["targetTenths", "target"]) ?? (action == "flow" ? 30.0 : 80.0)
+                let exitType = (firstString(sm, ["exitType", "exitConditionType"]) ?? "time").lowercased()
+                let exitValue = firstDouble(sm, ["exitValue", "value"]) ?? 10.0
+
+                var prio: StagePriority = .pressure
+                var pVal: Double = 8.0
+                var fVal: Double = 0.0
+                var label = "压力段 \(i + 1)"
+
+                if action.contains("flow") {
+                    prio = .flow
+                    fVal = min(10.0, max(1.0, targetTenths / 10.0))
+                    pVal = 9.0
+                    label = String(format: "定流 %.1f mL/s", fVal)
+                } else if action.contains("bloom") || action.contains("闷蒸") {
+                    prio = .pressure
+                    pVal = targetTenths > 0 ? min(4.0, max(1.5, targetTenths / 10.0)) : 2.5
+                    label = "闷蒸润湿"
+                } else {
+                    prio = .pressure
+                    pVal = min(12.0, max(1.0, targetTenths / 10.0))
+                    label = action.contains("follow") ? String(format: "压力跟随 %.1f bar", pVal) : String(format: "恒压 %.1f bar", pVal)
+                }
+
+                var dur: Int = 12
+                var wait: Int = 0
+                if exitType.contains("time") || exitType == "s" {
+                    dur = min(120, max(1, Int(exitValue.rounded())))
+                } else if exitType.contains("weight") {
+                    let exitG = exitValue / 100.0
+                    let estFlow = prio == .flow ? max(1.2, fVal) : 2.2
+                    dur = min(90, max(3, Int((exitG / estFlow).rounded(.up))))
+                    label += " · 目标 \(String(format: "%.0f", exitG))g"
+                } else {
+                    let waterMl = exitValue / 10.0
+                    let estFlow = prio == .flow ? max(1.0, fVal) : 2.2
+                    dur = min(90, max(2, Int((waterMl / estFlow).rounded(.up))))
+                    label += String(format: " · 水量 %.0fml", waterMl)
+                }
+                if action.contains("bloom") && exitType.contains("time") {
+                    // 闷蒸段先短时低压润湿再停泵浸泡等待
+                    let soak = min(60, max(2, dur - 3))
+                    dur = 3
+                    wait = soak
+                }
+
+                let rampOn = firstBool(sm, ["ramp", "pressureRampEnabled"]) ?? false
+                let rampStart = firstDouble(sm, ["startTargetTenths", "pressureRampStartBar"]).map { $0 > 10 ? $0 / 10.0 : $0 }
+
+                rawBuilt.append(BrewStage(
+                    label: String(label.prefix(36)), duration: dur, priority: prio,
+                    pressure: pVal, flow: fVal, waitAfter: wait,
+                    pressureRampEnabled: rampOn,
+                    pressureRampStartBar: rampOn ? (rampStart.map { min(12, max(0, $0)) } ?? pVal) : nil
+                ))
+            }
+            if !rawBuilt.isEmpty {
+                warnings.append("已按官方高级配方（\(rawBuilt.count) 段动作与目标）导入为常规分段曲线")
+            }
+        }
+
+        if rawBuilt.isEmpty {
+            let arr = map["stages"]?.arrayValue ?? []
+            for item in arr {
+                guard let sm = item.objectValue else { continue }
+                let tgt = firstDouble(sm, ["target"])
+                let waterTenths = firstDouble(sm, ["waterTenthsMl"]) ?? 0
+                if let t = tgt {
+                    if abs(t) < 0.01 && waterTenths <= 0 { continue }
+                    rawBuilt.append(buildOpenHoyiPlainStage(
+                        index: rawBuilt.count, target: t, waterTenths: waterTenths,
+                        controlMode: controlMode, varFlow: varFlow, firstFlow: firstFlow,
+                        firstDurLimit: firstDurLimit, warnings: &warnings
+                    ))
+                } else {
+                    if let built = try? buildStage(from: sm, index: rawBuilt.count, warnings: &warnings) {
+                        rawBuilt.append(built)
+                    }
+                }
+            }
+        }
+
+        var stages = clampStageList(rawBuilt, warnings: &warnings, origin: "OpenHOYI 曲线")
+        if preInfSec >= 1, !stages.isEmpty {
+            let soak = min(120, Int(preInfSec.rounded()))
+            stages[0].waitAfter = max(stages[0].waitAfter, soak)
+            warnings.append("已保留原配方的预浸/闷蒸等待 \(soak) 秒（在第 1 段后浸泡）")
+        }
+        return stages
+    }
+
+    private static func buildOpenHoyiPlainStage(
+        index: Int, target: Double, waterTenths: Double,
+        controlMode: String, varFlow: Bool, firstFlow: Bool,
+        firstDurLimit: Double, warnings: inout [String]
+    ) -> BrewStage {
+        let isFlow: Bool
+        if varFlow {
+            isFlow = (index > 0 || firstFlow)
+        } else {
+            isFlow = (controlMode == "flow" || controlMode == "flow-raw") && !(index == 0 && !firstFlow)
+        }
+
+        let waterMl = max(0, waterTenths) / 10.0
+        let prio: StagePriority = isFlow ? .flow : .pressure
+        var pVal: Double = 0
+        var fVal: Double = 0
+        var label: String
+
+        if isFlow {
+            let flowVal: Double
+            if controlMode == "flow-raw" {
+                flowVal = min(10.0, max(1.0, 1.5 + (target / 255.0) * 4.5))
+                warnings.append("第 \(index + 1) 段为原始流量寄存器值（flow-raw），已近似折算为 \(String(format: "%.1f", flowVal)) mL/s")
+            } else {
+                flowVal = min(10.0, max(1.0, target / 10.0))
+            }
+            fVal = (flowVal * 10).rounded() / 10.0
+            pVal = 9.0
+            label = String(format: "流量 %.1f mL/s", fVal)
+        } else {
+            let barVal = min(12.0, max(1.0, target > 0 ? target / 10.0 : 3.0))
+            pVal = (barVal * 10).rounded() / 10.0
+            fVal = 0
+            label = String(format: "压力 %.1f bar", pVal)
+        }
+
+        var dur: Int
+        if waterMl > 0.5 {
+            let estFlow = isFlow ? max(1.0, fVal) : 2.2
+            dur = min(90, max(1, Int((waterMl / estFlow).rounded(.up))))
+            label += String(format: " · 折算 %.0fml", waterMl)
+        } else if index == 0 && firstDurLimit > 0 {
+            dur = min(120, max(1, Int(firstDurLimit.rounded())))
+        } else {
+            dur = index == 0 ? 8 : 12
+        }
+        return BrewStage(label: String(label.prefix(36)), duration: dur, priority: prio, pressure: pVal, flow: fVal, waitAfter: 0)
+    }
+
+    private static func buildOpenHoyiLocalCurve(from map: [String: JSONValue]) throws -> (BrewProfile, [String]) {
+        var warnings: [String] = []
+        let name = firstString(map, ["name", "title"]) ?? "导入的官方曲线"
+        let roastTag = firstString(map, ["category", "roastTag", "roast"]) ?? "通用"
+        let rawTemp = firstDouble(map, ["temperatureC", "brewTempC", "tempC"]) ?? 93.0
+        let tempInt = min(105, max(75, safeInt(rawTemp.rounded(), default: 93)))
+        let stages = openHoyiLocalStages(from: map, warnings: &warnings)
+
+        let targetHg = firstDouble(map, ["targetHundredthsGram", "targetWeightHg"]) ?? 0
+        let targetG = targetHg / 100.0
+        let waterLimit = firstDouble(map, ["totalWaterLimitMl", "totalWaterMl"]) ?? 0
+        let totalWaterMl: Double? = (waterLimit >= 20 && waterLimit <= 300) ? waterLimit : nil
+
+        let kind: FinishKind
+        let finishVal: Double
+        if targetG >= 5.0 {
+            kind = .weight
+            finishVal = min(200.0, targetG)
+        } else if totalWaterMl != nil || waterLimit >= 20 {
+            kind = .volume
+            finishVal = min(250.0, max(20.0, waterLimit))
+        } else {
+            kind = .weight
+            finishVal = 36.0
+            warnings.append("原文件未设置目标液重，默认按出杯液重 36g 自动停萃")
+        }
+
+        let baseNotes = firstString(map, ["notes", "brewNote", "note"]) ?? ""
+        var profile = BrewProfile(
+            id: UUID(), name: String(name.prefix(60)), notes: baseNotes, roastTag: String(roastTag.prefix(20)),
+            brewTempC: tempInt, finishKind: kind, finishValue: finishVal,
+            autoLink: false, stages: stages, isAI: false, updatedAt: Date(),
+            recording: nil, isPourOverSeq: false, pourOverMode: nil, totalWaterMl: totalWaterMl
+        )
+        let errs = ProfileCompiler.validationErrors(profile)
+        if !errs.isEmpty {
+            throw CurveImportError.invalid("曲线参数未通过安全校验：\(errs.first ?? "")")
+        }
+        let noteSuffix = warnings.isEmpty ? "" : "\n[兼容适配] " + warnings.joined(separator: "；")
+        profile.notes = String((baseNotes + noteSuffix).prefix(1500))
+        warnings.append("已兼容导入 OpenHOYI 官方曲线（按液重自动停萃已开启）")
+        return (profile, warnings)
+    }
+
+    private static func buildOpenHoyiSequence(from map: [String: JSONValue]) throws -> (BrewProfile, [String]) {
+        var warnings: [String] = []
+        let name = firstString(map, ["name", "title"]) ?? "手冲组合配方"
+        let brewNote = firstString(map, ["brewNote", "notes", "note"]) ?? ""
+        let doseTenths = firstDouble(map, ["doseTenthsGram"]) ?? 0
+        let doseText = doseTenths > 0 ? String(format: "粉量 %.1fg · ", doseTenths / 10.0) : ""
+        let targetG = (firstDouble(map, ["targetHundredthsGram"]) ?? 0) / 100.0
+
+        if let ap = map["autoPour"]?.objectValue {
+            let poursRaw = safeInt(firstDouble(ap, ["pours"]) ?? 3, default: 3)
+            let pours = min(10, max(1, poursRaw))
+            if poursRaw > 10 { warnings.append("手冲段数超过 10 段，已合并为前 10 段") }
+            let waterPer = max(10, firstDouble(ap, ["waterPerPourMl"]) ?? 45)
+            let firstMl = firstDouble(ap, ["firstPourMl"]).map { max(10, $0) } ?? waterPer
+            let flowMlS = min(10, max(1, (firstDouble(ap, ["flowTenthsMlPerSecond"]) ?? 40) / 10.0))
+            let cycleSec = max(5, firstDouble(ap, ["cycleEverySeconds"]) ?? 25)
+            let firstCycleSec = firstDouble(ap, ["firstCycleSeconds"]) ?? cycleSec
+            let startTemp = min(105, max(75, safeInt(firstDouble(ap, ["startTemperatureC"]) ?? 92, default: 92)))
+            let laterTempVal = firstDouble(ap, ["laterTemperatureC"]) ?? Double(startTemp)
+            let laterTemp = min(105, max(75, Int(laterTempVal.rounded())))
+            let changeAt = safeInt(firstDouble(ap, ["changeAtPour"]) ?? 2, default: 2)
+
+            var stages: [BrewStage] = []
+            var totalWater: Double = 0
+            for i in 0..<pours {
+                let ml = (i == 0 ? firstMl : waterPer)
+                totalWater += ml
+                let pourSec = min(120, max(2, Int((ml / flowMlS).rounded(.up))))
+                let baseCycle = (i == 0 ? firstCycleSec : cycleSec)
+                let waitSec = (i == pours - 1) ? 0 : min(120, max(0, Int(baseCycle.rounded()) - pourSec))
+                let tc = (i + 1 >= max(1, changeAt)) ? laterTemp : startTemp
+                stages.append(BrewStage(
+                    label: "第 \(i + 1) 段注水 \(Int(ml))ml",
+                    duration: pourSec, priority: .flow, pressure: 0, flow: flowMlS,
+                    waitAfter: waitSec, tempC: Double(tc), targetWaterMl: ml
+                ))
+            }
+            let finishMl = min(250.0, max(20.0, totalWater))
+            let totalWaterLimit: Double? = (totalWater >= 20 && totalWater <= 300) ? totalWater : nil
+            let notes = "\(doseText)总注水 \(Int(totalWater))mL，分段流量 \(String(format: "%.1f", flowMlS)) mL/s" + (brewNote.isEmpty ? "" : "\n" + brewNote)
+            let profile = BrewProfile(
+                id: UUID(), name: String(name.prefix(60)), notes: notes, roastTag: "手冲",
+                brewTempC: startTemp, finishKind: .volume, finishValue: finishMl,
+                autoLink: false, stages: stages, isAI: false, updatedAt: Date(),
+                recording: nil, isPourOverSeq: true, pourOverMode: "machine", totalWaterMl: totalWaterLimit
+            )
+            let errs = ProfileCompiler.validationErrors(profile)
+            if !errs.isEmpty {
+                throw CurveImportError.invalid("手冲分段参数未通过安全校验：\(errs.first ?? "")")
+            }
+            warnings.append("已将手冲编排（auto-pour）导入为机器自动手冲 SEQ 分段，共 \(stages.count) 段")
+            _ = targetG
+            return (profile, warnings)
+        }
+
+        if let cg = map["customGroup"]?.objectValue, let steps = cg["steps"]?.arrayValue, !steps.isEmpty {
+            let groupRepeat = min(5, max(1, safeInt(firstDouble(cg, ["groupRepeatCount"]) ?? 1, default: 1)))
+            var collected: [BrewStage] = []
+            for g in 0..<groupRepeat {
+                for stItem in steps {
+                    guard let sm = stItem.objectValue else { continue }
+                    let repeatCount = min(6, max(1, safeInt(firstDouble(sm, ["repeatCount"]) ?? 1, default: 1)))
+                    let restSec = min(120, max(0, safeInt(firstDouble(sm, ["restAfterSeconds"]) ?? 0, default: 0)))
+                    let stepName = firstString(sm, ["stepName", "name"]) ?? "分段"
+                    let subMap = sm["curve"]?.objectValue ?? map
+                    var subWarnings: [String] = []
+                    let subStages = openHoyiLocalStages(from: subMap, warnings: &subWarnings)
+                    for r in 0..<repeatCount {
+                        for (k, var s) in subStages.enumerated() {
+                            if k == subStages.count - 1 {
+                                s.waitAfter = (r < repeatCount - 1 || restSec > 0) ? max(s.waitAfter, restSec) : s.waitAfter
+                            }
+                            s.label = String("\(stepName) \(k + 1)".prefix(36))
+                            collected.append(s)
+                        }
+                    }
+                    _ = g
+                }
+            }
+            let finalStages = clampStageList(collected, warnings: &warnings, origin: "组合曲线")
+            let kind: FinishKind = targetG >= 5 ? .weight : .volume
+            let finishVal = targetG >= 5 ? min(200, targetG) : min(250, max(20, targetG * 1.6 > 20 ? targetG * 1.6 : 45))
+            let notes = "由官方组合曲线（custom-group）展开为 \(finalStages.count) 段。" + (brewNote.isEmpty ? "" : "\n" + brewNote)
+            let profile = BrewProfile(
+                id: UUID(), name: String(name.prefix(60)), notes: notes, roastTag: "组合",
+                brewTempC: 92, finishKind: kind, finishValue: finishVal,
+                autoLink: false, stages: finalStages, isAI: false, updatedAt: Date(),
+                recording: nil, isPourOverSeq: false, pourOverMode: nil, totalWaterMl: nil
+            )
+            let errs = ProfileCompiler.validationErrors(profile)
+            if !errs.isEmpty {
+                throw CurveImportError.invalid("组合曲线参数未通过安全校验：\(errs.first ?? "")")
+            }
+            warnings.append("已将组合曲线（custom-group）展开为常规分段曲线，可直接下发或调整")
+            return (profile, warnings)
+        }
+
+        throw CurveImportError.invalid("该组合配方缺少 autoPour 或 customGroup 参数，无法导入")
     }
 }
