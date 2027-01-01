@@ -169,7 +169,7 @@ struct HomeView: View {
             return AnyView(
                 VStack(spacing: 8) {
                     machineHeroView(compact: true)
-                        .frame(height: 136)
+                        .frame(height: 176)
                         .overlay(alignment: .topTrailing) { todayMenuButton.scaleEffect(0.72).padding(1) }
                     brewBoilerPanel(compact: true)
                     steamBoilerPanel(compact: true)
@@ -664,7 +664,40 @@ struct HomeView: View {
         } label: {
             GeometryReader { geo in
                 Group {
-                    if !compact && !wide {
+                    if compact && !wide {
+                        ZStack {
+                            Image(machine.machineModel.heroImageAssetName)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .padding(EdgeInsets(top: 18, leading: 4, bottom: 28, trailing: 4))
+
+                            VStack {
+                                HStack {
+                                    Text(machine.machineModel.shortBadge)
+                                        .font(.system(size: 11, weight: .bold))
+                                        .tracking(0.44)
+                                        .foregroundColor(Theme.studioMuted(scheme))
+                                        .lineLimit(1)
+                                    Spacer(minLength: 0)
+                                }
+                                Spacer(minLength: 0)
+                            }
+
+                            VStack {
+                                Spacer(minLength: 0)
+                                Text(machine.machineModel.aiCapsuleTitle)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundColor(Theme.studioInk(scheme))
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 24)
+                                    .background(Theme.studioCard(scheme))
+                                    .clipShape(Capsule())
+                                    .overlay(Capsule().stroke(Theme.studioBorder(scheme), lineWidth: 1))
+                            }
+                        }
+                        .padding(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
+                    } else if !compact && !wide {
                         ZStack {
                             Image(machine.machineModel.heroImageAssetName)
                                 .resizable()
